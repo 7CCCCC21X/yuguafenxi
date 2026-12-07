@@ -1,0 +1,492 @@
+//! 访问 Polymarket 的公开接口(不需要 API Key, 也不需要私钥):
+//! - Gamma `https://gamma-api.polymarket.com/events`: 某个系列在某段时间里有哪些轮次、结算结果、费率;
+//! - Data API v2 `https://data-api.polymarket.com/v2/trades`: 一轮(或一个地址)的全部成交, 带着双方(maker / taker)。
+//!
+//! 接口限额是按 IP 算的(Data API v2 `/trades` 每 10 秒 300 次), 这里统一限速, 遇到 429 / 503 按 `Retry-After` 等一下再试。
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+pub const GAMMA: &str = "https://gamma-api.polymarket.com";
+pub const DATA: &str = "https://data-api.polymarket.com";
+
+/// 一轮(Gamma 的一个事件 + 它唯一的那个市场)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Round {
+    pub slug: String,
+    pub event_id: String,
+    pub condition_id: String,
+    pub title: String,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    /// 结算后每份 Up / Down 拿回多少(1 或 0; 平局 0.5); 没结算是 None
+    pub pay: Option<(f64, f64)>,
+    pub closed: bool,
+    pub fee_rate: f64,
+    pub fee_exp: f64,
+    pub volume: f64,
+    pub token_up: String,
+    pub token_down: String,
+}
+
+/// 一笔成交, 从某一方(`wallet`)看
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fill {
+    pub condition_id: String,
+    pub slug: String,
+    pub wallet: String,
+    /// true = 买入
+    pub buy: bool,
+    /// 0 = Up, 1 = Down
+    pub outcome: u8,
+    pub size: f64,
+    pub price: f64,
+    pub ts: i64,
+    pub tx: String,
+    pub taker: bool,
+    pub name: String,
+}
+
+#[derive(Debug)]
+pub struct ApiError(pub String);
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ApiError {}
+pub type Result<T> = std::result::Result<T, ApiError>;
+
+/// 简单的令牌桶: 每秒最多 `rate` 次
+struct Bucket {
+    rate: f64,
+    tokens: f64,
+    last: Instant,
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    gamma: String,
+    data: String,
+    data_bucket: Mutex<Bucket>,
+    gamma_bucket: Mutex<Bucket>,
+    /// 用过的请求次数(看板上显示)
+    pub requests: std::sync::atomic::AtomicU64,
+}
+
+impl Client {
+    pub fn new() -> Client {
+        Client::with_bases(GAMMA, DATA)
+    }
+
+    pub fn with_bases(gamma: &str, data: &str) -> Client {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(40)))
+            .http_status_as_error(false)
+            .user_agent(concat!("poly-pnl/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into();
+        Client {
+            agent,
+            gamma: gamma.trim_end_matches('/').to_string(),
+            data: data.trim_end_matches('/').to_string(),
+            // 官方限额 /v2/trades 30 次/秒, /events 50 次/秒; 留一些余量
+            data_bucket: Mutex::new(Bucket { rate: 20.0, tokens: 20.0, last: Instant::now() }),
+            gamma_bucket: Mutex::new(Bucket { rate: 25.0, tokens: 25.0, last: Instant::now() }),
+            requests: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn wait(bucket: &Mutex<Bucket>) {
+        loop {
+            let pause = {
+                let mut b = bucket.lock().unwrap();
+                let now = Instant::now();
+                let gained = now.duration_since(b.last).as_secs_f64() * b.rate;
+                b.tokens = (b.tokens + gained).min(b.rate);
+                b.last = now;
+                if b.tokens >= 1.0 {
+                    b.tokens -= 1.0;
+                    return;
+                }
+                Duration::from_secs_f64((1.0 - b.tokens) / b.rate)
+            };
+            std::thread::sleep(pause);
+        }
+    }
+
+    /// GET 一个地址拿 JSON; 网络错误、429、5xx 最多试 6 次
+    fn get_json(&self, url: &str, gamma: bool) -> Result<Value> {
+        let mut delay = Duration::from_millis(500);
+        let mut last_err = String::new();
+        for attempt in 0..6 {
+            Client::wait(if gamma { &self.gamma_bucket } else { &self.data_bucket });
+            self.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match self.agent.get(url).header("Accept", "application/json").call() {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    let retry_after = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<f64>().ok());
+                    let body = resp
+                        .body_mut()
+                        .with_config()
+                        .limit(256 * 1024 * 1024)
+                        .read_to_string()
+                        .unwrap_or_default();
+                    if status == 200 {
+                        return serde_json::from_str(&body)
+                            .map_err(|e| ApiError(format!("接口返回的不是 JSON ({e}): {url}")));
+                    }
+                    last_err = format!("HTTP {status}: {}", body.chars().take(300).collect::<String>());
+                    if status == 429 || status >= 500 {
+                        let wait = retry_after.map(|s| Duration::from_secs_f64(s.clamp(0.2, 60.0))).unwrap_or(delay);
+                        std::thread::sleep(wait);
+                        delay = (delay * 2).min(Duration::from_secs(20));
+                        continue;
+                    }
+                    return Err(ApiError(format!("{last_err} ({url})")));
+                }
+                Err(e) => {
+                    last_err = format!("网络错误: {e}");
+                    if attempt < 5 {
+                        std::thread::sleep(delay);
+                        delay = (delay * 2).min(Duration::from_secs(20));
+                    }
+                }
+            }
+        }
+        Err(ApiError(format!("{last_err} ({url})")))
+    }
+
+    /// 某个系列里, 收盘时间落在 (end_min, end_max] 的全部轮次
+    pub fn rounds_ending(&self, series_id: u32, prefix: &str, end_min: i64, end_max: i64) -> Result<Vec<Round>> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        loop {
+            let url = format!(
+                "{}/events?series_id={series_id}&end_date_min={}&end_date_max={}&limit=100&offset={offset}&order=endDate&ascending=true",
+                self.gamma,
+                iso(end_min + 1),
+                iso(end_max)
+            );
+            let v = self.get_json(&url, true)?;
+            let arr = v.as_array().ok_or_else(|| ApiError(format!("Gamma 返回的不是列表: {url}")))?;
+            for ev in arr {
+                if let Some(r) = parse_event(ev) {
+                    if r.slug.starts_with(prefix) {
+                        out.push(r);
+                    }
+                }
+            }
+            if arr.len() < 100 {
+                break;
+            }
+            offset += arr.len();
+            if offset > 5000 {
+                break;
+            }
+        }
+        out.sort_by_key(|r| r.start_ts);
+        out.dedup_by(|a, b| a.slug == b.slug);
+        Ok(out)
+    }
+
+    /// 按 slug 查一轮
+    pub fn round_by_slug(&self, slug: &str) -> Result<Option<Round>> {
+        let url = format!("{}/events?slug={}", self.gamma, enc(slug));
+        let v = self.get_json(&url, true)?;
+        Ok(v.as_array().and_then(|a| a.first()).and_then(parse_event))
+    }
+
+    /// 拉成交: `query` 是 `condition=…` 或 `user=…&start=…&end=…`; 每一行都带上是不是 taker
+    pub fn fills(&self, query: &str) -> Result<Vec<Fill>> {
+        let all = self.trades_raw(query, false)?;
+        let takers = self.trades_raw(query, true)?;
+        Ok(mark_takers(all, takers))
+    }
+
+    /// 一轮或几轮(最多 20 个 condition)的全部成交
+    pub fn fills_of_conditions(&self, conditions: &[&str]) -> Result<Vec<Fill>> {
+        if conditions.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.fills(&format!("condition={}", conditions.join(",")))
+    }
+
+    fn trades_raw(&self, query: &str, taker_only: bool) -> Result<Vec<Fill>> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _page in 0..5000 {
+            let url = match &cursor {
+                None => format!("{}/v2/trades?{query}&taker_only={taker_only}&filter_amount=0&limit=1000", self.data),
+                Some(c) => format!(
+                    "{}/v2/trades?{query}&taker_only={taker_only}&filter_amount=0&cursor={}",
+                    self.data,
+                    enc(c)
+                ),
+            };
+            let v = self.get_json(&url, false)?;
+            let page: TradesPage = serde_json::from_value(v)
+                .map_err(|e| ApiError(format!("成交的格式和预期的不一样 ({e}): {url}")))?;
+            for t in page.data {
+                if let Some(f) = t.into_fill() {
+                    out.push(f);
+                }
+            }
+            match page.pagination.and_then(|p| p.next_cursor).filter(|c| !c.is_empty()) {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Client::new()
+    }
+}
+
+#[derive(Deserialize)]
+struct TradesPage {
+    #[serde(default)]
+    data: Vec<RawTrade>,
+    pagination: Option<Pagination>,
+}
+#[derive(Deserialize)]
+struct Pagination {
+    next_cursor: Option<String>,
+}
+#[derive(Deserialize)]
+struct RawTrade {
+    #[serde(default)]
+    proxy_wallet: String,
+    #[serde(default)]
+    side: String,
+    #[serde(default)]
+    condition_id: String,
+    #[serde(default)]
+    outcome_index: i64,
+    #[serde(default)]
+    size: f64,
+    #[serde(default)]
+    price: f64,
+    #[serde(default)]
+    timestamp: i64,
+    #[serde(default)]
+    transaction_hash: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    pseudonym: String,
+}
+
+impl RawTrade {
+    fn into_fill(self) -> Option<Fill> {
+        if self.proxy_wallet.is_empty() || !(0..=1).contains(&self.outcome_index) || self.size <= 0.0 {
+            return None;
+        }
+        let buy = match self.side.as_str() {
+            "BUY" => true,
+            "SELL" => false,
+            _ => return None,
+        };
+        // 没起用户名的账号, name 是 "0x地址-时间戳" 这种默认值: 用平台给的化名(pseudonym)
+        let default_name = self.name.starts_with("0x") && self.name.contains('-');
+        let name = if !self.name.is_empty() && !default_name { self.name } else { self.pseudonym };
+        Some(Fill {
+            condition_id: self.condition_id.to_ascii_lowercase(),
+            slug: self.slug,
+            wallet: self.proxy_wallet.to_ascii_lowercase(),
+            buy,
+            outcome: self.outcome_index as u8,
+            size: self.size,
+            price: self.price,
+            ts: self.timestamp,
+            tx: self.transaction_hash.to_ascii_lowercase(),
+            taker: false,
+            name,
+        })
+    }
+}
+
+/// 全部成交里哪些是 taker 那一边: 和 `taker_only=true` 拉到的一行一行对上(同一笔交易、同一个地址、同一边、同样的份数和价格)
+pub fn mark_takers(mut all: Vec<Fill>, takers: Vec<Fill>) -> Vec<Fill> {
+    use std::collections::HashMap;
+    let key = |f: &Fill| (f.tx.clone(), f.wallet.clone(), f.outcome, f.buy, f.size.to_bits(), f.price.to_bits());
+    let mut want: HashMap<_, u32> = HashMap::new();
+    for t in &takers {
+        *want.entry(key(t)).or_default() += 1;
+    }
+    for f in all.iter_mut() {
+        if let Some(n) = want.get_mut(&key(f)) {
+            if *n > 0 {
+                *n -= 1;
+                f.taker = true;
+            }
+        }
+    }
+    all
+}
+
+fn parse_json_list(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|x| match x {
+                Value::String(s) => s,
+                other => other.to_string(),
+            })
+            .collect(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| match x {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn num(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Gamma 的事件 → 一轮; 不是 `Up / Down` 两个结果的不要
+pub fn parse_event(ev: &Value) -> Option<Round> {
+    let slug = ev.get("slug")?.as_str()?.to_string();
+    let start_ts: i64 = slug.rsplit_once('-')?.1.parse().ok()?;
+    let market = crate::markets::of_slug(&slug)?;
+    let m = ev.get("markets")?.as_array()?.first()?;
+    let outcomes = parse_json_list(m.get("outcomes"));
+    if outcomes.len() != 2 || !outcomes[0].eq_ignore_ascii_case("up") || !outcomes[1].eq_ignore_ascii_case("down") {
+        return None;
+    }
+    let prices = parse_json_list(m.get("outcomePrices"));
+    let tokens = parse_json_list(m.get("clobTokenIds"));
+    let closed = m.get("closed").and_then(Value::as_bool).unwrap_or(false);
+    let status = m.get("resolutionStatus").and_then(Value::as_str).unwrap_or("");
+    let p: Vec<f64> = prices.iter().filter_map(|s| s.trim().parse().ok()).collect();
+    let exact = p.len() == 2 && p.iter().all(|x| *x == 0.0 || *x == 1.0 || *x == 0.5) && (p[0] + p[1] - 1.0).abs() < 1e-9;
+    let pay = if exact && (status == "resolved" || closed) { Some((p[0], p[1])) } else { None };
+    let fees_enabled = m.get("feesEnabled").and_then(Value::as_bool).unwrap_or(false);
+    let sched = m.get("feeSchedule");
+    let (fee_rate, fee_exp) = if fees_enabled {
+        (
+            num(sched.and_then(|s| s.get("rate"))).unwrap_or(0.0),
+            num(sched.and_then(|s| s.get("exponent"))).unwrap_or(1.0),
+        )
+    } else {
+        (0.0, 1.0)
+    };
+    Some(Round {
+        event_id: ev.get("id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
+        condition_id: m.get("conditionId").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase(),
+        title: ev.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+        start_ts,
+        end_ts: start_ts + market.secs,
+        pay,
+        closed,
+        fee_rate,
+        fee_exp,
+        volume: num(m.get("volume")).or_else(|| num(ev.get("volume"))).unwrap_or(0.0),
+        token_up: tokens.first().cloned().unwrap_or_default(),
+        token_down: tokens.get(1).cloned().unwrap_or_default(),
+        slug,
+    })
+}
+
+pub fn iso(ts: i64) -> String {
+    jiff::Timestamp::from_second(ts).map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_default()
+}
+
+pub fn enc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(prices: &str, status: &str) -> Value {
+        json!({
+            "id": "1514935",
+            "slug": "btc-updown-15m-1796613300",
+            "title": "Bitcoin Up or Down - December 6, 10:15PM-10:30PM ET",
+            "markets": [{
+                "conditionId": "0x01AFd0",
+                "outcomes": "[\"Up\", \"Down\"]",
+                "outcomePrices": prices,
+                "clobTokenIds": "[\"11\", \"22\"]",
+                "closed": true,
+                "resolutionStatus": status,
+                "feesEnabled": true,
+                "feeSchedule": {"exponent": 1, "rate": 0.05, "takerOnly": true, "rebateRate": 0.2},
+                "volume": "24810.76"
+            }]
+        })
+    }
+
+    #[test]
+    fn parses_resolved_event() {
+        let r = parse_event(&event("[\"0\", \"1\"]", "resolved")).unwrap();
+        assert_eq!(r.start_ts, 1796613300);
+        assert_eq!(r.end_ts, 1796613300 + 900);
+        assert_eq!(r.pay, Some((0.0, 1.0)));
+        assert_eq!(r.condition_id, "0x01afd0");
+        assert_eq!(r.fee_rate, 0.05);
+        assert_eq!(r.token_down, "22");
+        assert!((r.volume - 24810.76).abs() < 1e-9);
+    }
+
+    #[test]
+    fn live_prices_are_not_a_result() {
+        let mut ev = event("[\"0.785\", \"0.215\"]", "active");
+        ev["markets"][0]["closed"] = json!(false);
+        assert_eq!(parse_event(&ev).unwrap().pay, None);
+    }
+
+    #[test]
+    fn taker_marking_is_one_to_one() {
+        let f = |w: &str, buy: bool| Fill {
+            condition_id: "c".into(),
+            slug: "s".into(),
+            wallet: w.into(),
+            buy,
+            outcome: 0,
+            size: 5.0,
+            price: 0.5,
+            ts: 1,
+            tx: "0xt".into(),
+            taker: false,
+            name: String::new(),
+        };
+        let all = vec![f("a", true), f("a", true), f("b", false)];
+        let marked = mark_takers(all, vec![f("a", true)]);
+        assert_eq!(marked.iter().filter(|x| x.taker).count(), 1);
+        assert!(!marked[2].taker);
+    }
+}

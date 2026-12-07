@@ -1,0 +1,430 @@
+//! 把缓存里的数据汇总成页面 / 命令行要的样子: 排行榜、全部市场、地址页、某一天的轮次、单轮复盘。
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde_json::{json, Value};
+
+use crate::api::Fill;
+use crate::clock::Clock;
+use crate::markets::{self, Market};
+use crate::pnl::Pos;
+use crate::store::{Agg, RoundRow, Store};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+fn e(err: rusqlite::Error) -> String {
+    format!("读缓存出错: {err}")
+}
+
+/// 保留 4 位小数(JSON 小一点)
+pub fn r4(x: f64) -> f64 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    (x * 10_000.0).round() / 10_000.0
+}
+
+pub fn winner_label(pay: Option<(f64, f64)>) -> Value {
+    match pay {
+        Some((u, d)) if u > d => json!("Up"),
+        Some((u, d)) if d > u => json!("Down"),
+        Some(_) => json!("平"),
+        None => Value::Null,
+    }
+}
+
+fn agg_json(a: &Agg, names: &HashMap<String, String>) -> Value {
+    json!({
+        "wallet": a.wallet,
+        "name": names.get(&a.wallet).cloned().unwrap_or_default(),
+        "pnl": r4(a.pnl),
+        "volume": r4(a.volume),
+        "rounds": a.rounds,
+        "wins": a.wins,
+        "fee": r4(a.fee),
+        "maker": r4(a.maker),
+        "taker": r4(a.taker),
+        "first_ts": a.first_ts,
+        "last_ts": a.last_ts,
+    })
+}
+
+/// 一段时间里各个市场的轮次进度
+pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Result<Value> {
+    let mut days = Vec::new();
+    let (mut total, mut resolved, mut fetched, mut ended) = (0, 0, 0, 0);
+    for d in Clock::days_between(d1, d2) {
+        let s = store.day_status(m.key, &d, now).map_err(e)?;
+        total += s.total;
+        resolved += s.resolved;
+        fetched += s.fetched;
+        ended += s.ended;
+        days.push(json!({"day": d, "total": s.total, "resolved": s.resolved, "fetched": s.fetched, "ended": s.ended, "listed": s.listed_at > 0, "complete": s.complete}));
+    }
+    Ok(json!({"total": total, "resolved": resolved, "fetched": fetched, "ended": ended, "days": days}))
+}
+
+/// 排行榜
+pub fn board(store: &Store, m: &Market, d1: &str, d2: &str) -> Result<Value> {
+    let rows = store.board(m.key, d1, d2).map_err(e)?;
+    let names = store.all_names().map_err(e)?;
+    let volume: f64 = rows.iter().map(|a| a.taker).sum();
+    let fees: f64 = rows.iter().map(|a| a.fee).sum();
+    let winners = rows.iter().filter(|a| a.pnl > 0.0).count();
+    let losers = rows.iter().filter(|a| a.pnl < 0.0).count();
+    let gain: f64 = rows.iter().filter(|a| a.pnl > 0.0).map(|a| a.pnl).sum();
+    Ok(json!({
+        "market": m.key,
+        "from": d1,
+        "to": d2,
+        "rows": rows.iter().map(|a| agg_json(a, &names)).collect::<Vec<_>>(),
+        "summary": {
+            "addresses": rows.len(),
+            "volume": r4(volume),
+            "fees": r4(fees),
+            "winners": winners,
+            "losers": losers,
+            "gain": r4(gain),
+        }
+    }))
+}
+
+/// 全部市场合起来
+pub fn overall(store: &Store, list: &[&'static Market], d1: &str, d2: &str, address: Option<&str>) -> Result<Value> {
+    let rows = store.overall(d1, d2).map_err(e)?;
+    let names = store.all_names().map_err(e)?;
+    let wanted: HashMap<&str, usize> = list.iter().enumerate().map(|(i, m)| (m.key, i)).collect();
+    #[derive(Default)]
+    struct W {
+        pnl: f64,
+        volume: f64,
+        rounds: i64,
+        wins: i64,
+        fee: f64,
+        markets: Vec<(String, f64, f64, i64)>,
+    }
+    let mut per: HashMap<String, W> = HashMap::new();
+    let mut market_tot: HashMap<String, (usize, f64, f64)> = HashMap::new();
+    for (mk, a) in &rows {
+        if !wanted.contains_key(mk.as_str()) {
+            continue;
+        }
+        let w = per.entry(a.wallet.clone()).or_default();
+        w.pnl += a.pnl;
+        w.volume += a.volume;
+        w.rounds += a.rounds;
+        w.wins += a.wins;
+        w.fee += a.fee;
+        w.markets.push((mk.clone(), a.pnl, a.volume, a.rounds));
+        let t = market_tot.entry(mk.clone()).or_default();
+        t.0 += 1;
+        t.1 += a.taker;
+        t.2 += a.fee;
+    }
+    let mut list_rows: Vec<(String, W)> = per.into_iter().collect();
+    list_rows.sort_by(|a, b| b.1.pnl.partial_cmp(&a.1.pnl).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    let mut out_rows = Vec::with_capacity(list_rows.len());
+    let mut mine = Value::Null;
+    for (i, (wallet, w)) in list_rows.iter_mut().enumerate() {
+        w.markets.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap_or(std::cmp::Ordering::Equal));
+        let row = json!({
+            "rank": i + 1,
+            "wallet": wallet,
+            "name": names.get(wallet.as_str()).cloned().unwrap_or_default(),
+            "pnl": r4(w.pnl),
+            "volume": r4(w.volume),
+            "rounds": w.rounds,
+            "wins": w.wins,
+            "fee": r4(w.fee),
+            "markets": w.markets.iter().map(|(m, p, v, n)| json!([m, r4(*p), r4(*v), n])).collect::<Vec<_>>(),
+        });
+        if address == Some(wallet.as_str()) {
+            mine = row.clone();
+        }
+        if address.is_none() {
+            out_rows.push(row);
+        }
+    }
+    let summary = store.market_summary(d1, d2).map_err(e)?;
+    let sm: HashMap<String, (i64, i64, i64, f64)> = summary.into_iter().map(|(m, a, b, c, v)| (m, (a, b, c, v))).collect();
+    let markets_json: Vec<Value> = list
+        .iter()
+        .map(|m| {
+            let (n, vol, fee) = market_tot.get(m.key).cloned().unwrap_or_default();
+            let (total, resolved, fetched, gvol) = sm.get(m.key).cloned().unwrap_or_default();
+            json!({
+                "market": m.key, "label": m.label, "addresses": n, "volume": r4(vol), "fees": r4(fee),
+                "rounds": total, "resolved": resolved, "fetched": fetched, "gamma_volume": r4(gvol)
+            })
+        })
+        .collect();
+    let mut out = json!({ "from": d1, "to": d2, "addresses": list_rows.len(), "markets": markets_json });
+    if let Some(addr) = address {
+        out["address"] = json!(addr);
+        out["me"] = mine;
+        // 每天在各个市场的成交额
+        let wr = store.wallet_rounds(addr, d1, d2).map_err(e)?;
+        let mut daily: BTreeMap<String, BTreeMap<String, (f64, f64)>> = BTreeMap::new();
+        for d in Clock::days_between(d1, d2) {
+            daily.entry(d).or_default();
+        }
+        for (r, p, pnl) in &wr {
+            if !wanted.contains_key(r.market.as_str()) {
+                continue;
+            }
+            let e = daily.entry(r.day.clone()).or_default().entry(r.market.clone()).or_default();
+            e.0 += p.volume();
+            e.1 += pnl;
+        }
+        out["daily"] = Value::Array(
+            daily
+                .into_iter()
+                .rev()
+                .map(|(d, ms)| {
+                    let vol: f64 = ms.values().map(|x| x.0).sum();
+                    let pnl: f64 = ms.values().map(|x| x.1).sum();
+                    let mut v: Vec<_> = ms.into_iter().collect();
+                    v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap_or(std::cmp::Ordering::Equal));
+                    json!({"day": d, "volume": r4(vol), "pnl": r4(pnl), "markets": v.into_iter().map(|(m, (vv, pp))| json!([m, r4(vv), r4(pp)])).collect::<Vec<_>>()})
+                })
+                .collect(),
+        );
+    } else {
+        out["rows"] = Value::Array(out_rows);
+    }
+    Ok(out)
+}
+
+fn round_json(r: &RoundRow, p: &Pos, pnl: f64) -> Value {
+    json!({
+        "slug": r.slug,
+        "market": r.market,
+        "start_ts": r.start_ts,
+        "end_ts": r.end_ts,
+        "winner": winner_label(r.pay()),
+        "up_buy": [r4(p.buy_sh[0]), r4(p.buy_usd[0])],
+        "up_sell": [r4(p.sell_sh[0]), r4(p.sell_usd[0])],
+        "down_buy": [r4(p.buy_sh[1]), r4(p.buy_usd[1])],
+        "down_sell": [r4(p.sell_sh[1]), r4(p.sell_usd[1])],
+        "up_net": r4(p.net(0)),
+        "down_net": r4(p.net(1)),
+        "cash": r4(p.cash()),
+        "fee": r4(p.fee),
+        "maker": r4(p.maker_usd),
+        "taker": r4(p.taker_usd),
+        "fills": p.fills,
+        "first_ts": p.first_ts,
+        "last_ts": p.last_ts,
+        "pnl": r4(pnl),
+    })
+}
+
+/// 一个地址: 各市场盈亏 + 所选市场的每天、每小时、每一轮
+pub fn address(store: &Store, clock: &Clock, wallet: &str, m: &Market, d1: &str, d2: &str) -> Result<Value> {
+    let all = store.wallet_rounds(wallet, d1, d2).map_err(e)?;
+    let name = store.names(&[wallet]).map_err(e)?.remove(wallet).unwrap_or_default();
+    // 各市场
+    let mut per_market: BTreeMap<String, (f64, f64, i64, i64, f64)> = BTreeMap::new();
+    for (r, p, pnl) in &all {
+        let x = per_market.entry(r.market.clone()).or_default();
+        x.0 += pnl;
+        x.1 += p.volume();
+        x.2 += 1;
+        x.3 += (*pnl > 0.0) as i64;
+        x.4 += p.fee;
+    }
+    let mut markets_json: Vec<(f64, Value)> = per_market
+        .iter()
+        .map(|(k, x)| {
+            let label = markets::find(k).map(|m| m.label).unwrap_or("");
+            (x.0.abs(), json!({"market": k, "label": label, "pnl": r4(x.0), "volume": r4(x.1), "rounds": x.2, "wins": x.3, "fee": r4(x.4)}))
+        })
+        .collect();
+    markets_json.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    // 所选市场
+    let mine: Vec<&(RoundRow, Pos, f64)> = all.iter().filter(|(r, _, _)| r.market == m.key).collect();
+    let mut daily: BTreeMap<String, (f64, f64, i64, i64)> = BTreeMap::new();
+    for d in Clock::days_between(d1, d2) {
+        daily.insert(d, Default::default());
+    }
+    let mut hours = vec![(0.0f64, 0.0f64, 0i64, 0i64); 24];
+    let (mut pnl_t, mut vol_t, mut wins, mut fee_t, mut maker_t, mut taker_t) = (0.0, 0.0, 0, 0.0, 0.0, 0.0);
+    let (mut both, mut up_only, mut down_only) = (0, 0, 0);
+    let mut rounds_json = Vec::with_capacity(mine.len());
+    for (r, p, pnl) in &mine {
+        let d = daily.entry(r.day.clone()).or_default();
+        d.0 += pnl;
+        d.1 += p.volume();
+        d.2 += 1;
+        d.3 += (*pnl > 0.0) as i64;
+        let h = &mut hours[clock.hour_of(r.start_ts) as usize];
+        h.0 += pnl;
+        h.1 += p.volume();
+        h.2 += 1;
+        h.3 += (*pnl > 0.0) as i64;
+        pnl_t += pnl;
+        vol_t += p.volume();
+        wins += (*pnl > 0.0) as i64;
+        fee_t += p.fee;
+        maker_t += p.maker_usd;
+        taker_t += p.taker_usd;
+        let up = p.buy_sh[0] > 0.0;
+        let dn = p.buy_sh[1] > 0.0;
+        match (up, dn) {
+            (true, true) => both += 1,
+            (true, false) => up_only += 1,
+            (false, true) => down_only += 1,
+            _ => {}
+        }
+        rounds_json.push(round_json(r, p, *pnl));
+    }
+    rounds_json.reverse();
+    let n = mine.len() as i64;
+    let maker_share = if maker_t + taker_t > 0.0 { maker_t / (maker_t + taker_t) } else { 0.0 };
+    let style = if n == 0 {
+        "".to_string()
+    } else if maker_share >= 0.8 && both as f64 >= 0.5 * n as f64 {
+        "像做市商: 主要挂单, 多数轮次 Up、Down 两边都买".to_string()
+    } else if maker_share >= 0.7 {
+        "主要挂单(maker)".to_string()
+    } else if maker_share <= 0.2 {
+        if both as f64 >= 0.5 * n as f64 { "主要吃单, 常常两边都买(对冲 / 套利)".to_string() } else { "主要吃单(taker), 押一边".to_string() }
+    } else {
+        "挂单、吃单都有".to_string()
+    };
+    Ok(json!({
+        "wallet": wallet,
+        "name": name,
+        "market": m.key,
+        "from": d1,
+        "to": d2,
+        "markets": markets_json.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        "total": {
+            "pnl": r4(pnl_t), "volume": r4(vol_t), "rounds": n, "wins": wins, "fee": r4(fee_t),
+            "maker": r4(maker_t), "taker": r4(taker_t), "maker_share": r4(maker_share),
+            "both": both, "up_only": up_only, "down_only": down_only, "style": style,
+        },
+        "daily": daily.into_iter().map(|(d, x)| json!({"day": d, "pnl": r4(x.0), "volume": r4(x.1), "rounds": x.2, "wins": x.3})).collect::<Vec<_>>(),
+        "hours": hours.into_iter().enumerate().map(|(h, x)| json!({"hour": h, "pnl": r4(x.0), "volume": r4(x.1), "rounds": x.2, "wins": x.3})).collect::<Vec<_>>(),
+        "rounds": rounds_json,
+    }))
+}
+
+/// 某个市场某一天的全部轮次
+pub fn rounds_day(store: &Store, m: &Market, day: &str) -> Result<Value> {
+    let rounds = store.rounds_of(m.key, day).map_err(e)?;
+    let ext = store.round_extremes(m.key, day).map_err(e)?;
+    let mut wallets: Vec<&str> = Vec::new();
+    for ((a, _), (b, _)) in ext.values() {
+        wallets.push(a);
+        wallets.push(b);
+    }
+    let names = store.names(&wallets).map_err(e)?;
+    let named = |w: &str| json!([w, names.get(w).cloned().unwrap_or_default()]);
+    let (mut up, mut down) = (0, 0);
+    let list: Vec<Value> = rounds
+        .iter()
+        .map(|r| {
+            match r.pay() {
+                Some((u, d)) if u > d => up += 1,
+                Some((u, d)) if d > u => down += 1,
+                _ => {}
+            }
+            let x = ext.get(&r.slug);
+            json!({
+                "slug": r.slug, "title": r.title, "start_ts": r.start_ts, "end_ts": r.end_ts,
+                "winner": winner_label(r.pay()), "volume": r4(r.volume), "fetched": r.fetched,
+                "fills": r.fills, "traders": r.traders, "fee_rate": r.fee_rate,
+                "best": x.map(|((w, p), _)| json!({"who": named(w), "pnl": r4(*p)})),
+                "worst": x.map(|(_, (w, p))| json!({"who": named(w), "pnl": r4(*p)})),
+            })
+        })
+        .collect();
+    Ok(json!({"market": m.key, "day": day, "up": up, "down": down, "rounds": list}))
+}
+
+/// 单轮: 每个地址的盈亏 + 逐笔成交(成交是现拉的)
+pub fn round_detail(store: &Store, r: &RoundRow, fills: &[Fill]) -> Result<Value> {
+    let pay = r.pay();
+    // 参与的地址: 有缓存用缓存; 没有(还没结算或还没拉)就用现拉的成交算
+    let mut parts: Vec<(Pos, Option<f64>)> = if r.fetched {
+        store.round_positions(&r.slug).map_err(e)?.into_iter().map(|(p, v)| (p, Some(v))).collect()
+    } else {
+        let mut infos = HashMap::new();
+        infos.insert(r.condition_id.clone(), crate::pnl::RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp });
+        let mut v: Vec<(Pos, Option<f64>)> = crate::pnl::aggregate(fills, &infos)
+            .into_iter()
+            .map(|p| {
+                let pnl = pay.map(|pp| p.pnl(pp));
+                (p, pnl)
+            })
+            .collect();
+        v.sort_by(|a, b| b.0.volume().partial_cmp(&a.0.volume()).unwrap_or(std::cmp::Ordering::Equal));
+        v
+    };
+    parts.truncate(2000);
+    let mut wallets: Vec<&str> = parts.iter().map(|(p, _)| p.wallet.as_str()).collect();
+    wallets.extend(fills.iter().map(|f| f.wallet.as_str()));
+    wallets.sort();
+    wallets.dedup();
+    let mut names = store.names(&wallets).map_err(e)?;
+    for f in fills {
+        if !f.name.is_empty() {
+            names.entry(f.wallet.clone()).or_insert_with(|| f.name.clone());
+        }
+    }
+    let participants: Vec<Value> = parts
+        .iter()
+        .map(|(p, pnl)| {
+            json!({
+                "wallet": p.wallet, "name": names.get(&p.wallet).cloned().unwrap_or_default(),
+                "up_buy": [r4(p.buy_sh[0]), r4(p.buy_usd[0])], "up_sell": [r4(p.sell_sh[0]), r4(p.sell_usd[0])],
+                "down_buy": [r4(p.buy_sh[1]), r4(p.buy_usd[1])], "down_sell": [r4(p.sell_sh[1]), r4(p.sell_usd[1])],
+                "up_net": r4(p.net(0)), "down_net": r4(p.net(1)), "cash": r4(p.cash()),
+                "fee": r4(p.fee), "maker": r4(p.maker_usd), "taker": r4(p.taker_usd), "fills": p.fills,
+                "first_ts": p.first_ts, "last_ts": p.last_ts, "pnl": pnl.map(r4),
+            })
+        })
+        .collect();
+    // 逐笔: 只列吃单那一边(每笔撮合一行), 写上对手(挂单的)是谁
+    let mut makers: HashMap<&str, Vec<&Fill>> = HashMap::new();
+    for f in fills.iter().filter(|f| !f.taker) {
+        makers.entry(f.tx.as_str()).or_default().push(f);
+    }
+    let trades: Vec<Value> = fills
+        .iter()
+        .filter(|f| f.taker)
+        .map(|f| {
+            let cps: Vec<Value> = makers
+                .get(f.tx.as_str())
+                .map(|v| v.iter().filter(|m| m.wallet != f.wallet).take(12).map(|m| json!([m.wallet, m.buy, m.outcome, r4(m.size), r4(m.price)])).collect())
+                .unwrap_or_default();
+            json!([f.ts, f.wallet, f.buy, f.outcome, r4(f.size), r4(f.price), cps])
+        })
+        .collect();
+    let mut name_list: Vec<(String, String)> = names.into_iter().collect();
+    name_list.sort();
+    Ok(json!({
+        "round": {
+            "slug": r.slug, "market": r.market, "title": r.title, "start_ts": r.start_ts, "end_ts": r.end_ts,
+            "winner": winner_label(pay), "volume": r4(r.volume), "fetched": r.fetched, "fee_rate": r.fee_rate,
+            "condition_id": r.condition_id,
+        },
+        "participants": participants,
+        "trades": trades,
+        "names": name_list.into_iter().map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<String, Value>>(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounding() {
+        assert_eq!(r4(1.234_56), 1.2346);
+        assert_eq!(r4(f64::NAN), 0.0);
+        assert_eq!(winner_label(Some((0.0, 1.0))), json!("Down"));
+        assert_eq!(winner_label(None), Value::Null);
+    }
+}

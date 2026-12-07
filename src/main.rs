@@ -1,0 +1,454 @@
+//! `poly`: Polymarket 加密涨跌市场的盈亏统计。
+//!
+//! - `poly web`  网页看板(排行榜、全部市场、地址页、轮次复盘、观察列表)
+//! - `poly rank` 某一天(或几天)某个市场所有地址的盈亏排行榜
+//! - `poly pnl`  一个(或几个)地址每天的盈亏
+
+mod api;
+mod clock;
+mod markets;
+mod pnl;
+mod report;
+mod store;
+mod sync;
+mod web;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::{Args, Parser, Subcommand};
+
+use crate::api::Client;
+use crate::clock::Clock;
+use crate::markets::Market;
+use crate::sync::Engine;
+
+#[derive(Parser)]
+#[command(name = "poly", version, about = "Polymarket 加密涨跌市场(BTC / ETH / SOL / XRP)的盈亏统计: 网页看板、排行榜、单地址每日盈亏")]
+struct Cli {
+    #[command(flatten)]
+    common: Common,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args, Clone)]
+struct Common {
+    /// 管哪些市场, 逗号分隔(第一个是默认打开的); 不写就是全部 20 个
+    #[arg(long, global = true, env = "POLY_SERIES", default_value = "")]
+    series: String,
+    /// 缓存放在哪个目录
+    #[arg(long, global = true, env = "POLY_CACHE_DIR", default_value = "cache")]
+    cache_dir: PathBuf,
+    /// 按哪个时区划分每一天
+    #[arg(long, global = true, env = "POLY_TZ", default_value = "Asia/Shanghai")]
+    tz: String,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 网页看板
+    Web(WebArgs),
+    /// 盈利地址排行榜
+    Rank(RankArgs),
+    /// 单个(或几个)地址每天的盈亏
+    Pnl(PnlArgs),
+}
+
+#[derive(Args)]
+struct WebArgs {
+    /// 监听的地址; 对外开放用 0.0.0.0(必须设访问密码)
+    #[arg(long, env = "POLY_HOST", default_value = "127.0.0.1")]
+    host: String,
+    /// 端口(部署平台给的 PORT 优先)
+    #[arg(long, env = "PORT", default_value_t = 8787)]
+    port: u16,
+    /// 自动补拉今天往前几天(含今天)
+    #[arg(long, env = "POLY_BACKFILL", default_value_t = 2)]
+    backfill: u32,
+    /// 同时拉几批成交
+    #[arg(long, env = "POLY_WORKERS", default_value_t = 8)]
+    workers: usize,
+    /// 观察列表文件
+    #[arg(long, env = "POLY_WATCHLIST", default_value = "watchlist.json")]
+    watchlist: PathBuf,
+    /// 备注名文件(默认和观察列表放在同一个目录)
+    #[arg(long, env = "POLY_REMARKS")]
+    remarks: Option<PathBuf>,
+    /// 访问密码(至少 8 位); 对外开放时必须设
+    #[arg(long, env = "POLY_WEB_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
+    /// 对外开放但不要密码(前面已经另有访问控制时才用)
+    #[arg(long, env = "POLY_WEB_NO_PASSWORD", default_value_t = false)]
+    no_password: bool,
+    /// 只看缓存, 不在后台拉新数据
+    #[arg(long, default_value_t = false)]
+    offline: bool,
+}
+
+#[derive(Args)]
+struct RankArgs {
+    /// 哪一天(YYYY-MM-DD), 默认今天
+    #[arg(long)]
+    date: Option<String>,
+    /// 往前合计几天(含 --date 那天)
+    #[arg(long, default_value_t = 1)]
+    days: u32,
+    /// 列前多少名
+    #[arg(long, default_value_t = 30)]
+    top: usize,
+    /// 再把亏得最多的列多少名
+    #[arg(long, default_value_t = 10)]
+    bottom: usize,
+    /// 全部名次写进这个 CSV 文件
+    #[arg(long)]
+    csv: Option<PathBuf>,
+    /// 只看缓存, 不联网
+    #[arg(long, default_value_t = false)]
+    offline: bool,
+}
+
+#[derive(Args)]
+struct PnlArgs {
+    /// 地址, 多个用逗号分隔
+    #[arg(long, env = "POLY_ADDRESS")]
+    address: String,
+    /// 看最近几天
+    #[arg(long, default_value_t = 7)]
+    days: u32,
+    /// 到哪一天为止(默认今天)
+    #[arg(long)]
+    end: Option<String>,
+}
+
+/// 读当前目录下的 `.env`(环境变量里已经有值的不覆盖); `POLY_` 开头但是空的变量当作没设
+fn load_env() {
+    if let Ok(text) = std::fs::read_to_string(".env") {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = v.trim().trim_matches('"').trim_matches('\'');
+                if !k.is_empty() && std::env::var_os(k).map(|x| x.is_empty()).unwrap_or(true) && !v.is_empty() {
+                    std::env::set_var(k, v);
+                }
+            }
+        }
+    }
+    let empty: Vec<String> = std::env::vars().filter(|(k, v)| (k.starts_with("POLY_") || k == "PORT") && v.trim().is_empty()).map(|(k, _)| k).collect();
+    for k in empty {
+        std::env::remove_var(k);
+    }
+}
+
+fn main() {
+    load_env();
+    let cli = Cli::parse();
+    if let Err(e) = run(cli) {
+        eprintln!("出错了: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    let clock = Clock::new(&cli.common.tz)?;
+    let list = markets::parse_list(&cli.common.series)?;
+    if list.len() > 40 {
+        return Err("--series 最多 40 个".into());
+    }
+    let db = cli.common.cache_dir.join("poly.sqlite3");
+    let client = Arc::new(Client::new());
+    match cli.cmd {
+        Cmd::Web(a) => cmd_web(a, client, db, clock, list),
+        Cmd::Rank(a) => cmd_rank(a, client, db, clock, list[0]),
+        Cmd::Pnl(a) => cmd_pnl(a, client, db, clock, list),
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec<&'static Market>) -> Result<(), String> {
+    let password = a.password.filter(|p| !p.is_empty());
+    if let Some(p) = &password {
+        if p.chars().count() < 8 {
+            return Err("访问密码至少 8 位(POLY_WEB_PASSWORD)".into());
+        }
+    }
+    if !is_loopback(&a.host) && password.is_none() && !a.no_password {
+        return Err(format!(
+            "看板要在 {} 上对外开放, 必须设访问密码: 环境变量 POLY_WEB_PASSWORD=至少8位的密码\n\
+             (前面已经另有访问控制的, 设 POLY_WEB_NO_PASSWORD=1 才可以不要密码)",
+            a.host
+        ));
+    }
+    let remarks = a.remarks.unwrap_or_else(|| a.watchlist.with_file_name("remarks.json"));
+    let engine = Arc::new(Engine::new(client, db.clone(), clock, list.clone(), a.backfill, a.workers));
+    engine.open_store()?;
+    eprintln!(
+        "缓存: {}  时区: {}  市场: {} 个({} 等)  自动补拉最近 {} 天",
+        db.display(),
+        engine.clock.name,
+        list.len(),
+        list[0].label,
+        a.backfill
+    );
+    if !a.offline {
+        let e = engine.clone();
+        std::thread::spawn(move || e.run_forever());
+    }
+    web::serve(
+        engine,
+        web::WebConfig {
+            host: a.host,
+            port: a.port,
+            password,
+            watch_path: a.watchlist,
+            remarks_path: remarks,
+            threads: 8,
+        },
+    )
+}
+
+fn money(x: f64) -> String {
+    let sign = if x < 0.0 { "-" } else { "" };
+    let v = x.abs();
+    let int = v.trunc() as u64;
+    let frac = ((v - v.trunc()) * 100.0).round() as u64;
+    let (int, frac) = if frac >= 100 { (int + 1, 0) } else { (int, frac) };
+    let s = int.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{sign}{out}.{frac:02}")
+}
+
+fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'static Market) -> Result<(), String> {
+    let end = a.date.unwrap_or_else(|| clock.today());
+    if !Clock::valid_day(&end) {
+        return Err(format!("日期写得不对: {end}"));
+    }
+    let first = Clock::first_day(&end, a.days.clamp(1, 60)).ok_or("日期写得不对")?;
+    let days = Clock::days_between(&first, &end);
+    let engine = Engine::new(client, db, clock, vec![m], 1, 4);
+    if !a.offline {
+        eprintln!("同步 {} {first} ~ {end} ……", m.label);
+        let n = engine.sync_until_done(&days, true)?;
+        eprintln!("同步完了(这次拉了 {n} 轮)");
+    }
+    let store = engine.open_store()?;
+    let v = report::board(&store, m, &first, &end)?;
+    let prog = report::progress(&store, m, &first, &end, Clock::now())?;
+    let rows = v["rows"].as_array().cloned().unwrap_or_default();
+    println!(
+        "\nPolymarket {}  {}{}  (时区 {})",
+        m.label,
+        first,
+        if first == end { String::new() } else { format!(" ~ {end}") },
+        engine.clock.name
+    );
+    println!(
+        "已结算并统计 {} 轮 / 共 {} 轮;  {} 个地址, 成交额 {} USDC, 估算手续费 {}",
+        prog["fetched"], prog["total"], rows.len(), money(v["summary"]["volume"].as_f64().unwrap_or(0.0)), money(v["summary"]["fees"].as_f64().unwrap_or(0.0))
+    );
+    let print = |i: usize, r: &serde_json::Value| {
+        let rounds = r["rounds"].as_i64().unwrap_or(0);
+        let wins = r["wins"].as_i64().unwrap_or(0);
+        let name = r["name"].as_str().unwrap_or("");
+        println!(
+            "{:>5}  {:<42}  {:>14}  {:>14}  {:>5}  {:>6}  {}",
+            i + 1,
+            r["wallet"].as_str().unwrap_or(""),
+            money(r["pnl"].as_f64().unwrap_or(0.0)),
+            money(r["volume"].as_f64().unwrap_or(0.0)),
+            rounds,
+            if rounds > 0 { format!("{:.0}%", wins as f64 * 100.0 / rounds as f64) } else { "-".into() },
+            name.chars().take(20).collect::<String>()
+        );
+    };
+    println!("\n{:>5}  {:<42}  {:>14}  {:>14}  {:>5}  {:>6}  昵称", "名次", "地址", "盈亏", "成交额", "轮数", "胜率");
+    for (i, r) in rows.iter().enumerate().take(a.top) {
+        print(i, r);
+    }
+    if a.bottom > 0 && rows.len() > a.top {
+        println!("  ……");
+        let from = rows.len().saturating_sub(a.bottom).max(a.top);
+        for (i, r) in rows.iter().enumerate().skip(from) {
+            print(i, r);
+        }
+    }
+    if let Some(path) = a.csv {
+        let mut out = String::from("\u{feff}名次,地址,昵称,盈亏,成交额,轮数,赚钱的轮数,估算手续费,挂单成交额,吃单成交额\n");
+        for (i, r) in rows.iter().enumerate() {
+            out.push_str(&format!(
+                "{},{},{},{:.4},{:.2},{},{},{:.4},{:.2},{:.2}\n",
+                i + 1,
+                r["wallet"].as_str().unwrap_or(""),
+                r["name"].as_str().unwrap_or("").replace([',', '"', '\n'], " "),
+                r["pnl"].as_f64().unwrap_or(0.0),
+                r["volume"].as_f64().unwrap_or(0.0),
+                r["rounds"],
+                r["wins"],
+                r["fee"].as_f64().unwrap_or(0.0),
+                r["maker"].as_f64().unwrap_or(0.0),
+                r["taker"].as_f64().unwrap_or(0.0)
+            ));
+        }
+        std::fs::write(&path, out).map_err(|e| format!("写不了 {}: {e}", path.display()))?;
+        eprintln!("全部 {} 个地址写进了 {}", rows.len(), path.display());
+    }
+    Ok(())
+}
+
+fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec<&'static Market>) -> Result<(), String> {
+    let end = a.end.unwrap_or_else(|| clock.today());
+    if !Clock::valid_day(&end) {
+        return Err(format!("日期写得不对: {end}"));
+    }
+    let first = Clock::first_day(&end, a.days.clamp(1, 400)).ok_or("日期写得不对")?;
+    let (s, _) = clock.bounds(&first).ok_or("日期写得不对")?;
+    let (_, e) = clock.bounds(&end).ok_or("日期写得不对")?;
+    let store = store::Store::open(&db, &clock).map_err(|e| e.to_string())?;
+    let wanted: HashMap<&str, &Market> = list.iter().map(|m| (m.key, *m)).collect();
+    for addr in a.address.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()) {
+        if !web::is_address(&addr) {
+            return Err(format!("地址写得不对: {addr}"));
+        }
+        eprintln!("拉 {addr} 在 {first} ~ {end} 的成交 ……");
+        // 开盘前就能下单, 往前多拉一天; 收盘后才结算的往后多拉一天
+        let fills = client.fills(&format!("user={addr}&start={}&end={}", s - 86_400, e + 86_400)).map_err(|e| e.to_string())?;
+        let mut by_slug: BTreeMap<String, Vec<api::Fill>> = BTreeMap::new();
+        for f in fills {
+            if let Some(m) = markets::of_slug(&f.slug) {
+                if wanted.contains_key(m.key) {
+                    by_slug.entry(f.slug.clone()).or_default().push(f);
+                }
+            }
+        }
+        // (日期 → (盈亏, 成交额, 轮数, 赚的轮数, 手续费)), 还有每个市场的
+        let mut daily: BTreeMap<String, (f64, f64, i64, i64, f64)> = BTreeMap::new();
+        let mut per_market: BTreeMap<&str, (f64, f64, i64, i64)> = BTreeMap::new();
+        let mut open = 0;
+        // 这些轮次的结算结果: 每个 (市场, 日期) 向 Gamma 列一次(比一轮一轮问快得多)
+        let mut need: BTreeMap<(&'static str, String), ()> = BTreeMap::new();
+        by_slug.retain(|slug, _| {
+            let ts: i64 = slug.rsplit_once('-').and_then(|x| x.1.parse().ok()).unwrap_or(0);
+            let d = clock.day_of(ts);
+            d >= first && d <= end
+        });
+        for slug in by_slug.keys() {
+            let known = store.round(slug).map_err(|e| e.to_string())?.map(|r| r.pay().is_some()).unwrap_or(false);
+            if !known {
+                let m = markets::of_slug(slug).unwrap();
+                let ts: i64 = slug.rsplit_once('-').and_then(|x| x.1.parse().ok()).unwrap_or(0);
+                need.insert((m.key, clock.day_of(ts)), ());
+            }
+        }
+        for (mk, day) in need.keys() {
+            let m = markets::find(mk).unwrap();
+            let Some((ds, de)) = clock.bounds(day) else { continue };
+            let rounds = client.rounds_ending(m.series_id, &m.slug_prefix(), ds + m.secs - 1, de + m.secs - 1).map_err(|e| e.to_string())?;
+            store.upsert_rounds(m.key, &rounds, &clock).map_err(|e| e.to_string())?;
+        }
+        for (slug, fills) in by_slug {
+            let mut row = store.round(&slug).map_err(|e| e.to_string())?;
+            if row.is_none() {
+                if let Some(r) = client.round_by_slug(&slug).map_err(|e| e.to_string())? {
+                    let m = markets::of_slug(&slug).unwrap();
+                    store.upsert_rounds(m.key, &[r], &clock).map_err(|e| e.to_string())?;
+                    row = store.round(&slug).map_err(|e| e.to_string())?;
+                }
+            }
+            let Some(r) = row else { continue };
+            if r.day < first || r.day > end {
+                continue;
+            }
+            let Some(pay) = r.pay() else {
+                open += 1;
+                continue;
+            };
+            let mut infos = HashMap::new();
+            infos.insert(r.condition_id.clone(), pnl::RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp });
+            let pos = pnl::aggregate(&fills, &infos);
+            let p: f64 = pos.iter().map(|x| x.pnl(pay)).sum();
+            let v: f64 = pos.iter().map(|x| x.volume()).sum();
+            let fee: f64 = pos.iter().map(|x| x.fee).sum();
+            let d = daily.entry(r.day.clone()).or_default();
+            d.0 += p;
+            d.1 += v;
+            d.2 += 1;
+            d.3 += (p > 0.0) as i64;
+            d.4 += fee;
+            let mk = markets::find(&r.market).map(|m| m.label).unwrap_or("");
+            let pm = per_market.entry(mk).or_default();
+            pm.0 += p;
+            pm.1 += v;
+            pm.2 += 1;
+            pm.3 += (p > 0.0) as i64;
+        }
+        println!("\n地址 {addr}  {first} ~ {end}  (时区 {})", clock.name);
+        println!("{:<10}  {:>14}  {:>14}  {:>6}  {:>6}  {:>10}", "日期", "盈亏", "成交额", "轮数", "胜率", "估算手续费");
+        let mut tot = (0.0, 0.0, 0, 0, 0.0);
+        for d in Clock::days_between(&first, &end) {
+            let x = daily.get(&d).cloned().unwrap_or_default();
+            tot.0 += x.0;
+            tot.1 += x.1;
+            tot.2 += x.2;
+            tot.3 += x.3;
+            tot.4 += x.4;
+            println!(
+                "{:<10}  {:>14}  {:>14}  {:>6}  {:>6}  {:>10}",
+                d,
+                money(x.0),
+                money(x.1),
+                x.2,
+                if x.2 > 0 { format!("{:.0}%", x.3 as f64 * 100.0 / x.2 as f64) } else { "-".into() },
+                money(x.4)
+            );
+        }
+        println!(
+            "{:<10}  {:>14}  {:>14}  {:>6}  {:>6}  {:>10}",
+            "合计",
+            money(tot.0),
+            money(tot.1),
+            tot.2,
+            if tot.2 > 0 { format!("{:.0}%", tot.3 as f64 * 100.0 / tot.2 as f64) } else { "-".into() },
+            money(tot.4)
+        );
+        if !per_market.is_empty() {
+            println!("\n各市场:");
+            let mut v: Vec<_> = per_market.into_iter().collect();
+            v.sort_by(|a, b| b.1 .0.abs().partial_cmp(&a.1 .0.abs()).unwrap_or(std::cmp::Ordering::Equal));
+            for (m, x) in v {
+                println!("  {:<12} 盈亏 {:>12}  成交额 {:>12}  {} 轮", m, money(x.0), money(x.1), x.2);
+            }
+        }
+        if open > 0 {
+            println!("(另有 {open} 轮还没结算, 没算在内)");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn money_format() {
+        assert_eq!(money(1234567.891), "1,234,567.89");
+        assert_eq!(money(-0.005), "-0.01");
+        assert_eq!(money(999.999), "1,000.00");
+        assert_eq!(money(0.0), "0.00");
+    }
+}

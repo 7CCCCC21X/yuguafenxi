@@ -1,0 +1,571 @@
+// 各个页面: 排行榜、全部市场、地址、轮次复盘、单轮、观察列表。
+(function () {
+  'use strict';
+  var PB = window.PB, h = PB.h, fmt = PB.fmt, charts = PB.charts;
+  var views = PB.views = PB.views || {};
+  var ui = PB.ui = PB.ui || {};
+
+  // ---------- 小部件 ----------
+  ui.marketLabel = function (key) {
+    var m = (PB.meta.markets || []).filter(function (x) { return x.key === key; })[0];
+    return m ? m.label : key;
+  };
+  ui.displayName = function (wallet, name) {
+    var r = PB.remarks[wallet];
+    return r || name || '';
+  };
+  // 地址(带备注名 / 昵称), 点了去地址页
+  ui.who = function (wallet, name, opts) {
+    opts = opts || {};
+    var remark = PB.remarks[wallet];
+    var label = remark || name;
+    var star = PB.watched[wallet] ? h('span.star', { title: '在观察列表里' }, ' ★') : null;
+    var a = h('a.who', { href: PB.link('address', wallet), title: wallet },
+      label ? h('span.wname' + (remark ? '.remark' : ''), label, star) : null,
+      h('span.waddr' + (label ? '.sub' : ''), fmt.addr(wallet), label ? null : star));
+    return a;
+  };
+  ui.money = function (x, signed) {
+    return h('span.num.' + PB.tone(signed === false ? 0 : x), signed === false ? fmt.money(x) : fmt.signed(x));
+  };
+  ui.card = function (title, body, extra) {
+    return h('section.card', title || extra ? h('div.cardhead', title ? h('h3', title) : null, extra ? h('div.cardextra', extra) : null) : null, body);
+  };
+  ui.stat = function (label, value, sub, cls) {
+    return h('div.stat' + (cls ? '.' + cls : ''), h('div.statlabel', label), h('div.statvalue', value), sub ? h('div.statsub', sub) : null);
+  };
+  ui.empty = function (text) { return h('p.empty', text); };
+  ui.error = function (e) { return h('p.error', '出错了: ' + (e && e.message || e)); };
+  ui.seg = function (options, value, onpick) {
+    return h('div.seg', options.map(function (o) {
+      return h('button' + (o[0] === value ? '.on' : ''), { type: 'button', onclick: function () { onpick(o[0]); } }, o[1]);
+    }));
+  };
+
+  // 进度: 这段日期里的轮次统计到哪了
+  ui.progress = function (p, label) {
+    if (!p) return null;
+    var done = p.fetched, total = p.total, resolved = p.resolved;
+    var listedAll = (p.days || []).every(function (d) { return d.listed; });
+    var text;
+    if (!listedAll && total === 0) text = '正在向 Polymarket 列出这段日期的轮次 ……';
+    else if (done < resolved) text = '已统计 ' + done + ' 轮 / 已结算 ' + resolved + ' 轮(后台正在拉成交, 页面会自己更新)';
+    else text = '已统计 ' + done + ' 轮' + (total > resolved ? ', 还有 ' + (total - resolved) + ' 轮没开始或没结算' : '');
+    var pct = resolved ? Math.round(done * 100 / Math.max(1, resolved)) : 0;
+    var busy = done < resolved || (!listedAll && total === 0);
+    return h('div.progress' + (busy ? '.busy' : ''), h('span', (label ? label + ': ' : '') + text),
+      busy && resolved ? h('div.pbar', h('i', { style: { width: pct + '%' } })) : null);
+  };
+
+  // 能排序的表: cols = [{label, key, num, get(row) 排序用, cell(row, i), cls}], opts = {limit, rowClick, sortKey, desc, onSort}
+  ui.table = function (cols, rows, opts) {
+    opts = opts || {};
+    var state = { key: opts.sortKey || null, desc: opts.desc !== false, limit: opts.limit || 200 };
+    var wrap = h('div.tablewrap');
+    function sorted() {
+      if (!state.key) return rows;
+      var col = cols.filter(function (c) { return c.key === state.key; })[0];
+      if (!col || !col.get) return rows;
+      var out = rows.slice();
+      out.sort(function (a, b) {
+        var x = col.get(a), y = col.get(b);
+        if (x == null) return 1;
+        if (y == null) return -1;
+        var c = typeof x === 'string' ? x.localeCompare(y) : x - y;
+        return state.desc ? -c : c;
+      });
+      return out;
+    }
+    function draw() {
+      wrap.innerHTML = '';
+      var list = sorted();
+      var head = h('tr', cols.map(function (c) {
+        var on = state.key === c.key;
+        return h('th' + (c.num ? '.num' : '') + (c.get ? '.sortable' : '') + (c.cls ? '.' + c.cls : ''), {
+          onclick: c.get ? function () {
+            if (state.key === c.key) state.desc = !state.desc; else { state.key = c.key; state.desc = c.num !== false; }
+            draw();
+          } : null, title: c.tip || null
+        }, c.label, on ? (state.desc ? ' ↓' : ' ↑') : '');
+      }));
+      var body = h('tbody', list.slice(0, state.limit).map(function (r, i) {
+        var tr = h('tr' + (opts.rowClick ? '.click' : '') + (opts.rowClass ? opts.rowClass(r) : ''), cols.map(function (c) {
+          return h('td' + (c.num ? '.num' : '') + (c.cls ? '.' + c.cls : ''), c.cell(r, i));
+        }));
+        if (opts.rowClick) tr.addEventListener('click', function (e) { if (e.target.closest('a,button,input')) return; opts.rowClick(r); });
+        return tr;
+      }));
+      wrap.appendChild(h('table.tbl', h('thead', head), body));
+      if (list.length > state.limit) {
+        wrap.appendChild(h('div.more', h('button', { type: 'button', onclick: function () { state.limit += 300; draw(); } },
+          '再显示 ' + Math.min(300, list.length - state.limit) + ' 行(共 ' + list.length + ' 行)')));
+      }
+      if (!list.length) wrap.appendChild(ui.empty(opts.empty || '没有数据'));
+    }
+    draw();
+    return wrap;
+  };
+
+  function winnerTag(w) {
+    if (!w) return h('span.tag.wait', '未结算');
+    return h('span.tag.' + (w === 'Up' ? 'up' : w === 'Down' ? 'down' : 'flat'), w);
+  }
+  ui.winnerTag = winnerTag;
+
+  function spanLabel(ctx) {
+    return ctx.d1 === ctx.d2 ? PB.dates.label(ctx.d2) : ctx.d1.slice(5) + ' ~ ' + ctx.d2.slice(5) + '(' + ctx.days + ' 天)';
+  }
+
+  // ---------- 排行榜 ----------
+  views.board = {
+    title: '排行榜',
+    keepsParams: true,
+    load: function (ctx) { return PB.api('/api/board?' + PB.qs({ market: ctx.market, end: ctx.end, days: ctx.days })); },
+    render: function (ctx, data, el) {
+      var s = data.summary, rows = data.rows;
+      rows.forEach(function (r, i) { r.rank = i + 1; });
+      var q = ctx.params.q || '', minRounds = +(ctx.params.min || 0), onlyWatch = ctx.params.w === '1';
+      el.appendChild(h('div.pagehead',
+        h('h2', ui.marketLabel(ctx.market) + ' · 盈利排行榜'),
+        h('div.pagesub', spanLabel(ctx) + ' · 时区 ' + PB.meta.tz + ' · 手续费按费率估算, 不含挂单返佣')));
+      el.appendChild(ui.progress(data.progress));
+      el.appendChild(h('div.stats',
+        ui.stat('地址', fmt.money(s.addresses, 0), s.winners + ' 个赚 · ' + s.losers + ' 个亏'),
+        ui.stat('成交额', fmt.compact(s.volume) + ' USDC', '按吃单那一边算'),
+        ui.stat('赚钱的地址共赚', fmt.compact(s.gain), null, 'gain'),
+        ui.stat('估算手续费', fmt.compact(s.fees), '只收吃单的'),
+        ui.stat('已统计轮数', String(data.progress.fetched), '共 ' + data.progress.total + ' 轮')));
+      var search = h('input.search', { type: 'search', placeholder: '搜地址 / 备注名 / 昵称', value: q });
+      var minSel = h('select', [0, 2, 5, 10, 20, 50].map(function (n) { return h('option', { value: n, selected: n === minRounds }, n ? '至少 ' + n + ' 轮' : '轮数不限'); }));
+      var watchBox = h('label.check', h('input', { type: 'checkbox', checked: onlyWatch }), '只看观察的');
+      var exportLink = h('a.button', { href: '/api/export.csv?' + PB.qs({ market: ctx.market, end: ctx.end, days: ctx.days }) }, '导出 CSV');
+      var tableBox = h('div');
+      function apply() {
+        var text = search.value.trim().toLowerCase(), min = +minSel.value, w = watchBox.firstChild.checked;
+        PB.setParams({ q: search.value.trim(), min: min || '', w: w ? '1' : '' });
+        var list = rows.filter(function (r) {
+          if (min && r.rounds < min) return false;
+          if (w && !PB.watched[r.wallet]) return false;
+          if (!text) return true;
+          var nm = ((PB.remarks[r.wallet] || '') + ' ' + (r.name || '')).toLowerCase();
+          return r.wallet.indexOf(text) >= 0 || nm.indexOf(text) >= 0;
+        });
+        tableBox.innerHTML = '';
+        tableBox.appendChild(ui.table([
+          { label: '名次', key: 'rank', num: true, get: function (r) { return r.rank; }, cell: function (r) { return String(r.rank); }, cls: 'rank' },
+          { label: '地址', key: 'who', cell: function (r) { return ui.who(r.wallet, r.name); } },
+          { label: '盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
+          { label: '成交额', key: 'vol', num: true, get: function (r) { return r.volume; }, cell: function (r) { return fmt.money(r.volume, 0); } },
+          { label: '轮数', key: 'rounds', num: true, get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); } },
+          { label: '胜率', key: 'win', num: true, get: function (r) { return r.wins / Math.max(1, r.rounds); }, cell: function (r) { return fmt.pct(r.wins, r.rounds); }, cls: 'hide-s' },
+          { label: '挂单占比', key: 'maker', num: true, tip: '挂单(maker)成交额占这个地址成交额的比例', get: function (r) { return r.maker / Math.max(1e-9, r.volume); }, cell: function (r) { return fmt.pct(r.maker, r.volume); }, cls: 'hide-s' },
+          { label: '手续费', key: 'fee', num: true, get: function (r) { return r.fee; }, cell: function (r) { return fmt.money(r.fee); }, cls: 'hide-m' },
+          { label: '最后成交', key: 'last', num: true, get: function (r) { return r.last_ts; }, cell: function (r) { return fmt.time(r.last_ts, ctx.days > 1); }, cls: 'hide-m' }
+        ], list, { limit: 200, rowClick: function (r) { PB.go('address', r.wallet); }, empty: rows.length ? '没有符合条件的地址' : '这段日期还没有统计好的轮次' }));
+      }
+      var timer = null;
+      search.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(apply, 200); });
+      minSel.addEventListener('change', apply);
+      watchBox.firstChild.addEventListener('change', apply);
+      el.appendChild(h('div.toolbar', search, minSel, watchBox, h('span.grow'), exportLink));
+      el.appendChild(tableBox);
+      apply();
+    }
+  };
+
+  // ---------- 全部市场 ----------
+  views.all = {
+    title: '全部市场',
+    keepsParams: true,
+    load: function (ctx) {
+      var main = PB.api('/api/overall?' + PB.qs({ end: ctx.end, days: ctx.days }));
+      var one = ctx.params.a ? PB.api('/api/overall?' + PB.qs({ end: ctx.end, days: ctx.days, address: ctx.params.a })).catch(function (e) { return { error: e.message }; }) : Promise.resolve(null);
+      return Promise.all([main, one]).then(function (x) { return { main: x[0], one: x[1] }; });
+    },
+    render: function (ctx, data, el) {
+      var main = data.main;
+      el.appendChild(h('div.pagehead', h('h2', '全部市场 · 合起来的盈亏'), h('div.pagesub', spanLabel(ctx) + ' · 看板管的 ' + main.markets.length + ' 个市场')));
+      var pending = main.markets.filter(function (m) { return m.fetched < m.resolved; });
+      if (pending.length) el.appendChild(h('div.progress.busy', '还有 ' + pending.length + ' 个市场在拉成交(' + pending.slice(0, 4).map(function (m) { return m.label + ' 差 ' + (m.resolved - m.fetched) + ' 轮'; }).join('、') + (pending.length > 4 ? ' ……' : '') + '), 页面会自己更新'));
+      // 一个地址
+      var input = h('input.search', { type: 'search', placeholder: '填地址 / 备注名 / 昵称, 看它在各个市场的盈亏', value: ctx.params.a || '' });
+      var form = h('form.toolbar', { onsubmit: function (e) { e.preventDefault(); PB.setParams({ a: input.value.trim() }, true); } }, input, h('button', { type: 'submit' }, '查看'),
+        ctx.params.a ? h('button', { type: 'button', onclick: function () { PB.setParams({ a: '' }, true); } }, '收起') : null);
+      el.appendChild(form);
+      if (data.one) {
+        if (data.one.error) el.appendChild(ui.error(data.one.error));
+        else el.appendChild(oneAddress(ctx, data.one));
+      }
+      // 地址榜
+      var rows = main.rows || [];
+      var filter = ctx.params.f || '';
+      var multi = ctx.params.mm === '1';
+      var sel = h('select', h('option', { value: '' }, '所有市场'), main.markets.map(function (m) { return h('option', { value: m.market, selected: m.market === filter }, '玩过 ' + m.label); }));
+      var multiBox = h('label.check', h('input', { type: 'checkbox', checked: multi }), '只看玩了 2 个市场以上的');
+      var search = h('input.search', { type: 'search', placeholder: '搜地址 / 备注名 / 昵称', value: ctx.params.q || '' });
+      var box = h('div');
+      function apply() {
+        PB.setParams({ f: sel.value, mm: multiBox.firstChild.checked ? '1' : '', q: search.value.trim() });
+        var text = search.value.trim().toLowerCase();
+        var list = rows.filter(function (r) {
+          if (sel.value && !r.markets.some(function (m) { return m[0] === sel.value; })) return false;
+          if (multiBox.firstChild.checked && r.markets.length < 2) return false;
+          if (text) {
+            var nm = ((PB.remarks[r.wallet] || '') + ' ' + (r.name || '')).toLowerCase();
+            if (r.wallet.indexOf(text) < 0 && nm.indexOf(text) < 0) return false;
+          }
+          return true;
+        });
+        box.innerHTML = '';
+        box.appendChild(ui.table([
+          { label: '名次', key: 'rank', num: true, get: function (r) { return r.rank; }, cell: function (r) { return String(r.rank); }, cls: 'rank' },
+          { label: '地址', key: 'who', cell: function (r) { return ui.who(r.wallet, r.name); } },
+          { label: '总盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
+          { label: '成交额', key: 'vol', num: true, get: function (r) { return r.volume; }, cell: function (r) { return fmt.money(r.volume, 0); }, cls: 'hide-s' },
+          { label: '轮数', key: 'rounds', num: true, get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); }, cls: 'hide-s' },
+          { label: '胜率', key: 'win', num: true, get: function (r) { return r.wins / Math.max(1, r.rounds); }, cell: function (r) { return fmt.pct(r.wins, r.rounds); }, cls: 'hide-m' },
+          { label: '市场', key: 'mk', num: true, get: function (r) { return r.markets.length; }, cell: function (r) {
+            return h('div.chips', r.markets.slice(0, 3).map(function (m) {
+              return h('span.chip', ui.marketLabel(m[0]) + ' ', h('b.' + PB.tone(m[1]), fmt.signed(m[1], 0)));
+            }), r.markets.length > 3 ? h('span.chip.more', '+' + (r.markets.length - 3)) : null);
+          } }
+        ], list, { limit: 150, rowClick: function (r) { PB.setParams({ a: r.wallet }, true); window.scrollTo(0, 0); }, empty: '这段日期还没有统计好的轮次' }));
+      }
+      [sel, multiBox.firstChild].forEach(function (x) { x.addEventListener('change', apply); });
+      var t = null; search.addEventListener('input', function () { clearTimeout(t); t = setTimeout(apply, 200); });
+      el.appendChild(ui.card('地址榜(' + fmt.money(main.addresses, 0) + ' 个地址)', h('div', h('div.toolbar', search, sel, multiBox), box)));
+      apply();
+      // 各个市场
+      var traded = main.markets.filter(function (m) { return m.addresses > 0 || m.rounds > 0; });
+      var idle = main.markets.filter(function (m) { return !(m.addresses > 0 || m.rounds > 0); });
+      el.appendChild(ui.card('各个市场', h('div', ui.table([
+        { label: '市场', key: 'm', cell: function (m) { return h('a', { href: PB.link('board', '', { market: m.market }) }, m.label); } },
+        { label: '地址', key: 'n', num: true, get: function (m) { return m.addresses; }, cell: function (m) { return fmt.money(m.addresses, 0); } },
+        { label: '成交额', key: 'v', num: true, get: function (m) { return m.volume; }, cell: function (m) { return fmt.money(m.volume, 0); } },
+        { label: '估算手续费', key: 'f', num: true, get: function (m) { return m.fees; }, cell: function (m) { return fmt.money(m.fees, 0); }, cls: 'hide-s' },
+        { label: '轮次', key: 'r', num: true, get: function (m) { return m.rounds; }, cell: function (m) {
+          return m.fetched < m.resolved ? h('span', m.fetched + ' / ' + m.resolved + ' ', h('small.muted', '(还差 ' + (m.resolved - m.fetched) + ')')) : (m.fetched + ' / ' + m.rounds);
+        }, tip: '已统计 / 已结算(或全部)' }
+      ], traded, { sortKey: 'v', empty: '还没有数据' }),
+        idle.length ? h('p.muted', '所选日期没有轮次的: ' + idle.map(function (m) { return m.label; }).join('、')) : null)));
+    }
+  };
+
+  function oneAddress(ctx, one) {
+    var me = one.me;
+    if (!me) return ui.card(fmt.addr(one.address), ui.empty('这个地址在所选日期没有统计到成交'));
+    var head = h('div.addrhead', ui.who(one.address, me.name), h('span.muted', ' 总排名 第 ' + me.rank + ' / ' + fmt.money(one.addresses, 0)));
+    var stats = h('div.stats',
+      ui.stat('总盈亏', ui.money(me.pnl), null, 'big'),
+      ui.stat('成交额', fmt.money(me.volume, 0)),
+      ui.stat('轮数', String(me.rounds), '胜率 ' + fmt.pct(me.wins, me.rounds)),
+      ui.stat('估算手续费', fmt.money(me.fee)),
+      ui.stat('市场', String(me.markets.length)));
+    var tbl = ui.table([
+      { label: '市场', key: 'm', cell: function (m) { return h('a', { href: PB.link('address', one.address, { market: m[0] }) }, ui.marketLabel(m[0])); } },
+      { label: '盈亏', key: 'p', num: true, get: function (m) { return m[1]; }, cell: function (m) { return ui.money(m[1]); } },
+      { label: '成交额', key: 'v', num: true, get: function (m) { return m[2]; }, cell: function (m) { return fmt.money(m[2], 0); } },
+      { label: '轮数', key: 'n', num: true, get: function (m) { return m[3]; }, cell: function (m) { return String(m[3]); } }
+    ], me.markets, {});
+    var daily = (one.daily || []).slice().reverse();
+    var chart = daily.length > 1 ? charts.bars(daily.map(function (d) {
+      return {
+        label: d.day, short: d.day.slice(5), value: d.volume,
+        tip: [PB.dates.label(d.day), '成交额 ' + fmt.money(d.volume, 0), '盈亏 ' + fmt.signed(d.pnl)].concat(d.markets.slice(0, 5).map(function (m) { return ui.marketLabel(m[0]) + ' ' + fmt.money(m[1], 0); }))
+      };
+    }), { kind: 'vol', height: 160 }) : null;
+    return ui.card(null, h('div', head, stats, h('div.cols', h('div', h('h4', '各市场盈亏'), tbl),
+      h('div', h('h4', '每天的成交额(所有市场)'), chart || h('p.muted', ctx.days > 1 ? '' : '只看一天; 选近 7 天、近 30 天可以看每天的成交额'))),
+      h('p', h('a.button', { href: PB.link('address', one.address) }, '打开地址页'))));
+  }
+
+  // ---------- 地址 ----------
+  views.address = {
+    title: '地址',
+    load: function (ctx) {
+      if (!ctx.arg) return Promise.resolve(null);
+      return PB.api('/api/address?' + PB.qs({ wallet: ctx.arg, market: ctx.market, end: ctx.end, days: ctx.days }));
+    },
+    render: function (ctx, d, el) {
+      var input = h('input.search', { type: 'search', placeholder: '填地址(0x…)、备注名或昵称', value: ctx.arg || '' });
+      el.appendChild(h('form.toolbar', { onsubmit: function (e) { e.preventDefault(); if (input.value.trim()) PB.go('address', input.value.trim()); } }, input, h('button', { type: 'submit' }, '查看')));
+      if (!d) { el.appendChild(ui.empty('填一个地址看它怎么交易的; 也可以在排行榜上点一行。')); return; }
+      if (d.wallet !== ctx.arg) { PB.replaceArg(d.wallet); }
+      var t = d.total;
+      var label = d.remark || d.name;
+      var watchBtn = h('button', { type: 'button', onclick: function () {
+        PB.api('/api/watch', { method: 'POST', body: { wallet: d.wallet, remove: d.watched } }).then(function () { PB.toast(d.watched ? '已从观察列表移除' : '已加入观察列表'); return PB.reloadLists(); }).then(PB.refresh);
+      } }, d.watched ? '★ 取消观察' : '☆ 观察');
+      var remarkBtn = h('button', { type: 'button', onclick: function () {
+        var v = window.prompt('给这个地址起个备注名(留空就是删掉):', d.remark || '');
+        if (v === null) return;
+        PB.api('/api/remark', { method: 'POST', body: { wallet: d.wallet, name: v } }).then(function () { PB.toast('备注名已保存'); return PB.reloadLists(); }).then(PB.refresh);
+      } }, '备注…');
+      el.appendChild(h('div.pagehead',
+        h('h2', label || fmt.addr(d.wallet), d.remark && d.name ? h('small.muted', ' (' + d.name + ')') : null),
+        h('div.pagesub', h('code.copy', { title: '点一下复制', onclick: function () { PB.copy(d.wallet).then(function () { PB.toast('地址已复制'); }); } }, d.wallet), ' · ',
+          h('a', { href: 'https://polymarket.com/profile/' + d.wallet, target: '_blank', rel: 'noopener' }, 'Polymarket 主页 ↗')),
+        h('div.headbtns', watchBtn, remarkBtn)));
+      el.appendChild(ui.progress(d.progress, ui.marketLabel(ctx.market)));
+      el.appendChild(h('div.stats',
+        ui.stat(ui.marketLabel(ctx.market) + ' 盈亏', ui.money(t.pnl), d.rank ? '第 ' + d.rank + ' / ' + d.of + ' 名' : (t.rounds ? '' : '这个市场没有成交'), 'big'),
+        ui.stat('成交额', fmt.money(t.volume, 0), '挂单 ' + fmt.pct(t.maker, t.volume) + ' · 吃单 ' + fmt.pct(t.taker, t.volume)),
+        ui.stat('轮数', String(t.rounds), '赚 ' + t.wins + ' 轮 · 胜率 ' + fmt.pct(t.wins, t.rounds)),
+        ui.stat('估算手续费', fmt.money(t.fee)),
+        ui.stat('打法', t.style || '–', t.rounds ? '两边都买 ' + t.both + ' 轮 · 只买 Up ' + t.up_only + ' · 只买 Down ' + t.down_only : null, 'wide')));
+      // 各市场
+      if (d.markets.length) {
+        var total = d.markets.reduce(function (a, m) { return a + m.pnl; }, 0);
+        el.appendChild(ui.card('各市场盈亏', ui.table([
+          { label: '市场', key: 'm', cell: function (m) {
+            return m.market === ctx.market ? h('span', m.label + ' ', h('span.tag', '正在看')) : h('a', { href: PB.link('address', d.wallet, { market: m.market }) }, m.label);
+          } },
+          { label: '盈亏', key: 'p', num: true, get: function (m) { return m.pnl; }, cell: function (m) { return ui.money(m.pnl); } },
+          { label: '成交额', key: 'v', num: true, get: function (m) { return m.volume; }, cell: function (m) { return fmt.money(m.volume, 0); } },
+          { label: '轮数', key: 'n', num: true, get: function (m) { return m.rounds; }, cell: function (m) { return String(m.rounds); } },
+          { label: '胜率', key: 'w', num: true, get: function (m) { return m.wins / Math.max(1, m.rounds); }, cell: function (m) { return fmt.pct(m.wins, m.rounds); }, cls: 'hide-s' }
+        ], d.markets, {}), h('span.muted', d.markets.length + ' 个市场合计 ', ui.money(total))));
+      }
+      if (!t.rounds) return;
+      // 累计盈亏(按轮)
+      var rounds = d.rounds.slice().reverse();
+      var cum = 0, pts = rounds.map(function (r) {
+        cum += r.pnl;
+        return { x: r.start_ts, y: cum, tip: [fmt.time(r.start_ts, true) + ' 那一轮', '这一轮 ' + fmt.signed(r.pnl), '累计 ' + fmt.signed(cum)] };
+      });
+      pts.unshift({ x: rounds[0].start_ts - 1, y: 0, tip: ['开始', '0'] });
+      var daily = d.daily;
+      var mode = ctx.params.dm || 'pnl';
+      var dailyBox = h('div');
+      function drawDaily() {
+        dailyBox.innerHTML = '';
+        if (mode === 'table') {
+          dailyBox.appendChild(ui.table([
+            { label: '日期', key: 'd', get: function (x) { return x.day; }, cell: function (x) { return PB.dates.label(x.day); } },
+            { label: '盈亏', key: 'p', num: true, get: function (x) { return x.pnl; }, cell: function (x) { return x.rounds ? ui.money(x.pnl) : h('span.muted', '没成交'); } },
+            { label: '成交额', key: 'v', num: true, get: function (x) { return x.volume; }, cell: function (x) { return fmt.money(x.volume, 0); } },
+            { label: '轮数', key: 'n', num: true, get: function (x) { return x.rounds; }, cell: function (x) { return String(x.rounds); } },
+            { label: '胜率', key: 'w', num: true, get: function (x) { return x.wins / Math.max(1, x.rounds); }, cell: function (x) { return fmt.pct(x.wins, x.rounds); } }
+          ], daily.slice().reverse(), {}));
+        } else {
+          dailyBox.appendChild(charts.bars(daily.map(function (x) {
+            return {
+              label: x.day, short: x.day.slice(5), value: mode === 'vol' ? x.volume : x.pnl,
+              tip: [PB.dates.label(x.day), '盈亏 ' + fmt.signed(x.pnl), '成交额 ' + fmt.money(x.volume, 0), x.rounds + ' 轮 · 胜率 ' + fmt.pct(x.wins, x.rounds)],
+              onclick: function () { PB.setSpan(x.day, 1); }
+            };
+          }), { kind: mode === 'vol' ? 'vol' : 'pnl', height: 200 }));
+          var active = daily.filter(function (x) { return x.rounds; });
+          var vol = daily.reduce(function (a, x) { return a + x.volume; }, 0);
+          var top = daily.reduce(function (a, x) { return x.volume > (a ? a.volume : -1) ? x : a; }, null);
+          dailyBox.appendChild(h('p.muted', ctx.days + ' 天合计成交额 ' + fmt.money(vol, 0) + ' · 有成交 ' + active.length + ' 天 · 平均每天 ' + fmt.money(vol / Math.max(1, active.length), 0) + (top ? ' · 最多的是 ' + PB.dates.label(top.day) + '(' + fmt.money(top.volume, 0) + ')' : '')));
+        }
+      }
+      var cols = h('div.cols');
+      cols.appendChild(ui.card('累计盈亏(按轮)', charts.line(pts, { height: 200, xticks: [] })));
+      if (ctx.days > 1) {
+        cols.appendChild(ui.card('每天', dailyBox, ui.seg([['pnl', '盈亏'], ['vol', '成交额'], ['table', '每天一行']], mode, function (v) { PB.setParams({ dm: v === 'pnl' ? '' : v }, true); })));
+        drawDaily();
+      }
+      el.appendChild(cols);
+      // 每小时
+      var hours = d.hours;
+      el.appendChild(ui.card('按开盘时刻(' + PB.meta.tz + ')的盈亏', charts.bars(hours.map(function (x) {
+        return { label: x.hour + ' 点', short: String(x.hour), value: x.pnl, dim: !x.rounds, tip: [PB.pad(x.hour) + ':00 – ' + PB.pad(x.hour) + ':59 开盘的轮次', '盈亏 ' + fmt.signed(x.pnl), x.rounds + ' 轮 · 胜率 ' + fmt.pct(x.wins, x.rounds), '成交额 ' + fmt.money(x.volume, 0)] };
+      }), { height: 170, maxLabels: 24 })));
+      // 每一轮
+      el.appendChild(ui.card('每一轮(' + d.rounds.length + ' 轮)', ui.table([
+        { label: '开盘', key: 't', num: true, get: function (r) { return r.start_ts; }, cell: function (r) { return h('a', { href: PB.link('round', r.slug) }, fmt.time(r.start_ts, ctx.days > 1)); } },
+        { label: '结果', key: 'w', cell: function (r) { return winnerTag(r.winner); } },
+        { label: 'Up 买 / 卖', key: 'u', cls: 'hide-s', cell: function (r) { return sideCell(r.up_buy, r.up_sell); } },
+        { label: 'Down 买 / 卖', key: 'dn', cls: 'hide-s', cell: function (r) { return sideCell(r.down_buy, r.down_sell); } },
+        { label: '结算时持有', key: 'net', cls: 'hide-m', cell: function (r) { return netCell(r.up_net, r.down_net); } },
+        { label: '挂单占比', key: 'mk', num: true, cls: 'hide-m', get: function (r) { return r.maker / Math.max(1e-9, r.maker + r.taker); }, cell: function (r) { return fmt.pct(r.maker, r.maker + r.taker); } },
+        { label: '手续费', key: 'f', num: true, cls: 'hide-m', get: function (r) { return r.fee; }, cell: function (r) { return fmt.money(r.fee); } },
+        { label: '盈亏', key: 'p', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } }
+      ], d.rounds, { limit: 100, rowClick: function (r) { PB.go('round', r.slug); } })));
+    }
+  };
+
+  function sideCell(buy, sell) {
+    var parts = [];
+    if (buy[0] > 0) parts.push(h('div', '买 ' + fmt.shares(buy[0]) + ' 份 @' + fmt.price(buy[1] / buy[0])));
+    if (sell[0] > 0) parts.push(h('div.muted', '卖 ' + fmt.shares(sell[0]) + ' 份 @' + fmt.price(sell[1] / sell[0])));
+    return parts.length ? parts : h('span.muted', '–');
+  }
+  function netCell(up, down) {
+    var out = [];
+    if (Math.abs(up) >= 0.01) out.push(h('span.tag.up', 'Up ' + fmt.shares(up)));
+    if (Math.abs(down) >= 0.01) out.push(h('span.tag.down', 'Down ' + fmt.shares(down)));
+    return out.length ? out : h('span.muted', '平掉了');
+  }
+
+  // ---------- 某一天的轮次 ----------
+  views.rounds = {
+    title: '轮次复盘',
+    load: function (ctx) { return PB.api('/api/rounds?' + PB.qs({ market: ctx.market, day: ctx.end })); },
+    render: function (ctx, d, el) {
+      var day = d.day;
+      el.appendChild(h('div.pagehead', h('h2', ui.marketLabel(ctx.market) + ' · ' + PB.dates.label(day) + ' 的轮次'),
+        h('div.pagesub', 'Up 赢 ' + d.up + ' 轮 · Down 赢 ' + d.down + ' 轮 · 共 ' + d.rounds.length + ' 轮(看几天时只看最后一天)'),
+        h('div.headbtns',
+          h('button', { type: 'button', onclick: function () { PB.setSpan(PB.dates.add(day, -1), ctx.days); } }, '← 前一天'),
+          day < PB.meta.today ? h('button', { type: 'button', onclick: function () { PB.setSpan(PB.dates.add(day, 1), ctx.days); } }, '后一天 →') : null)));
+      el.appendChild(ui.progress(d.progress));
+      var now = Date.now() / 1000;
+      // 一格一轮的小方块: 一眼看出这天的走势
+      if (d.rounds.length) {
+        el.appendChild(h('div.strip', d.rounds.map(function (r) {
+          var cls = r.winner === 'Up' ? 'up' : r.winner === 'Down' ? 'down' : (r.end_ts <= now ? 'wait' : 'future');
+          return h('a.cell.' + cls, { href: PB.link('round', r.slug), title: fmt.time(r.start_ts) + ' ' + (r.winner || (r.start_ts > now ? '还没开盘' : r.end_ts > now ? '正在进行' : '等结算')) });
+        })));
+      }
+      var list = d.rounds.slice().reverse();
+      el.appendChild(ui.table([
+        { label: '开盘', key: 't', num: true, get: function (r) { return r.start_ts; }, cell: function (r) { return h('a', { href: PB.link('round', r.slug) }, fmt.time(r.start_ts) + ' – ' + fmt.time(r.end_ts)); } },
+        { label: '结果', key: 'w', cell: function (r) {
+          if (r.winner) return winnerTag(r.winner);
+          if (r.start_ts > now) return h('span.tag.flat', '没开盘');
+          if (r.end_ts > now) return h('span.tag.live', '进行中');
+          return winnerTag(null);
+        } },
+        { label: '成交额', key: 'v', num: true, get: function (r) { return r.volume; }, cell: function (r) { return fmt.money(r.volume, 0); } },
+        { label: '地址', key: 'n', num: true, get: function (r) { return r.traders; }, cell: function (r) { return r.fetched ? String(r.traders) : h('span.muted', '–'); }, cls: 'hide-s' },
+        { label: '赚得最多', key: 'b', get: function (r) { return r.best ? r.best.pnl : null; }, cell: function (r) { return r.best ? h('div.duo', ui.who(r.best.who[0], r.best.who[1]), ui.money(r.best.pnl)) : h('span.muted', '–'); }, cls: 'hide-s' },
+        { label: '亏得最多', key: 'l', num: false, get: function (r) { return r.worst ? r.worst.pnl : null; }, cell: function (r) { return r.worst ? h('div.duo', ui.who(r.worst.who[0], r.worst.who[1]), ui.money(r.worst.pnl)) : h('span.muted', '–'); }, cls: 'hide-m' }
+      ], list, { limit: 300, rowClick: function (r) { PB.go('round', r.slug); }, empty: '这一天还没有轮次(或者还在列)' }));
+    }
+  };
+
+  // ---------- 单轮 ----------
+  function relTime(ts, start) {
+    var dt = ts - start;
+    if (dt < 0) return '开盘前 ' + fmt.dur(-dt);
+    return '+' + fmt.dur(dt);
+  }
+  views.round = {
+    title: '单轮复盘',
+    load: function (ctx) { return PB.api('/api/round?' + PB.qs({ slug: ctx.arg })); },
+    render: function (ctx, d, el) {
+      var r = d.round, names = d.names || {};
+      if (d.remarks) PB.remarks = d.remarks;
+      var mk = r.market;
+      if (mk !== ctx.market && PB.hasMarket(mk)) PB.setMarketQuiet(mk);
+      var trades = d.trades;   // [ts, wallet, buy, outcome, size, price, counterparties]
+      var now = Date.now() / 1000;
+      var status = r.winner ? winnerTag(r.winner) : (r.end_ts > now ? (r.start_ts > now ? h('span.tag.flat', '还没开盘') : h('span.tag.live', '进行中')) : winnerTag(null));
+      el.appendChild(h('div.pagehead',
+        h('h2', ui.marketLabel(mk) + ' · ' + fmt.time(r.start_ts, true) + ' – ' + fmt.time(r.end_ts), ' ', status),
+        h('div.pagesub', r.title, ' · ', h('a', { href: 'https://polymarket.com/event/' + r.slug, target: '_blank', rel: 'noopener' }, '在 Polymarket 上看 ↗')),
+        h('div.headbtns',
+          h('button', { type: 'button', onclick: function () { PB.go('round', r.slug.replace(/\d+$/, String(r.start_ts - (r.end_ts - r.start_ts)))); } }, '← 上一轮'),
+          h('button', { type: 'button', onclick: function () { PB.go('round', r.slug.replace(/\d+$/, String(r.end_ts))); } }, '下一轮 →'),
+          h('a.button', { href: PB.link('rounds', '', { end: PB.dayOf(r.start_ts) }) }, '这一天的轮次'))));
+      var vol = trades.reduce(function (a, t) { return a + t[4] * t[5]; }, 0);
+      var pre = trades.filter(function (t) { return t[0] < r.start_ts; });
+      el.appendChild(h('div.stats',
+        ui.stat('成交额', fmt.money(vol, 0), trades.length + ' 笔吃单'),
+        ui.stat('参与地址', String(d.participants.length)),
+        ui.stat('开盘前成交', fmt.money(pre.reduce(function (a, t) { return a + t[4] * t[5]; }, 0), 0), pre.length + ' 笔'),
+        ui.stat('费率', r.fee_rate ? String(r.fee_rate) : '免手续费', '吃单手续费 = 份数 × 费率 × p × (1 − p)')));
+      // Up 的成交价走势
+      if (trades.length) {
+        var pts = trades.map(function (t) { return { x: t[0], y: t[3] === 0 ? t[5] : 1 - t[5] }; });
+        var dots = trades.map(function (t) {
+          var up = t[3] === 0 ? t[5] : 1 - t[5];
+          return { x: t[0], y: up, r: Math.min(6, 1.5 + Math.sqrt(t[4] * t[5]) / 6), cls: t[3] === 0 ? 'up' : 'down',
+            tip: [fmt.time(t[0], false, true) + ' (' + relTime(t[0], r.start_ts) + ')', ui.displayName(t[1], names[t[1]]) || fmt.addr(t[1]), (t[2] ? '买 ' : '卖 ') + (t[3] === 0 ? 'Up ' : 'Down ') + fmt.shares(t[4]) + ' 份 @' + fmt.price(t[5]), '折合 Up ' + fmt.price(up)] };
+        });
+        var xt = [{ x: r.start_ts, label: '开盘', mark: true }, { x: r.end_ts, label: '收盘', mark: true }];
+        el.appendChild(ui.card('成交价走势(按 Up 折算; 蓝点是 Up 的成交, 橙点是 Down 的)', charts.line(pts, { height: 240, min: 0, max: 1, ticks: [0, 0.25, 0.5, 0.75, 1], yfmt: function (v) { return Math.round(v * 100) + '¢'; }, xticks: xt, dots: dots, cls: 'price', step: true })));
+      }
+      // 参与的地址
+      var parts = d.participants;
+      el.appendChild(ui.card('参与的地址(' + parts.length + ')' + (r.fetched ? '' : ' · 还没进缓存, 按现拉的成交算'), ui.table([
+        { label: '地址', key: 'who', cell: function (p) { return ui.who(p.wallet, p.name); } },
+        { label: 'Up 买 / 卖', key: 'u', cls: 'hide-s', cell: function (p) { return sideCell(p.up_buy, p.up_sell); } },
+        { label: 'Down 买 / 卖', key: 'dn', cls: 'hide-s', cell: function (p) { return sideCell(p.down_buy, p.down_sell); } },
+        { label: '结算时持有', key: 'net', cls: 'hide-m', cell: function (p) { return netCell(p.up_net, p.down_net); } },
+        { label: '成交额', key: 'v', num: true, get: function (p) { return p.maker + p.taker; }, cell: function (p) { return fmt.money(p.maker + p.taker, 0); } },
+        { label: '挂单占比', key: 'mk', num: true, cls: 'hide-m', get: function (p) { return p.maker / Math.max(1e-9, p.maker + p.taker); }, cell: function (p) { return fmt.pct(p.maker, p.maker + p.taker); } },
+        { label: '首笔', key: 'f', num: true, cls: 'hide-m', get: function (p) { return p.first_ts; }, cell: function (p) { return h('span', { title: fmt.time(p.first_ts, true, true) }, relTime(p.first_ts, r.start_ts)); } },
+        { label: '盈亏', key: 'p', num: true, get: function (p) { return p.pnl; }, cell: function (p) { return p.pnl == null ? h('span.muted', '未结算') : ui.money(p.pnl); } }
+      ], parts, { limit: 100, sortKey: r.winner ? 'p' : 'v', rowClick: function (p) { PB.go('address', p.wallet); } })));
+      // 逐笔
+      var list = trades.slice().reverse();
+      el.appendChild(ui.card('逐笔成交(吃单一方; 对手是挂单的)', ui.table([
+        { label: '时间', key: 't', num: true, get: function (t) { return t[0]; }, cell: function (t) { return h('span', { title: fmt.time(t[0], true, true) }, relTime(t[0], r.start_ts)); } },
+        { label: '吃单', key: 'w', cell: function (t) { return ui.who(t[1], names[t[1]]); } },
+        { label: '方向', key: 's', cell: function (t) { return h('span', (t[2] ? '买 ' : '卖 '), h('span.tag.' + (t[3] === 0 ? 'up' : 'down'), t[3] === 0 ? 'Up' : 'Down')); } },
+        { label: '份数', key: 'n', num: true, get: function (t) { return t[4]; }, cell: function (t) { return fmt.shares(t[4]); } },
+        { label: '价格', key: 'p', num: true, get: function (t) { return t[5]; }, cell: function (t) { return fmt.price(t[5]); } },
+        { label: '金额', key: 'v', num: true, cls: 'hide-s', get: function (t) { return t[4] * t[5]; }, cell: function (t) { return fmt.money(t[4] * t[5]); } },
+        { label: '对手(挂单)', key: 'c', cls: 'hide-s', cell: function (t) {
+          var cps = t[6] || [];
+          if (!cps.length) return h('span.muted', '–');
+          return h('div.cps', cps.slice(0, 3).map(function (c) {
+            return h('div', ui.who(c[0], names[c[0]]), h('small.muted', ' ' + (c[1] ? '买' : '卖') + (c[2] === 0 ? ' Up ' : ' Down ') + fmt.shares(c[3]) + ' @' + fmt.price(c[4])));
+          }), cps.length > 3 ? h('small.muted', '还有 ' + (cps.length - 3) + ' 个') : null);
+        } }
+      ], list, { limit: 200, empty: '这一轮还没有成交' })));
+    }
+  };
+
+  // ---------- 观察列表 ----------
+  views.watch = {
+    title: '观察列表',
+    load: function (ctx) { return PB.api('/api/watch?' + PB.qs({ market: ctx.market, end: ctx.end, days: ctx.days })); },
+    render: function (ctx, d, el) {
+      el.appendChild(h('div.pagehead', h('h2', '观察列表'), h('div.pagesub', '观察名单和备注名各市场共用; 下面的盈亏是 ' + ui.marketLabel(ctx.market) + ' ' + spanLabel(ctx) + ' 的')));
+      var addr = h('input', { type: 'text', placeholder: '地址 0x…', size: 44 });
+      var note = h('input', { type: 'text', placeholder: '观察备注(可不填)' });
+      el.appendChild(h('form.toolbar', { onsubmit: function (e) {
+        e.preventDefault();
+        PB.api('/api/watch', { method: 'POST', body: { wallet: addr.value.trim(), note: note.value.trim() } })
+          .then(function () { PB.toast('已加入观察列表'); return PB.reloadLists(); }).then(PB.refresh)
+          .catch(function (err) { PB.toast(err.message, true); });
+      } }, addr, note, h('button', { type: 'submit' }, '加入观察')));
+      el.appendChild(ui.table([
+        { label: '地址', key: 'who', cell: function (r) { return ui.who(r.wallet, r.name); } },
+        { label: '观察备注', key: 'note', cell: function (r) {
+          return h('span.editable', { title: '点一下修改', onclick: function () {
+            var v = window.prompt('观察备注:', r.note || '');
+            if (v === null) return;
+            PB.api('/api/watch', { method: 'POST', body: { wallet: r.wallet, note: v } }).then(PB.refresh);
+          } }, r.note || h('span.muted', '(点这里写)'));
+        } },
+        { label: '名次', key: 'rank', num: true, get: function (r) { return r.rank; }, cell: function (r) { return r.rank ? r.rank + ' / ' + d.of : h('span.muted', '–'); } },
+        { label: '盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return r.pnl == null ? h('span.muted', '没成交') : ui.money(r.pnl); } },
+        { label: '成交额', key: 'v', num: true, cls: 'hide-s', get: function (r) { return r.volume; }, cell: function (r) { return r.volume == null ? '–' : fmt.money(r.volume, 0); } },
+        { label: '轮数', key: 'n', num: true, cls: 'hide-s', get: function (r) { return r.rounds; }, cell: function (r) { return r.rounds == null ? '–' : r.rounds + ' (胜率 ' + fmt.pct(r.wins, r.rounds) + ')'; } },
+        { label: '最近成交', key: 'l', num: true, cls: 'hide-m', get: function (r) { return r.last_ts; }, cell: function (r) { return r.last_ts ? fmt.time(r.last_ts, true) : '–'; } },
+        { label: '', key: 'x', cell: function (r) {
+          return h('button.small', { type: 'button', onclick: function () {
+            if (!window.confirm('从观察列表移除 ' + (ui.displayName(r.wallet, r.name) || fmt.addr(r.wallet)) + '? (所有市场都不再观察)')) return;
+            PB.api('/api/watch', { method: 'POST', body: { wallet: r.wallet, remove: true } }).then(function () { return PB.reloadLists(); }).then(PB.refresh);
+          } }, '移除');
+        } }
+      ], d.rows, { sortKey: 'pnl', empty: '还没有观察的地址; 在上面填一个, 或者在地址页点"观察"', rowClick: function (r) { PB.go('address', r.wallet); } }));
+    }
+  };
+
+  // ---------- 说明 ----------
+  views.help = {
+    title: '说明',
+    load: function () { return PB.api('/api/status'); },
+    render: function (ctx, d, el) {
+      var e = d.engine;
+      el.appendChild(h('div.pagehead', h('h2', '说明'), h('div.pagesub', 'poly ' + PB.meta.version + ' · 时区 ' + PB.meta.tz)));
+      el.appendChild(ui.card('后台同步', h('div',
+        h('p', e.busy ? '正在: ' + (e.task || '同步') : '空闲(每隔几秒看一次有没有新收盘的轮次)'),
+        h('p.muted', '跟着的日期: ' + (e.days || []).join('、') + ' · 已用接口请求 ' + e.requests + ' 次'),
+        e.last_error ? h('p.error', '最近一次出错(' + fmt.time(e.last_error_at, true) + '): ' + e.last_error) : null)));
+      el.appendChild(ui.card('盈亏怎么算', h('div.prose',
+        h('p', '每一轮、每个地址: 盈亏 = 卖出收到的钱 − 买入花的钱 + 结算时手里的份数 × 每份拿回的钱(赢的一边 1 USDC, 输的 0) − 手续费。'),
+        h('p', '成交来自 Polymarket Data API(买卖两边都有, 挂单的、吃单的都算); 拆分(split)、合并(merge)不在成交里, 但它们结算时正好值 1 USDC, 不影响盈亏; 赎回就是把份数换成钱, 已经按结算价算进去了。'),
+        h('p', '手续费: Polymarket 只收吃单的, 份数 × 费率 × p × (1 − p); 费率按每一轮写的(BTC 5 / 15 分钟 0.05, 别的加密涨跌 0.01)。成交接口不直接给手续费, 这里是按公式估的。挂单返佣按天另发, 不在这里。'),
+        h('p', '一轮算在它开盘那一刻(' + PB.meta.tz + ')所在的那一天。只统计已经结算的轮次; 收盘后一般半分钟左右能看到。'))));
+      el.appendChild(ui.card('快捷键', h('div.prose', h('p', '1–6 换页面 · ← → 前一天 / 后一天 · / 搜索'))));
+    }
+  };
+})();

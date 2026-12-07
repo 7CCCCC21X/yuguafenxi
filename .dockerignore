@@ -1,0 +1,7 @@
+target
+cache
+.env
+.git
+*.sqlite3*
+watchlist.json
+remarks.json
