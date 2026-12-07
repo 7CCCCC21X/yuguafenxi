@@ -133,28 +133,17 @@ impl LevelAgg {
     }
 }
 
-/// 对手是哪类交易者: 按它在这个市场、这段日期里挂单成交额的占比
-pub fn kind(a: Option<&Agg>) -> &'static str {
-    match a {
-        None => "–",
-        Some(a) => {
-            let t = a.maker + a.taker;
-            if t <= 0.0 {
-                "–"
-            } else if a.maker / t >= 0.7 {
-                "挂单为主"
-            } else if a.maker / t <= 0.3 {
-                "吃单为主"
-            } else {
-                "挂吃都有"
-            }
-        }
-    }
+/// 地址 → (交易类型, 像到什么程度), 见 style.rs
+pub type Styles = HashMap<String, (&'static str, &'static str)>;
+
+/// 对手是哪类交易者(和排行榜的"类型"列同一个判断); 排行榜里没有它的是 unknown
+fn kind_of(styles: &Styles, w: &str) -> &'static str {
+    styles.get(w).map(|s| s.0).unwrap_or("unknown")
 }
 
 /// 一个地址在这些轮次里的对手方和按价位的盈亏。
-/// `rounds`: 它参与过的轮次(含它这一轮的持仓、盈亏); `board`: 同一市场同一段日期的排行榜(给对手分类用)
-pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], board: &[Agg], max_cps: usize) -> Result<Value> {
+/// `rounds`: 它参与过的轮次(含它这一轮的持仓、盈亏); `board`: 同一市场同一段日期的排行榜; `styles`: 排行榜上每个地址的交易类型
+pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], board: &[Agg], styles: &Styles, max_cps: usize) -> Result<Value> {
     let mut cps: HashMap<String, CpAgg> = HashMap::new();
     let mut lv: HashMap<(i64, bool, u8), LevelAgg> = HashMap::new();
     let mut lv_merged: HashMap<(i64, bool), LevelAgg> = HashMap::new();
@@ -219,7 +208,7 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
     // 按对手类型
     let mut types: Vec<(&'static str, usize, f64, f64, usize, usize)> = Vec::new();
     for (w, a) in &others {
-        let k = kind(by.get(w.as_str()).copied());
+        let k = kind_of(styles, w);
         let i = match types.iter().position(|t| t.0 == k) {
             Some(i) => i,
             None => {
@@ -234,7 +223,9 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
         t.4 += (a.pnl > 0.005) as usize;
         t.5 += (a.pnl < -0.005) as usize;
     }
-    types.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    // 按十类的先后, 判断不了的放最后
+    let order = |k: &str| crate::style::KINDS.iter().position(|x| x.0 == k).unwrap_or(99);
+    types.sort_by_key(|t| order(t.0));
     // 名字
     let shown: Vec<&(String, CpAgg)> = list.iter().take(max_cps).collect();
     let mut wallets: Vec<&str> = shown.iter().map(|(w, _)| w.as_str()).collect();
@@ -246,7 +237,8 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
             let b = by.get(w.as_str()).copied();
             json!({
                 "wallet": w, "name": names.get(w).cloned().unwrap_or_default(), "self": w == wallet,
-                "kind": if w == wallet { "自成交" } else { kind(b) },
+                "kind": if w == wallet { "self" } else { kind_of(styles, w) },
+                "lv": styles.get(w.as_str()).map(|s| s.1),
                 "pnl": r4(a.pnl), "shares": r4(a.shares), "volume": r4(a.volume), "n": a.legs,
                 "taker": r4(a.taker), "buy": r4(a.buy), "sell": r4(a.sell), "rounds": a.rounds,
                 "first_ts": a.first_ts, "last_ts": a.last_ts,
@@ -336,10 +328,9 @@ mod tests {
 
     #[test]
     fn kinds() {
-        let a = Agg { maker: 90.0, taker: 10.0, ..Default::default() };
-        assert_eq!(kind(Some(&a)), "挂单为主");
-        let a = Agg { maker: 10.0, taker: 90.0, ..Default::default() };
-        assert_eq!(kind(Some(&a)), "吃单为主");
-        assert_eq!(kind(None), "–");
+        let mut s = Styles::new();
+        s.insert(A.to_string(), ("maker", "strong"));
+        assert_eq!(kind_of(&s, A), "maker");
+        assert_eq!(kind_of(&s, B), "unknown");
     }
 }

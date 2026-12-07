@@ -216,3 +216,32 @@ svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
 .lvbar { display: flex; justify-content: flex-end; margin: 8px 0; }
 .cardextra .small, .card > .muted { margin-top: 6px; }
 .nw { white-space: nowrap; }
+
+/* 交易类型的小标签(排行榜、对手方、地址页) */
+.kind { display: inline-block; font-size: 11.5px; padding: 1px 7px; border-radius: 999px; font-weight: 600; white-space: nowrap;
+  background: var(--surface-2); color: var(--text-2); border: 1px solid transparent; }
+.kind.weak { opacity: .6; border-style: dashed; border-color: currentColor; background: transparent; }
+.kind.big { font-size: 15px; padding: 3px 12px; }
+.kind.k-pre { background: #e8e1fb; color: #5b3fb5; }
+.kind.k-maker { background: #dceefe; color: #1f5f9e; }
+.kind.k-sniper { background: #fde7d6; color: #a14d12; }
+.kind.k-limit { background: #e0f2ef; color: #1f6f63; }
+.kind.k-arb { background: #e3f6dd; color: #2f7a1f; }
+.kind.k-hedge { background: #eef3d9; color: #66711b; }
+.kind.k-flip { background: #fbe3ef; color: #a2306a; }
+.kind.k-bot { background: #e4e6ee; color: #3b4466; }
+.kind.k-whale { background: #fff1c7; color: #8a6400; }
+.kind.k-retail { background: var(--surface-2); color: var(--text-2); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .kind:not(.k-retail) { filter: brightness(.85) saturate(1.2); } }
+[data-theme="dark"] .kind:not(.k-retail) { filter: brightness(.85) saturate(1.2); }
+.kind.weak { background: transparent !important; }
+.stylehead { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }
+.keychecks { margin: 6px 0; padding-left: 18px; }
+.keychecks li { margin: 3px 0; }
+.keychecks .tag, .tbl .tag.wait { margin-left: 6px; }
+.also { color: var(--text-2); }
+details.fold { margin: 8px 0; }
+details.fold > summary { cursor: pointer; color: var(--accent, #2b6cb0); user-select: none; }
+details.fold[open] > summary { margin-bottom: 6px; }
+.card.folded > :not(.cardhead) { display: none; }
+tr.dim td { opacity: .5; }

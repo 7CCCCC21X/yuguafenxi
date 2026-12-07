@@ -11,6 +11,7 @@ mod pnl;
 mod report;
 mod store;
 mod sync;
+mod style;
 mod tape;
 mod versus;
 mod web;
@@ -380,7 +381,7 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
                 continue;
             };
             let mut infos = HashMap::new();
-            infos.insert(r.condition_id.clone(), pnl::RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp });
+            infos.insert(r.condition_id.clone(), pnl::RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp, start_ts: r.start_ts, end_ts: r.end_ts });
             let pos = pnl::aggregate(&fills, &infos);
             let p: f64 = pos.iter().map(|x| x.pnl(pay)).sum();
             let v: f64 = pos.iter().map(|x| x.volume()).sum();

@@ -30,6 +30,10 @@ pub struct Pos {
     pub fills: u32,
     pub first_ts: i64,
     pub last_ts: i64,
+    /// 开盘前买入的金额(USDC; 判断"盘前预挂"用)
+    pub buy_pre: f64,
+    /// 最后两段(一轮按时间分 5 段, 5 分钟市场就是最后 2 分钟)买入的金额(判断"尾盘扫货"用)
+    pub buy_late: f64,
 }
 
 impl Pos {
@@ -64,6 +68,15 @@ pub struct RoundInfo {
     pub slug: String,
     pub fee_rate: f64,
     pub fee_exp: f64,
+    pub start_ts: i64,
+    pub end_ts: i64,
+}
+
+impl RoundInfo {
+    /// 从这一刻起算"最后两段"
+    pub fn late_from(&self) -> i64 {
+        self.start_ts + (self.end_ts - self.start_ts) * 3 / 5
+    }
 }
 
 /// 把成交按 (轮次, 地址) 合起来; `rounds` 用 condition id 找轮次, 找不到的成交不要
@@ -83,6 +96,11 @@ pub fn aggregate(fills: &[Fill], rounds: &HashMap<String, RoundInfo>) -> Vec<Pos
         if f.buy {
             p.buy_sh[i] += f.size;
             p.buy_usd[i] += usd;
+            if f.ts < info.start_ts {
+                p.buy_pre += usd;
+            } else if f.ts >= info.late_from() {
+                p.buy_late += usd;
+            }
         } else {
             p.sell_sh[i] += f.size;
             p.sell_usd[i] += usd;
@@ -124,7 +142,7 @@ mod tests {
 
     fn rounds() -> HashMap<String, RoundInfo> {
         let mut m = HashMap::new();
-        m.insert("0xc".into(), RoundInfo { slug: "btc-updown-15m-1".into(), fee_rate: 0.05, fee_exp: 1.0 });
+        m.insert("0xc".into(), RoundInfo { slug: "btc-updown-15m-1".into(), fee_rate: 0.05, fee_exp: 1.0, start_ts: 0, end_ts: 900 });
         m
     }
 
@@ -148,6 +166,17 @@ mod tests {
         assert!((b.pnl((1.0, 0.0)) + 4.0).abs() < 1e-9);
         assert_eq!(a.taker_usd, 6.0);
         assert_eq!(b.maker_usd, 6.0);
+    }
+
+    #[test]
+    fn buy_phases() {
+        // 开盘前买 1 份、开盘中间买 1 份、最后两段(900 秒的 540 秒以后)买 1 份
+        let mut f = vec![fill("a", true, 0, 1.0, 0.5, true), fill("a", true, 0, 1.0, 0.5, true), fill("a", true, 1, 1.0, 0.9, true)];
+        f[0].ts = -5;
+        f[1].ts = 539;
+        f[2].ts = 540;
+        let pos = aggregate(&f, &rounds());
+        assert_eq!((pos[0].buy_pre, pos[0].buy_late), (0.5, 0.9));
     }
 
     #[test]

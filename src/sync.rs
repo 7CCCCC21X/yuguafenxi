@@ -328,7 +328,7 @@ impl Engine {
         let infos: HashMap<String, RoundInfo> = batch
             .rounds
             .iter()
-            .map(|r| (r.condition_id.clone(), RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp }))
+            .map(|r| (r.condition_id.clone(), RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp, start_ts: r.start_ts, end_ts: r.end_ts }))
             .collect();
         let pos = aggregate(&fills, &infos);
         let mut names: HashMap<String, String> = HashMap::new();

@@ -158,7 +158,7 @@
       function topCard(title, list, what) {
         return ui.card(title, list.length ? ui.table([
           { label: '对手', key: 'w', cell: function (r) { return ui.who(r.wallet, r.name); } },
-          { label: '类型', key: 'k', cls: 'hide-s', cell: function (r) { return h('span.muted', r.kind); } },
+          { label: '类型', key: 'k', cls: 'hide-s', cell: function (r) { return ui.kindTag(r.kind, r.lv); } },
           { label: '输赢', key: 'p', num: true, cell: function (r) { return ui.money(r.pnl); } },
           { label: '成交额', key: 'v', num: true, cls: 'hide-s', cell: function (r) { return fmt.money(r.volume, 0); } }
         ], list.slice(0, 8), { rowClick: function (r) { PB.go('versus', r.wallet, round ? { r: round.slug } : null); } }) : ui.empty('没有'),
@@ -171,20 +171,20 @@
       var kindSel = ctx.params.t || '';
       if (d.types && d.types.length) {
         el.appendChild(ui.card('对各类交易者的输赢', ui.table([
-          { label: '类型', key: 'k', cell: function (t) { return h('span.nw', t.kind, t.kind === kindSel ? h('span.tag', '正在看') : null); } },
+          { label: '对手的类型', key: 'k', cell: function (t) { return h('span.nw', ui.kindTag(t.kind), t.kind === kindSel ? h('span.tag', '正在看') : null); } },
           { label: '对手', key: 'n', num: true, get: function (t) { return t.n; }, cell: function (t) { return String(t.n); } },
           { label: '成交额', key: 'v', num: true, get: function (t) { return t.volume; }, cell: function (t) { return fmt.money(t.volume, 0) + ' (' + fmt.pct(t.volume, s.volume - s.self_volume) + ')'; } },
           { label: '它的输赢', key: 'p', num: true, get: function (t) { return t.pnl; }, cell: function (t) { return ui.money(t.pnl); } },
           { label: '赢 / 输', key: 'wl', cell: function (t) { return h('span.nw', t.win + ' / ' + t.lose); } }
         ], d.types, { rowClick: function (t) { PB.setParams({ t: t.kind === kindSel ? '' : t.kind }, true); } }),
-        h('span.muted', '类型按对手在这个市场、这段日期里挂单成交额的占比: ≥70% 挂单为主, ≤30% 吃单为主; 不在排行榜里的写"–"')));
+        h('span.muted', '对手像哪类交易者, 和排行榜的"类型"列是同一个判断(按对手自己在这个市场、这段日期里的成交行为推断); 排行榜里没有它的算"没判断出来" · 点一行, 下面的表只看这一类')));
       }
       // 全部对手
       var q = ctx.params.q || '', f = ctx.params.f || '', onlyWatch = ctx.params.w === '1';
       var search = h('input.search', { type: 'search', placeholder: '找对手: 地址 / 名字', value: q });
       var fSel = h('select', {}, [['', '全部'], ['win', '它赢的'], ['lose', '它输的']].map(function (o) { return h('option', { value: o[0], selected: o[0] === f }, o[1]); }));
       var kinds = (d.types || []).map(function (t) { return t.kind; });
-      var tSel = h('select', {}, [h('option', { value: '' }, '全部类型')].concat(kinds.map(function (k) { return h('option', { value: k, selected: k === kindSel }, k); })));
+      var tSel = h('select', {}, [h('option', { value: '' }, '全部类型')].concat(kinds.map(function (k) { return h('option', { value: k, selected: k === kindSel }, ui.styleName(k)); })));
       var wBox = h('label.check', h('input', { type: 'checkbox', checked: onlyWatch }), ' 只看观察列表');
       var tableBox = h('div');
       var current = [];
@@ -201,8 +201,8 @@
         });
       }
       var cols = [
-        { label: '对手', key: 'who', cell: function (r) { return h('div.duo', ui.who(r.wallet, r.name), r.self ? h('span.tag.flat', '自成交') : null); } },
-        { label: '类型', key: 'k', cls: 'hide-s', get: function (r) { return r.kind; }, num: false, cell: function (r) { return h('span.muted', r.kind); } },
+        { label: '对手', key: 'who', cell: function (r) { return ui.who(r.wallet, r.name); } },
+        { label: '类型', key: 'k', cls: 'hide-s', get: function (r) { return ui.styleOrder(r.kind); }, num: false, cell: function (r) { return ui.kindTag(r.kind, r.lv); }, tip: '对手像哪类交易者, 和排行榜的"类型"列是同一个判断' },
         { label: '它的输赢', key: 'p', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
         { label: '份额', key: 'sh', num: true, get: function (r) { return r.shares; }, cell: function (r) { return fmt.shares(r.shares); }, tip: '它俩成交了多少份' },
         { label: '成交额', key: 'v', num: true, get: function (r) { return r.volume; }, cell: function (r) { return fmt.money(r.volume, 0); } },
@@ -238,7 +238,7 @@
       var csvBtn = h('button', { type: 'button', onclick: function () {
         var head = ['地址', '备注名', '昵称', '类型', '它的输赢', '份额', '成交额', '笔数', '它吃单成交额', '它买入', '它卖出', round ? '首笔' : '轮数', '对手自己的盈亏'];
         var out = [head].concat(current.map(function (r) {
-          return [r.wallet, PB.remarks[r.wallet] || '', r.name || '', r.kind, r.pnl, r.shares, r.volume, r.n, r.taker, r.buy, r.sell, round ? fmt.time(r.first_ts, true, true) : r.rounds, r.cp_pnl == null ? '' : r.cp_pnl];
+          return [r.wallet, PB.remarks[r.wallet] || '', r.name || '', ui.styleName(r.kind) + (r.lv === 'weak' ? '(仅供参考)' : ''), r.pnl, r.shares, r.volume, r.n, r.taker, r.buy, r.sell, round ? fmt.time(r.first_ts, true, true) : r.rounds, r.cp_pnl == null ? '' : r.cp_pnl];
         }));
         var tag = round ? round.slug : d.market + '_' + d.from + (d.from === d.to ? '' : '_' + d.to);
         ui.downloadCsv('对手方_' + d.wallet.slice(0, 10) + '_' + tag + '.csv', out);

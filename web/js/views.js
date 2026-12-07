@@ -25,6 +25,26 @@
       h('span.waddr' + (label ? '.sub' : ''), fmt.addr(wallet), label ? null : star));
     return a;
   };
+  // 交易类型(style.rs): 名字、小标签。lv 是像到什么程度, weak(轮数太少)的淡一些
+  ui.styles = function () { return PB.meta.styles || []; };
+  ui.styleName = function (kind) {
+    if (kind === 'self') return '自成交';
+    var k = ui.styles().filter(function (x) { return x.kind === kind; })[0];
+    return k ? k.name : '没判断出来';
+  };
+  ui.styleOrder = function (kind) {
+    var i = ui.styles().map(function (x) { return x.kind; }).indexOf(kind);
+    return i < 0 ? 99 : i;
+  };
+  ui.kindTag = function (kind, lv) {
+    if (!kind) return h('span.muted', '–');
+    if (kind === 'self') return h('span.tag.flat', '自成交');
+    var k = ui.styles().filter(function (x) { return x.kind === kind; })[0];
+    if (!k) return h('span.muted', { title: '所选日期的排行榜里没有它, 判断不了' }, '没判断出来');
+    return h('span.kind.k-' + kind + (lv === 'weak' ? '.weak' : ''), {
+      title: k.name + ': ' + k.meaning + (lv === 'weak' ? '\n(轮数不到 10, 仅供参考)' : '') + '\n按成交行为推断, 不是平台标的身份'
+    }, k.name);
+  };
   ui.money = function (x, signed) {
     return h('span.num.' + PB.tone(signed === false ? 0 : x), signed === false ? fmt.money(x) : fmt.signed(x));
   };
@@ -84,6 +104,7 @@
         return h('th' + (c.num ? '.num' : '') + (c.get ? '.sortable' : '') + (c.cls ? '.' + c.cls : ''), {
           onclick: c.get ? function () {
             if (state.key === c.key) state.desc = !state.desc; else { state.key = c.key; state.desc = c.num !== false; }
+            if (opts.onSort) opts.onSort(state.key, state.desc);
             draw();
           } : null, title: c.tip || null
         }, c.label, on ? (state.desc ? ' ↓' : ' ↑') : '');
@@ -124,7 +145,7 @@
     render: function (ctx, data, el) {
       var s = data.summary, rows = data.rows;
       rows.forEach(function (r, i) { r.rank = i + 1; });
-      var q = ctx.params.q || '', minRounds = +(ctx.params.min || 0), onlyWatch = ctx.params.w === '1';
+      var q = ctx.params.q || '', minRounds = +(ctx.params.min || 0), onlyWatch = ctx.params.w === '1', kindSel = ctx.params.k || '';
       el.appendChild(h('div.pagehead',
         h('h2', ui.marketLabel(ctx.market) + ' · 盈利排行榜'),
         h('div.pagesub', spanLabel(ctx) + ' · 时区 ' + PB.meta.tz + ' · 手续费按费率估算, 不含挂单返佣')));
@@ -138,13 +159,18 @@
       var search = h('input.search', { type: 'search', placeholder: '搜地址 / 备注名 / 昵称', value: q });
       var minSel = h('select', [0, 2, 5, 10, 20, 50].map(function (n) { return h('option', { value: n, selected: n === minRounds }, n ? '至少 ' + n + ' 轮' : '轮数不限'); }));
       var watchBox = h('label.check', h('input', { type: 'checkbox', checked: onlyWatch }), '只看观察的');
+      var kindBox = h('select', { title: '交易类型' }, [h('option', { value: '' }, '全部类型')].concat(ui.styles().map(function (k) {
+        return h('option', { value: k.kind, selected: k.kind === kindSel }, k.name);
+      })));
       var exportLink = h('a.button', { href: '/api/export.csv?' + PB.qs({ market: ctx.market, end: ctx.end, days: ctx.days }) }, '导出 CSV');
       var tableBox = h('div');
       function apply() {
-        var text = search.value.trim().toLowerCase(), min = +minSel.value, w = watchBox.firstChild.checked;
-        PB.setParams({ q: search.value.trim(), min: min || '', w: w ? '1' : '' });
+        var text = search.value.trim().toLowerCase(), min = +minSel.value, w = watchBox.firstChild.checked, kind = kindBox.value;
+        PB.setParams({ q: search.value.trim(), min: min || '', w: w ? '1' : '', k: kind });
+        drawWho(kind);
         var list = rows.filter(function (r) {
           if (min && r.rounds < min) return false;
+          if (kind && r.kind !== kind) return false;
           if (w && !PB.watched[r.wallet]) return false;
           if (!text) return true;
           var nm = ((PB.remarks[r.wallet] || '') + ' ' + (r.name || '')).toLowerCase();
@@ -155,19 +181,56 @@
           { label: '名次', key: 'rank', num: true, get: function (r) { return r.rank; }, cell: function (r) { return String(r.rank); }, cls: 'rank' },
           { label: '地址', key: 'who', cell: function (r) { return ui.who(r.wallet, r.name); } },
           { label: '盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
-          { label: '成交额', key: 'vol', num: true, get: function (r) { return r.volume; }, cell: function (r) { return fmt.money(r.volume, 0); } },
           { label: '轮数', key: 'rounds', num: true, get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); } },
+          { label: '类型', key: 'kind', num: false, get: function (r) { return ui.styleOrder(r.kind); }, cell: function (r) { return ui.kindTag(r.kind, r.lv); },
+            tip: '按成交行为推断像哪类交易者(做市商、散户……), 不是平台标的身份; 淡的是轮数太少、仅供参考。点地址进去看依据' },
+          { label: '成交额', key: 'vol', num: true, get: function (r) { return r.volume; }, cell: function (r) { return fmt.money(r.volume, 0); }, cls: 'hide-s' },
           { label: '胜率', key: 'win', num: true, get: function (r) { return r.wins / Math.max(1, r.rounds); }, cell: function (r) { return fmt.pct(r.wins, r.rounds); }, cls: 'hide-s' },
           { label: '挂单占比', key: 'maker', num: true, tip: '挂单(maker)成交额占这个地址成交额的比例', get: function (r) { return r.maker / Math.max(1e-9, r.volume); }, cell: function (r) { return fmt.pct(r.maker, r.volume); }, cls: 'hide-s' },
           { label: '手续费', key: 'fee', num: true, get: function (r) { return r.fee; }, cell: function (r) { return fmt.money(r.fee); }, cls: 'hide-m' },
           { label: '最后成交', key: 'last', num: true, get: function (r) { return r.last_ts; }, cell: function (r) { return fmt.time(r.last_ts, ctx.days > 1); }, cls: 'hide-m' }
         ], list, { limit: 200, rowClick: function (r) { PB.go('address', r.wallet); }, empty: rows.length ? '没有符合条件的地址' : '这段日期还没有统计好的轮次' }));
       }
+      // 谁在赚钱: 各类交易者各自赚了还是亏了; 点一行, 下面的榜单只看这一类
+      var whoBox = h('div');
+      var whoSort = PB.store.get('whoSort', { key: 'o', desc: false });
+      function drawWho(kind) {
+        whoBox.innerHTML = '';
+        if (!rows.length) return;
+        var groups = {};
+        rows.forEach(function (r) {
+          var g = groups[r.kind] || (groups[r.kind] = { kind: r.kind, n: 0, win: 0, pnl: 0, volume: 0 });
+          g.n++; g.pnl += r.pnl; g.volume += r.volume;
+          if (r.pnl > 0) g.win++;
+        });
+        var list = ui.styles().map(function (k) { return groups[k.kind] || { kind: k.kind, n: 0, win: 0, pnl: 0, volume: 0 }; });
+        whoBox.appendChild(ui.table([
+          { label: '类型', key: 'o', num: false, get: function (g) { return ui.styleOrder(g.kind); }, cell: function (g) {
+            return h('span.nw', ui.kindTag(g.kind), g.kind === kind ? h('span.tag', '正在看') : null);
+          } },
+          { label: '地址数', key: 'n', num: true, get: function (g) { return g.n; }, cell: function (g) { return fmt.money(g.n, 0); } },
+          { label: '盈利占比', key: 'w', num: true, get: function (g) { return g.n ? g.win / g.n : -1; }, cell: function (g) { return g.n ? fmt.pct(g.win, g.n) : '–'; }, tip: '这一类里在赚钱的地址占多少' },
+          { label: '合计盈亏', key: 'p', num: true, get: function (g) { return g.pnl; }, cell: function (g) { return g.n ? ui.money(g.pnl) : h('span.muted', '–'); } },
+          { label: '平均每个', key: 'a', num: true, cls: 'hide-s', get: function (g) { return g.n ? g.pnl / g.n : null; }, cell: function (g) { return g.n ? ui.money(g.pnl / g.n) : h('span.muted', '–'); } },
+          { label: '成交额', key: 'v', num: true, cls: 'hide-m', get: function (g) { return g.volume; }, cell: function (g) { return fmt.money(g.volume, 0); } }
+        ], list, {
+          sortKey: whoSort.key, desc: whoSort.desc,
+          onSort: function (key, desc) { whoSort = { key: key, desc: desc }; PB.store.set('whoSort', whoSort); },
+          rowClick: function (g) { if (!g.n) return; kindBox.value = g.kind === kind ? '' : g.kind; apply(); },
+          rowClass: function (g) { return g.n ? '' : '.dim'; }
+        }));
+      }
+      var whoOpen = PB.store.get('whoOpen', true);
+      var whoCard = ui.card('谁在赚钱', h('div', whoBox, h('p.muted', '按成交行为推断的交易类型(见地址页的"交易类型"和"说明"), 不是平台标的身份 · 点一行, 下面的榜单只看这一类(再点一次看全部)')),
+        h('button.small', { type: 'button', onclick: function () { whoOpen = !whoOpen; PB.store.set('whoOpen', whoOpen); whoCard.classList.toggle('folded', !whoOpen); this.textContent = whoOpen ? '收起' : '展开'; } }, whoOpen ? '收起' : '展开'));
+      if (!whoOpen) whoCard.classList.add('folded');
+      if (rows.length) el.appendChild(whoCard);
       var timer = null;
       search.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(apply, 200); });
       minSel.addEventListener('change', apply);
+      kindBox.addEventListener('change', apply);
       watchBox.firstChild.addEventListener('change', apply);
-      el.appendChild(h('div.toolbar', search, minSel, watchBox, h('span.grow'), exportLink));
+      el.appendChild(h('div.toolbar', search, minSel, kindBox, watchBox, h('span.grow'), exportLink));
       el.appendChild(tableBox);
       apply();
     }
@@ -279,6 +342,50 @@
       h('p', h('a.button', { href: PB.link('address', one.address) }, '打开地址页'))));
   }
 
+  // 地址页"交易类型"卡片: 结论、特征标签、解释、对上的关键几条; 全部依据和"十类是怎么分的"收着
+  function styleCard(st) {
+    var tick = function (c) { return c.pass ? h('span.gain', '✓') : h('span.muted', '✗'); };
+    var key = st.checks.filter(function (c) { return c.decisive; });
+    var head = h('div.stylehead',
+      h('span.kind.big.k-' + st.kind + (st.level === 'weak' ? '.weak' : ''), st.name),
+      h('span.muted', st.level_text),
+      st.tags.map(function (t) { return h('span.chip', { title: t.tip }, t.name); }));
+    var body = h('div', head, h('p', st.meaning));
+    if (key.length) {
+      body.appendChild(h('ul.keychecks', key.map(function (c) {
+        return h('li', tick(c), ' ', c.label, ': ', h('b', c.value), h('span.muted', '(' + c.rule + ')'), c.near ? h('span.tag.wait', '接近门槛') : null);
+      })));
+    } else {
+      body.appendChild(h('p.muted', '前面九类的条件都对不上(见下面的判断依据)。'));
+    }
+    if (st.also.length) {
+      body.appendChild(h('p.also', '也可能是: ', st.also.map(function (a, i) {
+        return h('span', i ? '; ' : '', h('b', a.name), '(' + a.because.join('、') + ' 离门槛很近)');
+      })));
+    }
+    function fold(id, title, content) {
+      var open = PB.store.get(id, false);
+      var det = h('details.fold', { open: open }, h('summary', title), content);
+      det.addEventListener('toggle', function () { PB.store.set(id, det.open); });
+      return det;
+    }
+    body.appendChild(fold('styleChecks', '查看全部 ' + st.checks.length + ' 项判断依据', ui.table([
+      { label: '看什么', key: 'l', cell: function (c) { return c.decisive ? h('b', c.label) : c.label; } },
+      { label: '它的数', key: 'v', cell: function (c) { return h('span.nw', c.value); } },
+      { label: '怎么算', key: 'r', cls: 'hide-s', cell: function (c) { return h('span.muted', c.rule); } },
+      { label: '对上', key: 'p', cell: function (c) { return h('span.nw', tick(c), c.near ? h('span.tag.wait', '接近门槛') : null); } }
+    ], st.checks, { limit: 20 })));
+    body.appendChild(fold('styleRules', '十类是怎么分的(从上往下, 第一条对上的就是)', ui.table([
+      { label: '类型', key: 'k', cell: function (k) { return h('span.nw', ui.kindTag(k.kind), k.kind === st.kind ? h('span.tag', '它') : null); } },
+      { label: '怎么分', key: 'r', cell: function (k) { return k.rule; } },
+      { label: '是什么意思', key: 'm', cls: 'hide-s', cell: function (k) { return h('span.muted', k.meaning); } }
+    ], ui.styles(), { limit: 20 })));
+    body.appendChild(h('p.muted', '按这个地址在所选日期、这个市场里的成交推断, 不是平台给的身份; 和排行榜的"类型"列是同一套算法、同样的数。轮数多、看多天的更准。'));
+    var card = ui.card('交易类型', body);
+    card.id = 'stylecard';
+    return card;
+  }
+
   // ---------- 地址 ----------
   views.address = {
     title: '地址',
@@ -312,7 +419,9 @@
         ui.stat('成交额', fmt.money(t.volume, 0), '挂单 ' + fmt.pct(t.maker, t.volume) + ' · 吃单 ' + fmt.pct(t.taker, t.volume)),
         ui.stat('轮数', String(t.rounds), '赚 ' + t.wins + ' 轮 · 胜率 ' + fmt.pct(t.wins, t.rounds)),
         ui.stat('估算手续费', fmt.money(t.fee)),
-        ui.stat('打法', t.style || '–', t.rounds ? '两边都买 ' + t.both + ' 轮 · 只买 Up ' + t.up_only + ' · 只买 Down ' + t.down_only : null, 'wide')));
+        ui.stat('交易类型', d.style ? h('span', { onclick: function () { var c = document.getElementById('stylecard'); if (c) c.scrollIntoView({ behavior: 'smooth' }); }, style: { cursor: 'pointer' } }, ui.kindTag(d.style.kind, d.style.level), h('small.muted', ' ' + d.style.level_text)) : '–',
+          t.rounds ? '两边都买 ' + t.both + ' 轮 · 只买 Up ' + t.up_only + ' · 只买 Down ' + t.down_only : null, 'wide')));
+      if (d.style) el.appendChild(styleCard(d.style));
       // 各市场
       if (d.markets.length) {
         var total = d.markets.reduce(function (a, m) { return a + m.pnl; }, 0);
@@ -574,6 +683,14 @@
         h('p', '成交来自 Polymarket Data API(买卖两边都有, 挂单的、吃单的都算); 拆分(split)、合并(merge)不在成交里, 但它们结算时正好值 1 USDC, 不影响盈亏; 赎回就是把份数换成钱, 已经按结算价算进去了。'),
         h('p', '手续费: Polymarket 只收吃单的, 份数 × 费率 × p × (1 − p); 费率按每一轮写的(BTC 5 / 15 分钟 0.05, 别的加密涨跌 0.01)。成交接口不直接给手续费, 这里是按公式估的。挂单返佣按天另发, 不在这里。'),
         h('p', '一轮算在它开盘那一刻(' + PB.meta.tz + ')所在的那一天。只统计已经结算的轮次; 收盘后一般半分钟左右能看到。'))));
+      el.appendChild(ui.card('地址的交易类型', h('div',
+        h('p', '排行榜的\"类型\"列、对手方的类型、地址页的\"交易类型\"卡片, 都是按这个地址在所选日期、这个市场里的成交推断它像哪类交易者, 不是平台给的身份。十类从上往下看, 第一条对上的就是:'),
+        ui.table([
+          { label: '类型', key: 'k', cell: function (k) { return ui.kindTag(k.kind); } },
+          { label: '怎么分', key: 'r', cell: function (k) { return k.rule; } },
+          { label: '是什么意思', key: 'm', cls: 'hide-s', cell: function (k) { return h('span.muted', k.meaning); } }
+        ], ui.styles(), { limit: 20 }),
+        h('p.muted', '至少 30 轮、每一条都离门槛有段距离的是\"很像\"; 不到 30 轮或有的数离门槛很近的是\"比较像\"; 不到 10 轮的标签是虚线, 仅供参考。参与率、有成交的钟点只按它有成交的那几天算。'))));
       el.appendChild(ui.card('快捷键', h('div.prose', h('p', '1–7 换页面 · ← → 前一天 / 后一天 · / 搜索'))));
     }
   };

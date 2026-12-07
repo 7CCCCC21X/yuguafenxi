@@ -33,8 +33,10 @@ pub fn winner_label(pay: Option<(f64, f64)>) -> Value {
     }
 }
 
-fn agg_json(a: &Agg, names: &HashMap<String, String>) -> Value {
+fn agg_json(a: &Agg, names: &HashMap<String, String>, style: Option<&(&str, &str)>) -> Value {
     json!({
+        "kind": style.map(|s| s.0),
+        "lv": style.map(|s| s.1),
         "wallet": a.wallet,
         "name": names.get(&a.wallet).cloned().unwrap_or_default(),
         "pnl": r4(a.pnl),
@@ -68,6 +70,8 @@ pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Resu
 pub fn board(store: &Store, m: &Market, d1: &str, d2: &str) -> Result<Value> {
     let rows = store.board(m.key, d1, d2).map_err(e)?;
     let names = store.all_names().map_err(e)?;
+    let days = store.day_hours(m.key, d1, d2).map_err(e)?;
+    let styles = crate::style::of_board(&rows, &days);
     let volume: f64 = rows.iter().map(|a| a.taker).sum();
     let fees: f64 = rows.iter().map(|a| a.fee).sum();
     let winners = rows.iter().filter(|a| a.pnl > 0.0).count();
@@ -77,7 +81,7 @@ pub fn board(store: &Store, m: &Market, d1: &str, d2: &str) -> Result<Value> {
         "market": m.key,
         "from": d1,
         "to": d2,
-        "rows": rows.iter().map(|a| agg_json(a, &names)).collect::<Vec<_>>(),
+        "rows": rows.iter().map(|a| agg_json(a, &names, styles.get(&a.wallet))).collect::<Vec<_>>(),
         "summary": {
             "addresses": rows.len(),
             "volume": r4(volume),
@@ -281,17 +285,6 @@ pub fn address(store: &Store, clock: &Clock, wallet: &str, m: &Market, d1: &str,
     rounds_json.reverse();
     let n = mine.len() as i64;
     let maker_share = if maker_t + taker_t > 0.0 { maker_t / (maker_t + taker_t) } else { 0.0 };
-    let style = if n == 0 {
-        "".to_string()
-    } else if maker_share >= 0.8 && both as f64 >= 0.5 * n as f64 {
-        "像做市商: 主要挂单, 多数轮次 Up、Down 两边都买".to_string()
-    } else if maker_share >= 0.7 {
-        "主要挂单(maker)".to_string()
-    } else if maker_share <= 0.2 {
-        if both as f64 >= 0.5 * n as f64 { "主要吃单, 常常两边都买(对冲 / 套利)".to_string() } else { "主要吃单(taker), 押一边".to_string() }
-    } else {
-        "挂单、吃单都有".to_string()
-    };
     Ok(json!({
         "wallet": wallet,
         "name": name,
@@ -302,7 +295,7 @@ pub fn address(store: &Store, clock: &Clock, wallet: &str, m: &Market, d1: &str,
         "total": {
             "pnl": r4(pnl_t), "volume": r4(vol_t), "rounds": n, "wins": wins, "fee": r4(fee_t),
             "maker": r4(maker_t), "taker": r4(taker_t), "maker_share": r4(maker_share),
-            "both": both, "up_only": up_only, "down_only": down_only, "style": style,
+            "both": both, "up_only": up_only, "down_only": down_only,
         },
         "daily": daily.into_iter().map(|(d, x)| json!({"day": d, "pnl": r4(x.0), "volume": r4(x.1), "rounds": x.2, "wins": x.3})).collect::<Vec<_>>(),
         "hours": hours.into_iter().enumerate().map(|(h, x)| json!({"hour": h, "pnl": r4(x.0), "volume": r4(x.1), "rounds": x.2, "wins": x.3})).collect::<Vec<_>>(),
@@ -351,7 +344,7 @@ pub fn round_detail(store: &Store, r: &RoundRow, fills: &[Fill]) -> Result<Value
         store.round_positions(&r.slug).map_err(e)?.into_iter().map(|(p, v)| (p, Some(v))).collect()
     } else {
         let mut infos = HashMap::new();
-        infos.insert(r.condition_id.clone(), crate::pnl::RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp });
+        infos.insert(r.condition_id.clone(), crate::pnl::RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp, start_ts: r.start_ts, end_ts: r.end_ts });
         let mut v: Vec<(Pos, Option<f64>)> = crate::pnl::aggregate(fills, &infos)
             .into_iter()
             .map(|p| {

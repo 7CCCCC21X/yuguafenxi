@@ -369,6 +369,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             "now": Clock::now(),
             "markets": engine.markets.iter().map(|m| json!({"key": m.key, "label": m.label, "asset": m.asset, "secs": m.secs, "group": m.group, "per_day": m.per_day()})).collect::<Vec<_>>(),
             "auth": state.session.is_some(),
+            "styles": crate::style::kinds_json(),
         }))),
         (Method::Get, "/api/status") => {
             let m = market_of(state, q)?;
@@ -411,6 +412,10 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             let board = st.board(m.key, &d1, &d2).map_err(|e| ise(e.to_string()))?;
             if let Some(i) = board.iter().position(|a| a.wallet == wallet) {
                 v["rank"] = json!(i + 1);
+                // 交易类型: 和排行榜的"类型"列同一套数
+                let days = st.day_hours(m.key, &d1, &d2).map_err(|e| ise(e.to_string()))?;
+                let mt = crate::style::metrics(&board[i], &days);
+                v["style"] = crate::style::detail(&mt, &crate::style::classify(&mt));
             }
             v["of"] = json!(board.len());
             v["remark"] = json!(remarks(state).get(&wallet).cloned().unwrap_or_default());
@@ -484,7 +489,9 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                     .filter(|(r, _, _)| r.market == m.key && slug.as_ref().map(|s| *s == r.slug).unwrap_or(true))
                     .collect();
                 let board = st.board(m.key, &d1, &d2).map_err(|e| ise(e.to_string()))?;
-                let mut v = crate::versus::analyze(&st, &wallet, &rounds, &board, if lite { 0 } else { 3000 }).map_err(ise)?;
+                let days = st.day_hours(m.key, &d1, &d2).map_err(|e| ise(e.to_string()))?;
+                let styles = crate::style::of_board(&board, &days);
+                let mut v = crate::versus::analyze(&st, &wallet, &rounds, &board, &styles, if lite { 0 } else { 3000 }).map_err(ise)?;
                 v["market"] = json!(m.key);
                 v["from"] = json!(d1);
                 v["to"] = json!(d2);
@@ -570,13 +577,13 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             let rem = remarks(state);
             let mut out = String::from("\u{feff}");
             out.push_str(&format!("# Polymarket {} 盈利排行榜 {d1} ~ {d2} (时区 {}); 手续费为按费率估算\n", m.label, engine.clock.name));
-            out.push_str("名次,地址,备注名,昵称,盈亏(USDC),成交额,轮数,赚钱的轮数,胜率,估算手续费,挂单成交额,吃单成交额\n");
+            out.push_str("名次,地址,备注名,昵称,盈亏(USDC),成交额,轮数,赚钱的轮数,胜率,估算手续费,挂单成交额,吃单成交额,交易类型\n");
             for (i, r) in v["rows"].as_array().cloned().unwrap_or_default().iter().enumerate() {
                 let w = r["wallet"].as_str().unwrap_or("");
                 let rounds = r["rounds"].as_i64().unwrap_or(0);
                 let wins = r["wins"].as_i64().unwrap_or(0);
                 out.push_str(&format!(
-                    "{},{},{},{},{:.4},{:.2},{},{},{:.1}%,{:.4},{:.2},{:.2}\n",
+                    "{},{},{},{},{:.4},{:.2},{},{},{:.1}%,{:.4},{:.2},{:.2},{}{}\n",
                     i + 1,
                     w,
                     csv_cell(rem.get(w).map(String::as_str).unwrap_or("")),
@@ -589,6 +596,8 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                     r["fee"].as_f64().unwrap_or(0.0),
                     r["maker"].as_f64().unwrap_or(0.0),
                     r["taker"].as_f64().unwrap_or(0.0),
+                    crate::style::name(r["kind"].as_str().unwrap_or("")),
+                    if r["lv"] == "weak" { "(仅供参考)" } else { "" },
                 ));
             }
             let name = if d1 == d2 { format!("poly-rank-{}-{d2}.csv", m.key) } else { format!("poly-rank-{}-{d1}_{d2}.csv", m.key) };

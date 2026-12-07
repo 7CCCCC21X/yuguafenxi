@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS pos (
     taker_usd REAL NOT NULL, maker_usd REAL NOT NULL, fee REAL NOT NULL,
     fills INTEGER NOT NULL, first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL,
     pnl REAL NOT NULL,
+    buy_pre REAL NOT NULL DEFAULT 0, buy_late REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (slug, wallet)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pos_wallet ON pos (wallet);
@@ -101,6 +102,27 @@ pub struct Agg {
     pub taker: f64,
     pub first_ts: i64,
     pub last_ts: i64,
+    // 下面是判断交易类型(style.rs)用的
+    /// 买入、卖出金额, 买入份数
+    pub buy: f64,
+    pub sell: f64,
+    pub buy_sh: f64,
+    /// 开盘前 / 最后两段买入的金额
+    pub buy_pre: f64,
+    pub buy_late: f64,
+    /// Up、Down 两边都有成交的轮数
+    pub both_rounds: i64,
+    /// 中途卖出过的轮数
+    pub sold_rounds: i64,
+    /// 两边都买了的轮数、其中两边均价加起来不到 0.97 的轮数
+    pub pair_rounds: i64,
+    pub pair_low: i64,
+    /// 有主动吃单的轮数
+    pub taker_rounds: i64,
+    /// 有成交的钟点数(按开盘时刻)
+    pub active_hours: i64,
+    /// 有成交的日子(逗号隔开)
+    pub days: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -140,7 +162,7 @@ fn round_from(row: &rusqlite::Row<'_>, at: usize) -> Result<RoundRow> {
     })
 }
 
-const POS_COLS: &str = "p.slug, p.wallet, p.up_buy_sh, p.up_buy_usd, p.up_sell_sh, p.up_sell_usd, p.dn_buy_sh, p.dn_buy_usd, p.dn_sell_sh, p.dn_sell_usd, p.taker_usd, p.maker_usd, p.fee, p.fills, p.first_ts, p.last_ts, p.pnl";
+const POS_COLS: &str = "p.slug, p.wallet, p.up_buy_sh, p.up_buy_usd, p.up_sell_sh, p.up_sell_usd, p.dn_buy_sh, p.dn_buy_usd, p.dn_sell_sh, p.dn_sell_usd, p.taker_usd, p.maker_usd, p.fee, p.fills, p.first_ts, p.last_ts, p.pnl, p.buy_pre, p.buy_late";
 
 fn pos_from(row: &rusqlite::Row<'_>, at: usize) -> Result<(Pos, f64)> {
     Ok((
@@ -157,12 +179,22 @@ fn pos_from(row: &rusqlite::Row<'_>, at: usize) -> Result<(Pos, f64)> {
             fills: row.get::<_, i64>(at + 13)? as u32,
             first_ts: row.get(at + 14)?,
             last_ts: row.get(at + 15)?,
+            buy_pre: row.get(at + 17)?,
+            buy_late: row.get(at + 18)?,
         },
         row.get(at + 16)?,
     ))
 }
 
-const AGG_SELECT: &str = "SUM(p.pnl), SUM(p.taker_usd + p.maker_usd), COUNT(*), SUM(p.pnl > 0), SUM(p.fee), SUM(p.maker_usd), SUM(p.taker_usd), MIN(p.first_ts), MAX(p.last_ts)";
+const AGG_SELECT: &str = "SUM(p.pnl), SUM(p.taker_usd + p.maker_usd), COUNT(*), SUM(p.pnl > 0), SUM(p.fee), SUM(p.maker_usd), SUM(p.taker_usd), MIN(p.first_ts), MAX(p.last_ts),
+    SUM(p.up_buy_usd + p.dn_buy_usd), SUM(p.up_sell_usd + p.dn_sell_usd), SUM(p.up_buy_sh + p.dn_buy_sh), SUM(p.buy_pre), SUM(p.buy_late),
+    SUM(p.up_buy_sh + p.up_sell_sh > 0 AND p.dn_buy_sh + p.dn_sell_sh > 0),
+    SUM(p.up_sell_sh + p.dn_sell_sh > 0),
+    SUM(p.up_buy_sh > 0 AND p.dn_buy_sh > 0),
+    SUM(p.up_buy_sh > 0 AND p.dn_buy_sh > 0 AND p.up_buy_usd / p.up_buy_sh + p.dn_buy_usd / p.dn_buy_sh < 0.97),
+    SUM(p.taker_usd > 0.000003), -- 一轮里主动吃单额只有百万分之几(浮点误差)的不算吃过单
+    COUNT(DISTINCT r.start_ts / 3600),
+    GROUP_CONCAT(DISTINCT r.day)";
 
 fn agg_from(row: &rusqlite::Row<'_>, wallet_at: usize, at: usize) -> Result<Agg> {
     Ok(Agg {
@@ -176,6 +208,18 @@ fn agg_from(row: &rusqlite::Row<'_>, wallet_at: usize, at: usize) -> Result<Agg>
         taker: row.get(at + 6)?,
         first_ts: row.get(at + 7)?,
         last_ts: row.get(at + 8)?,
+        buy: row.get(at + 9)?,
+        sell: row.get(at + 10)?,
+        buy_sh: row.get(at + 11)?,
+        buy_pre: row.get(at + 12)?,
+        buy_late: row.get(at + 13)?,
+        both_rounds: row.get(at + 14)?,
+        sold_rounds: row.get(at + 15)?,
+        pair_rounds: row.get(at + 16)?,
+        pair_low: row.get(at + 17)?,
+        taker_rounds: row.get(at + 18)?,
+        active_hours: row.get(at + 19)?,
+        days: row.get::<_, Option<String>>(at + 20)?.unwrap_or_default(),
     })
 }
 
@@ -202,16 +246,84 @@ impl Store {
         Ok(store)
     }
 
-    /// 老版本的缓存没有逐笔成交: 已经统计完的日期重新打开, 让后台把逐笔成交补拉下来
     fn migrate(&self) -> Result<()> {
-        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key = 'tapes'", [], |r| r.get(0)).optional()?;
-        if done.is_some() {
+        self.migrate_tapes()?;
+        self.migrate_phases()
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<String>> {
+        self.conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0)).optional()
+    }
+
+    /// 老版本的缓存没有逐笔成交: 已经统计完的日期重新打开, 让后台把逐笔成交补拉下来
+    fn migrate_tapes(&self) -> Result<()> {
+        if self.meta("tapes")?.is_some() {
             return Ok(());
         }
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("UPDATE days SET complete = 0", [])?;
         tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('tapes', '1')", [])?;
         tx.commit()
+    }
+
+    /// 老版本的持仓表没有"开盘前 / 最后两段买入"两列: 加上, 再用存下来的逐笔成交算出来(没有逐笔成交的轮次等后台重拉)
+    fn migrate_phases(&self) -> Result<()> {
+        if self.meta("phases")?.is_some() {
+            return Ok(());
+        }
+        // 拿到写锁再看一次: 好几个连接同时打开时只算一遍
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let run = || -> Result<usize> {
+            if self.meta("phases")?.is_some() {
+                return Ok(0);
+            }
+            let has: bool = self.conn.query_row("SELECT COUNT(*) FROM pragma_table_info('pos') WHERE name = 'buy_pre'", [], |r| r.get::<_, i64>(0))? > 0;
+            if !has {
+                self.conn.execute_batch("ALTER TABLE pos ADD COLUMN buy_pre REAL NOT NULL DEFAULT 0; ALTER TABLE pos ADD COLUMN buy_late REAL NOT NULL DEFAULT 0;")?;
+            }
+            let n = self.rebuild_phases()?;
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('phases', '1')", [])?;
+            Ok(n)
+        };
+        match run() {
+            Ok(n) => {
+                self.conn.execute_batch("COMMIT")?;
+                if n > 0 {
+                    eprintln!("缓存升级: 用存下来的逐笔成交补算了 {n} 轮的买入时段");
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    /// 用存下来的逐笔成交重算每一轮每个地址的"开盘前 / 最后两段买入"(在调用方的事务里)
+    fn rebuild_phases(&self) -> Result<usize> {
+        let rows: Vec<(String, String, i64, i64, Vec<u8>)> = {
+            let mut st = self.conn.prepare(
+                "SELECT r.slug, r.condition_id, r.start_ts, r.end_ts, t.data FROM rounds r JOIN tapes t ON t.slug = r.slug WHERE r.fetched = 1",
+            )?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+            it.collect::<Result<_>>()?
+        };
+        let mut up = self.conn.prepare("UPDATE pos SET buy_pre = ?3, buy_late = ?4 WHERE slug = ?1 AND wallet = ?2")?;
+        let mut n = 0;
+        for (slug, cond, start, end, data) in rows {
+            let Some(t) = crate::tape::decode(&data, start) else { continue };
+            let fills = t.to_fills(&slug, &cond);
+            let mut infos = HashMap::new();
+            infos.insert(cond.clone(), crate::pnl::RoundInfo { slug: slug.clone(), fee_rate: 0.0, fee_exp: 1.0, start_ts: start, end_ts: end });
+            for p in crate::pnl::aggregate(&fills, &infos) {
+                if p.buy_pre != 0.0 || p.buy_late != 0.0 {
+                    up.execute(params![slug, p.wallet, p.buy_pre, p.buy_late])?;
+                }
+            }
+            n += 1;
+        }
+        Ok(n)
     }
 
     /// 换了时区: 每一轮算在哪一天要重新算
@@ -343,8 +455,8 @@ impl Store {
         tx.execute("INSERT OR REPLACE INTO tapes (slug, data) VALUES (?1, ?2)", params![slug, tape])?;
         {
             let mut st = tx.prepare_cached(
-                "INSERT INTO pos (slug, wallet, up_buy_sh, up_buy_usd, up_sell_sh, up_sell_usd, dn_buy_sh, dn_buy_usd, dn_sell_sh, dn_sell_usd, taker_usd, maker_usd, fee, fills, first_ts, last_ts, pnl)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                "INSERT INTO pos (slug, wallet, up_buy_sh, up_buy_usd, up_sell_sh, up_sell_usd, dn_buy_sh, dn_buy_usd, dn_sell_sh, dn_sell_usd, taker_usd, maker_usd, fee, fills, first_ts, last_ts, pnl, buy_pre, buy_late)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             )?;
             for p in pos {
                 st.execute(params![
@@ -364,7 +476,9 @@ impl Store {
                     p.fills as i64,
                     p.first_ts,
                     p.last_ts,
-                    p.pnl(pay)
+                    p.pnl(pay),
+                    p.buy_pre,
+                    p.buy_late
                 ])?;
             }
             let mut st = tx.prepare_cached("INSERT OR REPLACE INTO names (wallet, name) VALUES (?1, ?2)")?;
@@ -402,6 +516,16 @@ impl Store {
         );
         let mut st = self.conn.prepare_cached(&sql)?;
         let it = st.query_map(params![d1, d2], |r| Ok((r.get::<_, String>(0)?, agg_from(r, 1, 2)?)))?;
+        it.collect()
+    }
+
+    /// 一个市场在 [d1, d2] 里每天统计好的轮数、这些轮次开盘落在几个钟点里(判断"程序化押方向"用)
+    pub fn day_hours(&self, market: &str, d1: &str, d2: &str) -> Result<HashMap<String, (i64, i64)>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT day, COUNT(*), COUNT(DISTINCT start_ts / 3600) FROM rounds
+             WHERE market = ?1 AND day BETWEEN ?2 AND ?3 AND fetched = 1 GROUP BY day",
+        )?;
+        let it = st.query_map(params![market, d1, d2], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?;
         it.collect()
     }
 
