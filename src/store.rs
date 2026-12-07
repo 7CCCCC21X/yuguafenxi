@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS pos (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pos_wallet ON pos (wallet);
 CREATE TABLE IF NOT EXISTS names (wallet TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS names_lower ON names (lower(name));
 CREATE TABLE IF NOT EXISTS days (
     market TEXT NOT NULL, day TEXT NOT NULL, listed_at INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (market, day)
@@ -288,7 +289,15 @@ fn agg_from(row: &rusqlite::Row<'_>, wallet_at: usize, at: usize) -> Result<Agg>
 impl Store {
     pub fn open(path: &Path, clock: &Clock) -> Result<Store> {
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            if !dir.as_os_str().is_empty() && !dir.exists() {
+                if std::fs::create_dir_all(dir).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                    }
+                }
+            }
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
@@ -722,26 +731,32 @@ impl Store {
         it.collect()
     }
 
-    /// 几个地址在 [d1, d2] 里每个 (市场, 地址) 的合计(观察列表"全部市场"用)
+    /// 几个地址在 [d1, d2] 里每个 (市场, 地址) 的合计(观察列表"全部市场"用); 分批查避免超 SQLite 参数上限
     pub fn wallets_by_market(&self, wallets: &[&str], d1: &str, d2: &str) -> Result<Vec<(String, Agg)>> {
         if wallets.is_empty() {
             return Ok(Vec::new());
         }
-        let n = wallets.len();
-        let marks = (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
-        let (a, b) = (n + 1, n + 2);
-        let src = day_rows(
-            &format!("wallet IN ({marks}) AND day BETWEEN ?{a} AND ?{b}"),
-            &format!("p.wallet IN ({marks}) AND r.day BETWEEN ?{a} AND ?{b}"),
-            "JOIN",
-        );
-        let sql = format!("SELECT market, wallet, {AGG_SELECT} FROM ({src}) GROUP BY market, wallet");
-        let mut st = self.conn.prepare(&sql)?;
-        let mut args: Vec<&dyn rusqlite::ToSql> = wallets.iter().map(|w| w as &dyn rusqlite::ToSql).collect();
-        args.push(&d1);
-        args.push(&d2);
-        let it = st.query_map(args.as_slice(), |r| Ok((r.get::<_, String>(0)?, agg_from(r, 1, 2)?)))?;
-        it.collect()
+        let mut out = Vec::new();
+        for chunk in wallets.chunks(500) {
+            let n = chunk.len();
+            let marks = (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            let (a, b) = (n + 1, n + 2);
+            let src = day_rows(
+                &format!("wallet IN ({marks}) AND day BETWEEN ?{a} AND ?{b}"),
+                &format!("p.wallet IN ({marks}) AND r.day BETWEEN ?{a} AND ?{b}"),
+                "JOIN",
+            );
+            let sql = format!("SELECT market, wallet, {AGG_SELECT} FROM ({src}) GROUP BY market, wallet");
+            let mut st = self.conn.prepare(&sql)?;
+            let mut args: Vec<&dyn rusqlite::ToSql> = chunk.iter().map(|w| w as &dyn rusqlite::ToSql).collect();
+            args.push(&d1);
+            args.push(&d2);
+            let it = st.query_map(args.as_slice(), |r| Ok((r.get::<_, String>(0)?, agg_from(r, 1, 2)?)))?;
+            for row in it {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 
     /// 所有市场在 [d1, d2] 里: (轮数, 已结算, 已统计, 最晚统计到的收盘时间)。页面据此判断"跨市场"的页要不要刷新
@@ -889,6 +904,21 @@ impl Store {
         self.conn
             .query_row("SELECT wallet FROM names WHERE lower(name) = lower(?1) LIMIT 1", params![name.trim()], |r| r.get(0))
             .optional()
+    }
+
+    /// 本地缓存里有没有这个地址的成交记录(防随机地址打爆链上 RPC)
+    pub fn has_wallet(&self, wallet: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 WHERE EXISTS (SELECT 1 FROM wday WHERE wallet = ?1)
+                 OR EXISTS (SELECT 1 FROM pos WHERE wallet = ?1)
+                 OR EXISTS (SELECT 1 FROM names WHERE wallet = ?1)",
+                params![wallet],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 }
 

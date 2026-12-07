@@ -207,16 +207,17 @@ impl Engine {
         set.into_iter().rev().collect()
     }
 
-    /// 页面要看 [d1, d2]: 没在跟着的日期加上(半小时没人看就不跟了), 叫醒后台
+    /// 页面要看 [d1, d2]: 没在跟着的日期加上(半小时没人看就不跟了; 只自动补拉最近 90 天), 叫醒后台
     pub fn want(&self, d1: &str, d2: &str) {
         let today = self.clock.today();
+        let floor = Clock::first_day(&today, 90).unwrap_or_else(|| today.clone());
         let now = Clock::now();
         let mut added = false;
         {
             let mut extra = lock(&self.extra_days);
             extra.retain(|_, at| now - *at < EXTRA_TTL);
             for d in Clock::days_between(d1, d2) {
-                if d.as_str() <= today.as_str() && extra.insert(d, now).is_none() {
+                if d.as_str() >= floor.as_str() && d.as_str() <= today.as_str() && extra.insert(d, now).is_none() {
                     added = true;
                 }
             }
@@ -375,7 +376,9 @@ impl Engine {
             if let Some(m) = w.as_mut() {
                 let m = Arc::make_mut(m);
                 for (wl, k) in found.iter().filter(|(_, k)| *k != "error") {
-                    m.insert(wl.clone(), k.to_string());
+                    if m.len() < 200_000 || m.contains_key(wl) {
+                        m.insert(wl.clone(), k.to_string());
+                    }
                 }
             }
         }
@@ -470,7 +473,7 @@ impl Engine {
         let now = Clock::now();
         let mut todo: Vec<String> = {
             let mut miss = lock(&self.kind_misses);
-            if miss.len() > 5000 {
+            if miss.len() >= 5000 {
                 miss.retain(|_, at| now - *at < 600);
             }
             wallets
@@ -493,6 +496,13 @@ impl Engine {
         {
             let got: std::collections::HashSet<&str> = found.iter().map(|(w, _)| w.as_str()).collect();
             let mut miss = lock(&self.kind_misses);
+            if miss.len() >= 5000 {
+                miss.retain(|_, at| now - *at < 600);
+                while miss.len() >= 4500 {
+                    let Some(old) = miss.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) else { break };
+                    miss.remove(&old);
+                }
+            }
             for w in todo.iter().filter(|w| !got.contains(w.as_str())) {
                 miss.insert(w.clone(), now);
             }

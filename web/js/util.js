@@ -15,9 +15,8 @@
         var v = attrs[k];
         if (v == null || v === false) return;
         if (k === 'class') el.className += (el.className ? ' ' : '') + v;
-        else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+        else if (k === 'style') { if (typeof v === 'object') Object.assign(el.style, v); }
         else if (k.slice(0, 2) === 'on' && typeof v === 'function') el.addEventListener(k.slice(2), v);
-        else if (k === 'html') el.innerHTML = v;
         else if (v === true) el.setAttribute(k, '');
         else el.setAttribute(k, v);
       });
@@ -51,6 +50,8 @@
       var s = group(x, digits);
       return (x < 0 && nonZero(s) ? '-' : '') + s;
     },
+    // 整数(带千分位)
+    int: function (x) { return fmt.money(x, 0); },
     // 带正负号
     signed: function (x, digits) {
       if (x == null || isNaN(x)) return '–';
@@ -60,9 +61,10 @@
     // 大数字缩写: 1.2 万。先按要显示的位数四舍五入, 再定单位: 9999.7 → 1.0 万(不是 10,000), 9999.96 万 → 1.00 亿
     compact: function (x) {
       if (x == null || isNaN(x)) return '–';
+      if (Math.abs(x) < 1e-9) return '0';
       var a = Math.abs(x), body;
       var r = +a.toFixed(a >= 100 ? 0 : 2);
-      if (r < 1e4) body = group(r, r >= 100 ? 0 : 2);
+      if (r < 1e4) body = group(r, r >= 100 || Math.abs(r - Math.round(r)) < 1e-9 ? 0 : 2);
       else {
         var w = a / 1e4, dw = w >= 100 ? 0 : 1, rw = +w.toFixed(dw);
         if (rw >= 100 && dw === 1) { dw = 0; rw = +w.toFixed(0); }
@@ -136,7 +138,7 @@
   };
 
   // 钱包类型(链上查的, 见 chain.rs): 接口给带 wallet 的对象加了 wk, 记下来, 哪个页面画地址都能用
-  PB.wk = {};
+  PB.wk = Object.create(null);
   // 只往对象 / 对象数组里走: 逐笔成交那种"数组的数组"、数字数组整个跳过(大页面不用一个个元素看)
   function collectKinds(v, depth) {
     if (!v || typeof v !== 'object' || depth > 6) return;

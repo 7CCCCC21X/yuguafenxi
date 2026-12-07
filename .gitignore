@@ -3,5 +3,7 @@
 .env
 watchlist.json
 remarks.json
+sessions.json
 *.json.tmp
+*.tmp
 *.sqlite3*

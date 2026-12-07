@@ -2,8 +2,8 @@
 (function () {
   'use strict';
   var PB = window.PB, h = PB.h, fmt = PB.fmt;
-  PB.remarks = {};
-  PB.watched = {};
+  PB.remarks = Object.create(null);
+  PB.watched = Object.create(null);
 
   var NAV = [
     { view: 'board', label: '排行榜' },
@@ -50,7 +50,12 @@
     var i = text.indexOf('?');
     if (i >= 0) { query = text.slice(i + 1); text = text.slice(0, i); }
     var parts = text.split('/').filter(Boolean);
-    var out = { view: PB.views[parts[0]] ? parts[0] : 'board', arg: parts[1] ? decodeURIComponent(parts[1]) : '', params: {}, end: null, days: 1, market: null };
+    var arg = '';
+    if (parts[1]) {
+      try { arg = decodeURIComponent(parts[1]); } catch (e) { arg = ''; }
+    }
+    var view = parts[0] && Object.prototype.hasOwnProperty.call(PB.views, parts[0]) ? parts[0] : 'board';
+    var out = { view: view, arg: arg, params: {}, end: null, days: 1, market: null };
     query.split('&').forEach(function (pair) {
       if (!pair) return;
       var kv = pair.split('='), k = kv[0], v = '';
@@ -127,11 +132,17 @@
     // 观察、备注改过了: 缓存的页面数据作废
     dataCache = {}; cacheOrder = [];
     return Promise.all([PB.api('/api/remarks'), PB.api('/api/watch?days=1')]).then(function (x) {
-      PB.remarks = x[0] || {};
-      PB.watched = {};
+      PB.remarks = Object.assign(Object.create(null), x[0] || {});
+      PB.watched = Object.create(null);
       (x[1].rows || []).forEach(function (r) { PB.watched[r.wallet] = true; });
     }).catch(function () { /* 不影响看数据 */ });
   };
+
+  function scrollActiveNav() {
+    if (!nodes.top) return;
+    var el = nodes.top.querySelector('.nav a.on');
+    if (el && el.scrollIntoView) el.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }
 
   // ---------- 顶栏 ----------
   function drawHeader() {
@@ -169,13 +180,14 @@
       h('span.grow'),
       nodes.sync = h('span.sync', ''),
       themeBtn,
-      PB.meta.auth ? h('a.small.button', { href: '/logout' }, '退出') : null));
+      PB.meta.auth ? h('form.logout', { method: 'post', action: '/logout' }, h('button.small', { type: 'submit' }, '退出')) : null));
     var nav = h('nav.nav', NAV.map(function (n, i) {
       return h('a' + (route.view === n.view || (route.view === 'round' && n.view === 'rounds') ? '.on' : ''), {
         href: hashFor(n.view, '', {}), title: '快捷键 ' + (i + 1), onclick: function (e) { e.preventDefault(); PB.go(n.view); }
       }, n.label);
     }));
     top.appendChild(nav);
+    scrollActiveNav();
   }
 
   function ctx() {
@@ -212,7 +224,14 @@
     var main = nodes.main;
     var key = cacheKey(c);
     var hit = !quiet && dataCache[key] && Date.now() - dataCache[key].at < 60000 ? dataCache[key] : null;
-    if (!quiet && !hit) { PB.charts.hideTip(); main.innerHTML = ''; main.appendChild(h('p.loading', '加载中 ……')); }
+    if (!quiet && !hit) {
+      PB.charts.hideTip();
+      main.innerHTML = '';
+      main.appendChild(h('div.skel',
+        h('div.skel-bar.w40'),
+        h('div.skel-grid', h('div.skel-card'), h('div.skel-card'), h('div.skel-card'), h('div.skel-card')),
+        h('div.skel-box')));
+    }
     var started = Date.now();
     loading = !hit;
     Promise.resolve(hit ? hit.data : v.load(c)).then(function (data) {
@@ -237,8 +256,14 @@
       main.appendChild(box);
       if (scrollTo != null) window.scrollTo(0, scrollTo);
       else if (quiet) window.scrollTo(0, y);
-      // 页面画的时候可能改了地址栏(地址转小写、名字换成地址、单轮换市场): 按改过之后的算, 不然自动刷新对不上就停了
-      current = { key: cacheKey(ctx()), at: Date.now(), took: hit ? (current ? current.took : 500) : Date.now() - started, stamp: stampOf(data) };
+      // 页面画的时候可能改了地址栏(地址转小写、名字换成地址、单轮换市场): 按改过之后的算, 同步缓存键方便返回时命中
+      var newKey = cacheKey(ctx());
+      if (!hit && data && !data.error && newKey !== key) {
+        dataCache[newKey] = dataCache[key];
+        cacheOrder = cacheOrder.filter(function (k) { return k !== newKey; }).concat([newKey]);
+        while (cacheOrder.length > 4) delete dataCache[cacheOrder.shift()];
+      }
+      current = { key: newKey, at: Date.now(), took: hit ? (current ? current.took : 500) : Date.now() - started, stamp: stampOf(data) };
       staleChip(false);
     }).catch(function (e) {
       if (my !== token) return;
@@ -255,11 +280,13 @@
       if (!links[i]) return;
       links[i].classList.toggle('on', route.view === n.view || (route.view === 'round' && n.view === 'rounds'));
     });
+    scrollActiveNav();
   }
 
   // ---------- 后台状态 / 自动刷新 ----------
-  // 用户正在操作(输入、刚点过、选中了文字)时不重画, 先亮"有新数据"按钮
+  // 用户正在操作(输入、刚点过、选中了文字、开了弹窗)时不重画, 先亮"有新数据"按钮
   function userBusy() {
+    if (document.querySelector('.modal-bg')) return true;
     var ae = document.activeElement;
     if (ae && nodes.main.contains(ae) && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) return true;
     if (Date.now() - lastInteract < 20000) return true;
@@ -327,6 +354,7 @@
   }
 
   function onKey(e) {
+    if (document.querySelector('.modal-bg')) return;
     if (e.target.closest('input,select,textarea') || e.metaKey || e.ctrlKey || e.altKey) return;
     var n = +e.key;
     if (n >= 1 && n <= NAV.length) { PB.go(NAV[n - 1].view); return; }

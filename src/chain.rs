@@ -71,18 +71,35 @@ pub struct Rpc {
     url: String,
 }
 
-fn agent(secs: u64) -> ureq::Agent {
+fn agent(secs: u64, https_only: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(secs)))
         .http_status_as_error(false)
+        .max_redirects(0)
+        .https_only(https_only)
         .user_agent(concat!("poly-pnl/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
 }
 
+/// 记日志时把 RPC 地址里的路径和参数(可能带 API Key)藏起来, 只留 scheme://host
+pub fn redact_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
+        if !host.is_empty() {
+            return format!("{scheme}://{host}");
+        }
+    }
+    "<rpc>".to_string()
+}
+
 impl Rpc {
     pub fn new(url: &str) -> Rpc {
-        Rpc { agent: agent(25), quick: agent(4), url: url.trim().to_string() }
+        let u = url.trim().to_string();
+        let https_only = u.starts_with("https://");
+        Rpc { agent: agent(25, https_only), quick: agent(4, https_only), url: u }
     }
 
     /// 一次批量请求: 每个地址调一次 `method(地址, "latest")`, 返回 地址 → 结果(十六进制字符串)。
@@ -103,7 +120,13 @@ impl Rpc {
                 }
             };
             let status = resp.status().as_u16();
-            let text = resp.body_mut().with_config().limit(32 * 1024 * 1024).read_to_string().unwrap_or_default();
+            let text = match resp.body_mut().with_config().limit(8 * 1024 * 1024).read_to_string() {
+                Ok(t) => t,
+                Err(e) => {
+                    last = format!("读取响应失败: {e}");
+                    continue;
+                }
+            };
             if status != 200 {
                 last = format!("HTTP {status}: {}", text.chars().take(200).collect::<String>());
                 if status == 429 || status >= 500 {
@@ -124,7 +147,7 @@ impl Rpc {
             }
             return Ok(out);
         }
-        Err(format!("问 RPC {} 失败: {last}", self.url))
+        Err(format!("问 RPC {} 失败: {last}", redact_url(&self.url)))
     }
 
     /// 查一批地址的钱包类型(每 50 个一次请求); 返回查出来的 (地址, 类型)(没查出来的不在里面),
@@ -200,5 +223,12 @@ mod tests {
         assert_eq!(name("eoa"), "私钥钱包(API)");
         assert_eq!(name("deposit"), "存款钱包");
         assert_eq!(name("x"), "");
+    }
+
+    #[test]
+    fn redacts_rpc_secrets() {
+        assert_eq!(redact_url("https://polygon-mainnet.g.alchemy.com/v2/secret-key-123"), "https://polygon-mainnet.g.alchemy.com");
+        assert_eq!(redact_url("https://user:pass@rpc.example.com:8545/?apiKey=xyz"), "https://rpc.example.com:8545");
+        assert_eq!(redact_url("not-a-url"), "<rpc>");
     }
 }

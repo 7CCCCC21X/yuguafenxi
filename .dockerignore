@@ -5,3 +5,5 @@ cache
 *.sqlite3*
 watchlist.json
 remarks.json
+sessions.json
+*.tmp

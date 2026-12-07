@@ -193,12 +193,16 @@ poly --series btc-updown-5m,btc-updown-15m web   # 只管这两个市场
 | `--workers` | `POLY_WORKERS` | `8` | 同时拉几批成交 |
 | `--watchlist` | `POLY_WATCHLIST` | `watchlist.json` | 观察列表文件 |
 | `--remarks` | `POLY_REMARKS` | 观察列表同目录的 `remarks.json` | 备注名文件 |
-| `--password` | `POLY_WEB_PASSWORD` | 无 | 访问密码, 至少 8 位 |
+| `--password` | `POLY_WEB_PASSWORD` | 无 | 访问密码, 至少 8 位(推荐用环境变量或 `POLY_WEB_PASSWORD_FILE`, 避免暴露在命令行里) |
+| `--password-file` | `POLY_WEB_PASSWORD_FILE` | 无 | 从文件读访问密码(Docker secret 常用) |
 | `--no-password` | `POLY_WEB_NO_PASSWORD` | 否 | 对外开放但不要密码(前面另有访问控制时才用) |
 | `--offline` | | 否 | 只看缓存, 不在后台拉新数据 |
 | `--rpc` | `POLY_RPC` | `https://polygon-bor-rpc.publicnode.com` | 查钱包类型用的 Polygon RPC(要支持批量请求); `off` 不查 |
 | `--keep-days` | `POLY_KEEP_DAYS` | `0` | 缓存只留最近几天(页面正在看的不删); `0` 一直留着 |
-| | `POLY_ALLOWED_HOSTS` | 无 | 只监听本机时, 默认只接受 Host 是 `127.0.0.1` / `localhost` 的请求(防 DNS 重绑定); 要从别的域名(比如反向代理)访问就把域名加在这里, 逗号分隔, `*` 不检查 |
+| `--web-threads` | `POLY_WEB_THREADS` | `16` | 网页服务处理线程数(2–64) |
+| | `POLY_ALLOWED_HOSTS` | 无 | 只监听本机时, 默认只接受 Host 是 `127.0.0.1` / `localhost` 的请求(防 DNS 重绑定); 对外开放或从反向代理访问时建议把域名填在这里, 逗号分隔, `*` 不检查 |
+| | `POLY_TRUST_PROXY_CIDRS` | 无(Docker 内默认 `private`) | 受信任反向代理的网段(用于识别真实客户端 IP 和 HTTPS): `private` 表示常见内网 / Railway 私有网段, 或填逗号分隔 CIDR |
+| | `POLY_COOKIE_SECURE` | 否 | 强制给登录 Cookie 加 `Secure` 标志并下发 HSTS(HTTPS 反代下推荐) |
 | `--series` | `POLY_SERIES` | 全部 | 全局参数, 管哪些市场 |
 | `--cache-dir` | `POLY_CACHE_DIR` | `cache` | 全局参数 |
 | `--tz` | `POLY_TZ` | `Asia/Shanghai` | 全局参数, 按哪个时区划分每一天; 换时区后已缓存的轮次会按新时区重新归到每一天 |
@@ -207,7 +211,7 @@ poly --series btc-updown-5m,btc-updown-15m web   # 只管这两个市场
 
 ### 部署到服务器
 
-仓库里带了 [Dockerfile](Dockerfile)。镜像里只有 `poly` 一个程序, 缓存、观察列表、备注名都放在 `/data`:
+仓库里带了 [Dockerfile](Dockerfile)。镜像里只有 `poly` 一个程序, 以非 root 用户 `poly` 运行, 缓存、观察列表、备注名、会话都放在 `/data`(并默认设了 `POLY_TRUST_PROXY_CIDRS=private` 适配反向代理):
 
 ```bash
 docker build -t poly .
@@ -215,7 +219,7 @@ docker run -d --name poly -p 8787:8787 -v poly-data:/data \
   -e POLY_WEB_PASSWORD='换成你自己的长密码' poly
 ```
 
-**Railway**: 新建项目选这个仓库, 它会自动用 Dockerfile 构建(启动命令留空); 在 Variables 里加 `POLY_WEB_PASSWORD`,
+**Railway**: 新建项目选这个仓库, 它会自动用 Dockerfile 构建(启动命令留空); 在 Variables 里加 `POLY_WEB_PASSWORD`(可选加 `POLY_ALLOWED_HOSTS=你的域名`、`POLY_COOKIE_SECURE=true`),
 再加一个 Volume 挂到 `/data`(不挂的话每次重新部署都要从头拉数据, 观察列表也会丢)。
 健康检查用 `/healthz`。想多补几天就加 `POLY_BACKFILL=7`。
 
@@ -224,10 +228,11 @@ docker run -d --name poly -p 8787:8787 -v poly-data:/data \
 - 监听 `127.0.0.1` 时只有本机能打开, 不需要密码。
 - 监听其他地址(`0.0.0.0`、Docker、Railway)时**必须**设 `POLY_WEB_PASSWORD`(至少 8 位), 否则拒绝启动;
   确实不要密码(前面已有反向代理的密码、IP 白名单或 VPN)才设 `POLY_WEB_NO_PASSWORD=true`。
-- 登录后用 Cookie 保持(每次登录一个随机令牌, 30 天过期, 退出登录就作废; 令牌的哈希存在观察列表同目录的 `sessions.json`, 重启不用重新登录)。
-  通过 HTTPS 反向代理(带 `X-Forwarded-Proto: https`)访问时 Cookie 带 `Secure`。
-- 同一个 IP 10 分钟里输错 8 次密码, 之后 10 分钟直接拒绝。
-- 改东西的接口(`POST /api/*`)只收 `Content-Type: application/json`, 并且带 `Origin` 头的必须和 `Host` 一样: 别的网站没法替你改观察列表。
+- 密码用 PBKDF2-HMAC-SHA256(10 万轮随机盐)校验; 登录后由操作系统真随机数签发会话令牌(30 天过期, 最多 64 个活跃会话, 仅 `POST /logout` 退出即作废)。
+  令牌按当前密码绑定后以 `0600` 权限存在 `sessions.json`: 正常重启不踢人, 更换 `POLY_WEB_PASSWORD` 后旧会话立刻全部失效。
+- 同一个客户端 IP(IPv6 按 `/64` 归并; 在受信任反向代理后从右往左识别真实 IP)输错 8 次密码后锁定 10 分钟, 登录成功自动清零。
+- 全站下发严格 `Content-Security-Policy`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`(HTTPS 下另带 `HSTS` 与 `Secure` Cookie)。
+- 写接口(`POST /api/*`)只收 `application/json`, 校验 `Origin`/`Referer`/`Sec-Fetch-Site` 与协议; `/api/*` 同时拒绝跨站 `GET`(`Sec-Fetch-Site: cross-site`)。
 - 看板只读公开数据, 没有任何能动资金的操作。
 
 ### 接口

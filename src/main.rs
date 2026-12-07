@@ -80,9 +80,12 @@ struct WebArgs {
     /// 备注名文件(默认和观察列表放在同一个目录)
     #[arg(long, env = "POLY_REMARKS")]
     remarks: Option<PathBuf>,
-    /// 访问密码(至少 8 位); 对外开放时必须设
+    /// 访问密码(至少 8 位); 推荐用环境变量 POLY_WEB_PASSWORD 或 POLY_WEB_PASSWORD_FILE(避免命令行参数暴露在 ps 里)
     #[arg(long, env = "POLY_WEB_PASSWORD", hide_env_values = true)]
     password: Option<String>,
+    /// 从文件读访问密码(Docker secret 常用)
+    #[arg(long, env = "POLY_WEB_PASSWORD_FILE")]
+    password_file: Option<PathBuf>,
     /// 对外开放但不要密码(前面已经另有访问控制时才用)
     #[arg(long, env = "POLY_WEB_NO_PASSWORD", default_value_t = false)]
     no_password: bool,
@@ -95,6 +98,9 @@ struct WebArgs {
     /// 缓存只留最近几天(页面正在看的不删); 0 = 一直留着
     #[arg(long, env = "POLY_KEEP_DAYS", default_value_t = 0)]
     keep_days: u32,
+    /// 网页服务处理线程数
+    #[arg(long, env = "POLY_WEB_THREADS", default_value_t = 16)]
+    web_threads: usize,
 }
 
 #[derive(Args)]
@@ -180,18 +186,22 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
-fn is_loopback(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
-}
-
 fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec<&'static Market>) -> Result<(), String> {
-    let password = a.password.filter(|p| !p.is_empty());
+    let from_file = match &a.password_file {
+        Some(p) => {
+            let s = std::fs::read_to_string(p).map_err(|e| format!("读不了密码文件 {}: {e}", p.display()))?;
+            let s = s.trim_end_matches(['\r', '\n']).to_string();
+            if s.is_empty() { None } else { Some(s) }
+        }
+        None => None,
+    };
+    let password = a.password.filter(|p| !p.is_empty()).or(from_file);
     if let Some(p) = &password {
         if p.chars().count() < 8 {
             return Err("访问密码至少 8 位(POLY_WEB_PASSWORD)".into());
         }
     }
-    if !is_loopback(&a.host) && password.is_none() && !a.no_password {
+    if !web::is_loopback(&a.host) && password.is_none() && !a.no_password {
         return Err(format!(
             "看板要在 {} 上对外开放, 必须设访问密码: 环境变量 POLY_WEB_PASSWORD=至少8位的密码\n\
              (前面已经另有访问控制的, 设 POLY_WEB_NO_PASSWORD=1 才可以不要密码)",
@@ -232,7 +242,7 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             password,
             watch_path: a.watchlist,
             remarks_path: remarks,
-            threads: 8,
+            threads: a.web_threads.clamp(2, 64),
         },
     )
 }
@@ -314,8 +324,8 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
             out.push_str(&format!(
                 "{},{},{},{:.4},{:.2},{},{},{:.4},{:.2},{:.2}\n",
                 i + 1,
-                r["wallet"].as_str().unwrap_or(""),
-                r["name"].as_str().unwrap_or("").replace([',', '"', '\n'], " "),
+                web::csv_cell(r["wallet"].as_str().unwrap_or("")),
+                web::csv_cell(r["name"].as_str().unwrap_or("")),
                 r["pnl"].as_f64().unwrap_or(0.0),
                 r["volume"].as_f64().unwrap_or(0.0),
                 r["rounds"],

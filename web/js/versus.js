@@ -19,9 +19,11 @@
   ui.downloadCsv = function (name, rows) {
     var text = rows.map(function (r) {
       return r.map(function (c) {
-        var s = c == null ? '' : String(c);
-        if (/^[=+\-@\t\r]/.test(s) && isNaN(+s)) s = "'" + s;   // 防公式注入
-        return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+        if (c == null) return '';
+        var isNum = typeof c === 'number';
+        var s = String(c);
+        if (!isNum && (/^[=+\-@\t\r\n]/.test(s) || /^\s+[=+\-@|]/.test(s))) s = "'" + s;   // 防公式注入
+        return /[",\r\n\t;]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
       }).join(',');
     }).join('\n');
     var blob = new Blob(['\ufeff' + text], { type: 'text/csv;charset=utf-8' });
@@ -56,14 +58,61 @@
     var bits = [part(good, '接了赚钱的价位'), part(bad, '接了亏钱的价位')].filter(Boolean);
     if (sells.length) bits.push('卖出的 ' + sells.length + ' 个价位另算, 合计 ' + fmt.signed(sells.reduce(function (a, l) { return a + l.pnl; }, 0)));
     box.appendChild(h('p.lvline', bits.join(' · ') || '买入的价位都不赚不亏'));
-    // 分布图: 只算买入, Up / Down 合在一起, 价从低到高
-    if (buys.length > 1) {
-      box.appendChild(charts.bars(buys.slice().sort(function (a, b) { return a.p - b.p; }).map(function (l) {
-        return {
-          label: cents(l.p), short: cents(l.p), value: l.pnl,
-          tip: [cents(l.p) + ' 买入', fmt.shares(l.shares) + ' 份 · 花了 ' + fmt.money(l.usd), '盈亏 ' + fmt.signed(l.pnl) + '(收益率 ' + fmt.pct(l.pnl, l.usd) + ')', '押对 ' + fmt.pct(l.win, l.shares) + ' · ' + l.rounds + ' 轮']
-        };
-      }), { height: 170, maxLabels: 24 }));
+    // 分布图: 按 0¢–100¢ 线性分桶(默认 5¢ 档 / 价位少时 1¢ 档), Up / Down 合在一起
+    if (buys.length > 0) {
+      var step = buys.length > 24 ? 5 : 1;
+      var chartBox = h('div');
+      function drawChart() {
+        chartBox.innerHTML = '';
+        var nBuckets = Math.round(100 / step);
+        var buckets = [];
+        for (var i = 0; i < nBuckets; i++) {
+          buckets.push({ lo: i * step, hi: (i + 1) * step, shares: 0, usd: 0, pnl: 0, win: 0, rounds: 0, levels: 0, p0: 0 });
+        }
+        buys.forEach(function (l) {
+          var c = Math.round(l.p * 1000) / 10;
+          var idx = Math.floor(c / step);
+          if (idx < 0) idx = 0;
+          if (idx >= nBuckets) idx = nBuckets - 1;
+          var b = buckets[idx];
+          if (!b.levels) b.p0 = l.p;
+          b.shares += l.shares || 0;
+          b.usd += l.usd || 0;
+          b.pnl += l.pnl || 0;
+          b.win += l.win || 0;
+          b.rounds += l.rounds || 0;
+          b.levels++;
+        });
+        var items = buckets.map(function (b) {
+          var rangeLabel = step === 1 ? b.lo + '¢' : b.lo + '–' + b.hi + '¢';
+          var tip;
+          if (!b.levels) {
+            tip = ['价位 ' + rangeLabel + ' 买入', step === 1 ? '这个价位没有买入' : '这个价位段没有买入'];
+          } else {
+            var head = '价位 ' + (step === 1 && b.levels === 1 ? cents(b.p0) : b.lo + '–' + b.hi + '¢') + ' 买入';
+            var tail = b.levels === 1 ? (b.rounds + ' 轮') : (b.levels + ' 个价位');
+            tip = [
+              head,
+              fmt.shares(b.shares) + ' 份 · 花费 ' + fmt.money(b.usd),
+              '盈亏 ' + fmt.signed(b.pnl) + ' (收益率 ' + fmt.pct(b.pnl, b.usd) + ')',
+              '押对 ' + fmt.pct(b.win, b.shares) + ' · ' + tail
+            ];
+          }
+          return { label: rangeLabel, short: b.lo + '¢', value: b.pnl, tip: tip };
+        });
+        chartBox.appendChild(charts.bars(items, { height: 175, maxLabels: step === 5 ? 20 : 10 }));
+      }
+      function mkStepSeg() {
+        return ui.seg([[5, '5¢ 档'], [1, '1¢ 档']], step, function (v) {
+          step = v;
+          var n = mkStepSeg(); stepSeg.replaceWith(n); stepSeg = n;
+          drawChart();
+        });
+      }
+      var stepSeg = mkStepSeg();
+      box.appendChild(h('div.lvchartbar', h('span.muted.small', '买入价位盈亏分布 (0¢–100¢ 线性刻度)'), stepSeg));
+      drawChart();
+      box.appendChild(chartBox);
     }
     // 表
     var mode = PB.store.get('lvmode', 'merged');
@@ -137,14 +186,16 @@
         h('div.pagesub', sub, ' · ', h('code.copy', { title: '点一下复制', onclick: function () { PB.copy(d.wallet).then(function () { PB.toast('地址已复制'); }); } }, fmt.addr(d.wallet))),
         h('div.headbtns',
           ui.seg([['cp', '对手方'], ['lv', '按价位']], tab, function (v) { PB.setParams({ v: v === 'cp' ? '' : v }, true); }),
+          h('span.btn-sep'),
           h('a.button', { href: PB.link('address', d.wallet) }, '地址页'),
           round ? h('a.button', { href: PB.link('round', round.slug) }, '这一轮') : null,
           round ? h('a.button', { href: PB.link('versus', d.wallet, { end: round.day, days: 1 }) }, '它这一天的全部对手方') : null)));
       if (!round) el.appendChild(ui.progress(d.progress, ui.marketLabel(d.market)));
       if (d.missing) el.appendChild(h('div.progress.busy', h('span', '还有 ' + d.missing + ' 轮的逐笔成交没存下来(老版本的缓存), 后台正在补拉; 下面先按已有的 ' + d.rounds + ' 轮算, 补完会自己更新')));
       if (!d.rounds && !d.missing) { el.appendChild(ui.empty('这个地址在所选日期、这个市场没有统计到的成交')); return; }
+      var flatCp = s.cps - s.win - s.lose;
       el.appendChild(h('div.stats',
-        ui.stat('对手', String(s.cps), '它赢 ' + s.win + ' 个 · 输 ' + s.lose + ' 个'),
+        ui.stat('对手', fmt.int(s.cps), '它赢 ' + fmt.int(s.win) + ' 个 · 输 ' + fmt.int(s.lose) + ' 个' + (flatCp > 0 ? ' · ' + fmt.int(flatCp) + ' 个持平' : '')),
         ui.stat('对各个对手的输赢合计', ui.money(s.vs_pnl), '不含手续费', 'big'),
         ui.stat('净盈亏', ui.money(s.net_pnl), '差 ' + fmt.money(s.vs_pnl - s.net_pnl) + ' ≈ 手续费 ' + fmt.money(s.fee)),
         ui.stat('成交额', fmt.money(s.volume, 0), s.self_volume ? '其中自成交 ' + fmt.money(s.self_volume, 0) : (round ? null : d.rounds + ' 轮'))));
@@ -170,14 +221,15 @@
       // 按类型
       var kindSel = ctx.params.t || '';
       if (d.types && d.types.length) {
-        el.appendChild(ui.card('对各类交易者的输赢', ui.table([
-          { label: '对手的类型', key: 'k', cell: function (t) { return h('span.nw', ui.kindTag(t.kind), t.kind === kindSel ? h('span.tag', '正在看') : null); } },
-          { label: '对手', key: 'n', num: true, get: function (t) { return t.n; }, cell: function (t) { return String(t.n); } },
-          { label: '成交额', key: 'v', num: true, get: function (t) { return t.volume; }, cell: function (t) { return fmt.money(t.volume, 0) + ' (' + fmt.pct(t.volume, s.volume - s.self_volume) + ')'; } },
-          { label: '它的输赢', key: 'p', num: true, get: function (t) { return t.pnl; }, cell: function (t) { return ui.money(t.pnl); } },
-          { label: '赢 / 输', key: 'wl', cell: function (t) { return h('span.nw', t.win + ' / ' + t.lose); } }
-        ], d.types, { id: 'types', rowClick: function (t) { PB.setParams({ t: t.kind === kindSel ? '' : t.kind }, true); } }),
-        h('span.muted', '对手像哪类交易者, 和排行榜的"类型"列是同一个判断(按对手自己在这个市场、这段日期里的成交行为推断); 排行榜里没有它的算"没判断出来" · 点一行, 下面的表只看这一类')));
+        el.appendChild(ui.card('对各类交易者的输赢', h('div',
+          ui.table([
+            { label: '对手的类型', key: 'k', cell: function (t) { return h('span.nw', ui.kindTag(t.kind), t.kind === kindSel ? h('span.tag.cur', '正在看') : null); } },
+            { label: '对手', key: 'n', num: true, get: function (t) { return t.n; }, cell: function (t) { return fmt.int(t.n); } },
+            { label: '成交额', key: 'v', num: true, get: function (t) { return t.volume; }, cell: function (t) { return fmt.money(t.volume, 0) + ' (' + fmt.pct(t.volume, s.volume - s.self_volume) + ')'; } },
+            { label: '它的输赢', key: 'p', num: true, get: function (t) { return t.pnl; }, cell: function (t) { return ui.money(t.pnl); } },
+            { label: '赢 / 输', key: 'wl', cell: function (t) { return h('span.nw', t.win + ' / ' + t.lose); } }
+          ], d.types, { id: 'types', rowClick: function (t) { PB.setParams({ t: t.kind === kindSel ? '' : t.kind }, true); } }),
+          h('p.muted', '对手像哪类交易者, 和排行榜的"类型"列是同一个判断(按对手自己在这个市场、这段日期里的成交行为推断); 排行榜里没有它的算"没判断出来" · 点一行, 下面的表只看这一类'))));
       }
       // 全部对手
       var q = ctx.params.q || '', f = ctx.params.f || '', onlyWatch = ctx.params.w === '1';
@@ -246,7 +298,7 @@
         ui.downloadCsv('对手方_' + d.wallet.slice(0, 10) + '_' + tag + '.csv', out);
       } }, '导出 CSV');
       draw();
-      el.appendChild(ui.card('全部对手(' + rows.length + (rows.length < s.cps + (s.self_volume ? 1 : 0) ? ', 只列成交额最大的这些' : '') + ')',
+      el.appendChild(ui.card('全部对手 (' + fmt.int(rows.length) + (rows.length < s.cps + (s.self_volume ? 1 : 0) ? ', 只列成交额最大的这些' : '') + ')',
         h('div', h('div.toolbar', search, fSel, tSel, wBox, copyBtn, csvBtn), tableBox)));
       if (s.unmatched > 0.01) el.appendChild(h('p.muted', '有 ' + fmt.money(s.unmatched) + ' USDC 的成交接口里缺了另一方的记录, 对不上对手(算在价位里, 不算在对手里)。'));
     }

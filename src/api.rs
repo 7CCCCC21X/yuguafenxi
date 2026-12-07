@@ -83,9 +83,12 @@ impl Client {
     }
 
     pub fn with_bases(gamma: &str, data: &str) -> Client {
+        let https_only = gamma.starts_with("https://") && data.starts_with("https://");
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(40)))
             .http_status_as_error(false)
+            .max_redirects(0)
+            .https_only(https_only)
             .user_agent(concat!("poly-pnl/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
@@ -133,12 +136,17 @@ impl Client {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.trim().parse::<f64>().ok());
-                    let body = resp
-                        .body_mut()
-                        .with_config()
-                        .limit(256 * 1024 * 1024)
-                        .read_to_string()
-                        .unwrap_or_default();
+                    let body = match resp.body_mut().with_config().limit(32 * 1024 * 1024).read_to_string() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            last_err = format!("读取接口响应失败: {e}");
+                            if attempt < 5 {
+                                std::thread::sleep(delay);
+                                delay = (delay * 2).min(Duration::from_secs(20));
+                            }
+                            continue;
+                        }
+                    };
                     if status == 200 {
                         match serde_json::from_str(&body) {
                             Ok(v) => return Ok(v),
@@ -338,7 +346,8 @@ fn nullable_outcome<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
 
 impl RawTrade {
     fn into_fill(self) -> Option<Fill> {
-        if self.proxy_wallet.is_empty() || !(0..=1).contains(&self.outcome_index) || self.size <= 0.0 {
+        let wallet = self.proxy_wallet.trim().to_ascii_lowercase();
+        if !crate::web::is_address(&wallet) || !(0..=1).contains(&self.outcome_index) || !self.size.is_finite() || self.size <= 0.0 || !self.price.is_finite() {
             return None;
         }
         let buy = match self.side.as_str() {
@@ -352,7 +361,7 @@ impl RawTrade {
         Some(Fill {
             condition_id: self.condition_id.to_ascii_lowercase(),
             slug: self.slug,
-            wallet: self.proxy_wallet.to_ascii_lowercase(),
+            wallet,
             buy,
             outcome: self.outcome_index as u8,
             size: self.size,
@@ -526,16 +535,20 @@ mod tests {
 
     #[test]
     fn null_fields_do_not_break_a_page() {
+        let a = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
+        let b = "0x1111111111111111111111111111111111111111";
         let page: TradesPage = serde_json::from_value(json!({"data": [
-            {"proxy_wallet": "0xA", "side": "BUY", "condition_id": "0xC", "outcome_index": 0, "size": 2.0, "price": 0.5, "timestamp": 1, "transaction_hash": "0xT", "name": null, "pseudonym": null, "slug": null},
-            {"proxy_wallet": "0xB", "side": "SELL", "outcome_index": null, "size": 1.0},
+            {"proxy_wallet": a.to_uppercase().replace("0X", "0x"), "side": "BUY", "condition_id": "0xC", "outcome_index": 0, "size": 2.0, "price": 0.5, "timestamp": 1, "transaction_hash": "0xT", "name": null, "pseudonym": null, "slug": null},
+            {"proxy_wallet": b, "side": "SELL", "outcome_index": null, "size": 1.0},
+            {"proxy_wallet": "not-an-address", "side": "BUY", "condition_id": "0xC", "outcome_index": 0, "size": 1.0, "price": 0.5},
             {"proxy_wallet": 5}
         ], "pagination": null})).unwrap();
         let rows: Vec<Option<Fill>> = page.data.into_iter().map(|v| serde_json::from_value::<RawTrade>(v).ok().and_then(RawTrade::into_fill)).collect();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].as_ref().unwrap().wallet, "0xa");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].as_ref().unwrap().wallet, a);
         assert!(rows[1].is_none()); // 不知道是哪一边
-        assert!(rows[2].is_none()); // 格式不对
+        assert!(rows[2].is_none()); // 地址格式不对
+        assert!(rows[3].is_none()); // 格式不对
     }
 
     #[test]
