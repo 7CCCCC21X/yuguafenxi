@@ -119,6 +119,8 @@ pub fn overall(store: &Store, list: &[&'static Market], d1: &str, d2: &str, addr
         rounds: i64,
         wins: i64,
         fee: f64,
+        maker: f64,
+        taker: f64,
         markets: Vec<(String, f64, f64, i64)>,
     }
     let mut per: HashMap<String, W> = HashMap::new();
@@ -133,12 +135,18 @@ pub fn overall(store: &Store, list: &[&'static Market], d1: &str, d2: &str, addr
         w.rounds += a.rounds;
         w.wins += a.wins;
         w.fee += a.fee;
+        w.maker += a.maker;
+        w.taker += a.taker;
         w.markets.push((mk.clone(), a.pnl, a.volume, a.rounds));
         let t = market_tot.entry(mk.clone()).or_default();
         t.0 += 1;
         t.1 += a.taker;
         t.2 += a.fee;
     }
+    // 成交额名次(页面"按成交额"排名用)
+    let mut by_vol: Vec<(&String, f64)> = per.iter().map(|(w, x)| (w, x.volume)).collect();
+    by_vol.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(b.0)));
+    let vrank: HashMap<String, usize> = by_vol.into_iter().enumerate().map(|(i, (w, _))| (w.clone(), i + 1)).collect();
     let mut list_rows: Vec<(String, W)> = per.into_iter().collect();
     list_rows.sort_by(|a, b| b.1.pnl.partial_cmp(&a.1.pnl).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
     let mut out_rows = Vec::with_capacity(list_rows.len());
@@ -147,6 +155,7 @@ pub fn overall(store: &Store, list: &[&'static Market], d1: &str, d2: &str, addr
         w.markets.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap_or(std::cmp::Ordering::Equal));
         let row = json!({
             "rank": i + 1,
+            "vrank": vrank.get(wallet.as_str()).copied().unwrap_or(0),
             "wallet": wallet,
             "name": names.get(wallet.as_str()).cloned().unwrap_or_default(),
             "pnl": r4(w.pnl),
@@ -154,6 +163,8 @@ pub fn overall(store: &Store, list: &[&'static Market], d1: &str, d2: &str, addr
             "rounds": w.rounds,
             "wins": w.wins,
             "fee": r4(w.fee),
+            "maker": r4(w.maker),
+            "taker": r4(w.taker),
             "markets": w.markets.iter().map(|(m, p, v, n)| json!([m, r4(*p), r4(*v), n])).collect::<Vec<_>>(),
         });
         if address == Some(wallet.as_str()) {

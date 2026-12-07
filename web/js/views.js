@@ -334,7 +334,10 @@
     },
     render: function (ctx, data, el) {
       var main = data.main;
-      el.appendChild(h('div.pagehead', h('h2', '全部市场 · 合起来的盈亏'), h('div.pagesub', spanLabel(ctx) + ' · 看板管的 ' + main.markets.length + ' 个市场 · 金额单位 USDC')));
+      // 按盈亏 / 按成交额排名(by=vol), 写在链接里
+      var byVol = ctx.params.by === 'vol';
+      var totalVol = main.markets.reduce(function (a, m) { return a + m.volume; }, 0);
+      el.appendChild(h('div.pagehead', h('h2', byVol ? '全部市场 · 成交额排名' : '全部市场 · 合起来的盈亏'), h('div.pagesub', spanLabel(ctx) + ' · 看板管的 ' + main.markets.length + ' 个市场 · 金额单位 USDC')));
       var pending = main.markets.filter(function (m) { return m.fetched < m.resolved; });
       if (pending.length) el.appendChild(h('div.progress.busy', '还有 ' + pending.length + ' 个市场在拉成交(' + pending.slice(0, 4).map(function (m) { return m.label + ' 差 ' + (m.resolved - m.fetched) + ' 轮'; }).join('、') + (pending.length > 4 ? ' ……' : '') + '), 页面会自己更新'));
       // 一个地址
@@ -344,22 +347,44 @@
       el.appendChild(form);
       if (data.one) {
         if (data.one.error) el.appendChild(ui.error(data.one.error));
-        else el.appendChild(oneAddress(ctx, data.one));
+        else el.appendChild(oneAddress(ctx, data.one, byVol));
       }
       // 地址榜
       var rows = main.rows || [];
+      if (byVol && rows.length) {
+        var top10 = rows.filter(function (r) { return r.vrank <= 10; }).reduce(function (a, r) { return a + r.volume; }, 0);
+        var apiVol = rows.filter(function (r) { return r.wk === 'eoa'; }).reduce(function (a, r) { return a + r.volume; }, 0);
+        el.appendChild(h('div.stats',
+          ui.stat('全部成交额', fmt.compact(totalVol) + ' USDC', '按吃单那一边算, ' + main.markets.filter(function (m) { return m.volume > 0; }).length + ' 个市场'),
+          ui.stat('地址', fmt.money(rows.length, 0)),
+          ui.stat('前 10 名占', fmt.pct(top10, totalVol), '前 10 名参与的成交额 / 全部成交额'),
+          ui.stat('API 用户(私钥钱包)占', fmt.pct(apiVol, totalVol), rows.filter(function (r) { return r.wk === 'eoa'; }).length + ' 个地址 · 只算查出是私钥钱包的')));
+      }
       var filter = ctx.params.f || '';
       var multi = ctx.params.mm === '1';
       var sel = h('select', h('option', { value: '' }, '所有市场'), main.markets.map(function (m) { return h('option', { value: m.market, selected: m.market === filter }, '玩过 ' + m.label); }));
       var multiBox = h('label.check', h('input', { type: 'checkbox', checked: multi }), '只看玩了 2 个市场以上的');
       var search = h('input.search', { type: 'search', placeholder: '搜地址 / 备注名 / 昵称', value: ctx.params.q || '' });
+      var wkBox = h('select', { title: '钱包类型(链上查的): 私钥钱包下单的肯定是 API 用户' }, [['', '全部钱包'], ['api', 'API 用户(私钥钱包)']].map(function (o) {
+        return h('option', { value: o[0], selected: o[0] === (ctx.params.wk || '') }, o[1]);
+      }));
       var box = h('div');
+      // 一行的名次: 按成交额时用成交额名次
+      function rk(r) { return byVol ? r.vrank : r.rank; }
+      var marketCol = { label: '市场', key: 'mk', num: true, get: function (r) { return r.markets.length; }, cell: function (r) {
+        var ms = byVol ? r.markets.slice().sort(function (a, b) { return b[2] - a[2]; }) : r.markets;
+        return h('div.chips', ms.slice(0, 3).map(function (m) {
+          return byVol ? h('span.chip', ui.marketLabel(m[0]) + ' ', h('b', fmt.compact(m[2])))
+            : h('span.chip', ui.marketLabel(m[0]) + ' ', h('b.' + PB.tone(m[1]), fmt.signed(m[1], 0)));
+        }), r.markets.length > 3 ? h('span.chip.more', '+' + (r.markets.length - 3)) : null);
+      }, cls: byVol ? 'hide-s' : null, tip: byVol ? '成交额最大的几个市场' : '盈亏最大的几个市场' };
       function apply() {
-        PB.setParams({ f: sel.value, mm: multiBox.firstChild.checked ? '1' : '', q: search.value.trim() });
+        PB.setParams({ f: sel.value, mm: multiBox.firstChild.checked ? '1' : '', q: search.value.trim(), wk: wkBox.value });
         var text = search.value.trim().toLowerCase();
         var list = rows.filter(function (r) {
           if (sel.value && !r.markets.some(function (m) { return m[0] === sel.value; })) return false;
           if (multiBox.firstChild.checked && r.markets.length < 2) return false;
+          if (wkBox.value === 'api' && r.wk !== 'eoa') return false;
           if (text) {
             var nm = ((PB.remarks[r.wallet] || '') + ' ' + (r.name || '')).toLowerCase();
             if (r.wallet.indexOf(text) < 0 && nm.indexOf(text) < 0) return false;
@@ -367,23 +392,35 @@
           return true;
         });
         box.innerHTML = '';
+        var rankCol = { label: '名次', key: 'rank', num: true, get: rk, cell: function (r) { return String(rk(r)); }, cls: 'rank hide-s' };
+        var whoCol = { label: '地址', key: 'who', cell: function (r) { return h('span.nw', h('span.show-s.muted', '#' + rk(r) + ' '), ui.who(r.wallet, r.name)); } };
+        if (byVol) {
+          box.appendChild(ui.table([
+            rankCol, whoCol,
+            { label: '成交额', key: 'vol', num: true, get: function (r) { return r.volume; }, cell: function (r) { return h('b', fmt.money(r.volume, 0)); } },
+            { label: '占全部', key: 'share', num: true, get: function (r) { return r.volume; }, cell: function (r) { return fmt.pct(r.volume, totalVol); }, cls: 'hide-s',
+              tip: '它参与的成交额 / 全部市场成交额(每笔成交买卖两边各算一次, 一个地址最多 100%)' },
+            { label: '挂单占比', key: 'maker', num: true, get: function (r) { return r.maker / Math.max(1e-9, r.volume); }, cell: function (r) { return fmt.pct(r.maker, r.volume); }, cls: 'hide-s',
+              tip: '挂单(maker)成交额占它成交额的比例; 剩下的是吃单' },
+            { label: '盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
+            { label: '轮数', key: 'rounds', num: true, get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); }, cls: 'hide-m' },
+            marketCol
+          ], list, { id: 'vol', limit: 150, sortKey: 'rank', desc: false, rowClick: function (r) { PB.setParams({ a: r.wallet }, true); window.scrollTo(0, 0); }, empty: rows.length ? '没有符合条件的地址' : '这段日期还没有统计好的轮次' }));
+          return;
+        }
         box.appendChild(ui.table([
-          { label: '名次', key: 'rank', num: true, get: function (r) { return r.rank; }, cell: function (r) { return String(r.rank); }, cls: 'rank hide-s' },
-          { label: '地址', key: 'who', cell: function (r) { return h('span.nw', h('span.show-s.muted', '#' + r.rank + ' '), ui.who(r.wallet, r.name)); } },
+          rankCol, whoCol,
           { label: '总盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
           { label: '成交额', key: 'vol', num: true, get: function (r) { return r.volume; }, cell: function (r) { return fmt.money(r.volume, 0); }, cls: 'hide-s' },
           { label: '轮数', key: 'rounds', num: true, get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); }, cls: 'hide-s' },
           { label: '胜率', key: 'win', num: true, get: function (r) { return r.wins / Math.max(1, r.rounds); }, cell: function (r) { return fmt.pct(r.wins, r.rounds); }, cls: 'hide-m' },
-          { label: '市场', key: 'mk', num: true, get: function (r) { return r.markets.length; }, cell: function (r) {
-            return h('div.chips', r.markets.slice(0, 3).map(function (m) {
-              return h('span.chip', ui.marketLabel(m[0]) + ' ', h('b.' + PB.tone(m[1]), fmt.signed(m[1], 0)));
-            }), r.markets.length > 3 ? h('span.chip.more', '+' + (r.markets.length - 3)) : null);
-          } }
-        ], list, { id: 'main', limit: 150, rowClick: function (r) { PB.setParams({ a: r.wallet }, true); window.scrollTo(0, 0); }, empty: '这段日期还没有统计好的轮次' }));
+          marketCol
+        ], list, { id: 'main', limit: 150, rowClick: function (r) { PB.setParams({ a: r.wallet }, true); window.scrollTo(0, 0); }, empty: rows.length ? '没有符合条件的地址' : '这段日期还没有统计好的轮次' }));
       }
-      [sel, multiBox.firstChild].forEach(function (x) { x.addEventListener('change', apply); });
+      [sel, multiBox.firstChild, wkBox].forEach(function (x) { x.addEventListener('change', apply); });
       var t = null; search.addEventListener('input', function () { clearTimeout(t); t = setTimeout(apply, 200); });
-      el.appendChild(ui.card('地址榜(' + fmt.money(main.addresses, 0) + ' 个地址)', h('div', h('div.toolbar', search, sel, multiBox), box)));
+      var bySeg = ui.seg([['pnl', '按盈亏'], ['vol', '按成交额']], byVol ? 'vol' : 'pnl', function (v) { PB.setParams({ by: v === 'vol' ? 'vol' : '' }, true); });
+      el.appendChild(ui.card((byVol ? '成交额排名(' : '地址榜(') + fmt.money(main.addresses, 0) + ' 个地址)', h('div', h('div.toolbar', search, sel, wkBox, multiBox), box), bySeg));
       apply();
       // 各个市场
       var traded = main.markets.filter(function (m) { return m.addresses > 0 || m.rounds > 0; });
@@ -401,10 +438,10 @@
     }
   };
 
-  function oneAddress(ctx, one) {
+  function oneAddress(ctx, one, byVol) {
     var me = one.me;
     if (!me) return ui.card(fmt.addr(one.address), ui.empty('这个地址在所选日期没有统计到成交'));
-    var head = h('div.addrhead', ui.who(one.address, me.name), h('span.muted', ' 总排名 第 ' + me.rank + ' / ' + fmt.money(one.addresses, 0)));
+    var head = h('div.addrhead', ui.who(one.address, me.name), h('span.muted', byVol ? ' 成交额第 ' + me.vrank + ' / ' + fmt.money(one.addresses, 0) + ' · 盈亏第 ' + me.rank : ' 总排名 第 ' + me.rank + ' / ' + fmt.money(one.addresses, 0)));
     var stats = h('div.stats',
       ui.stat('总盈亏', ui.money(me.pnl), null, 'big'),
       ui.stat('成交额', fmt.money(me.volume, 0)),
