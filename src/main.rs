@@ -11,6 +11,8 @@ mod pnl;
 mod report;
 mod store;
 mod sync;
+mod tape;
+mod versus;
 mod web;
 
 use std::collections::{BTreeMap, HashMap};

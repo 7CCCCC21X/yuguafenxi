@@ -1,4 +1,4 @@
-// 各个页面: 排行榜、全部市场、地址、轮次复盘、单轮、观察列表。
+// 各个页面: 排行榜、全部市场、地址、轮次复盘、单轮、观察列表(对手方在 versus.js)。
 (function () {
   'use strict';
   var PB = window.PB, h = PB.h, fmt = PB.fmt, charts = PB.charts;
@@ -305,7 +305,7 @@
         h('h2', label || fmt.addr(d.wallet), d.remark && d.name ? h('small.muted', ' (' + d.name + ')') : null),
         h('div.pagesub', h('code.copy', { title: '点一下复制', onclick: function () { PB.copy(d.wallet).then(function () { PB.toast('地址已复制'); }); } }, d.wallet), ' · ',
           h('a', { href: 'https://polymarket.com/profile/' + d.wallet, target: '_blank', rel: 'noopener' }, 'Polymarket 主页 ↗')),
-        h('div.headbtns', watchBtn, remarkBtn)));
+        h('div.headbtns', watchBtn, remarkBtn, h('a.button', { href: PB.link('versus', d.wallet) }, '对手方'))));
       el.appendChild(ui.progress(d.progress, ui.marketLabel(ctx.market)));
       el.appendChild(h('div.stats',
         ui.stat(ui.marketLabel(ctx.market) + ' 盈亏', ui.money(t.pnl), d.rank ? '第 ' + d.rank + ' / ' + d.of + ' 名' : (t.rounds ? '' : '这个市场没有成交'), 'big'),
@@ -373,6 +373,13 @@
       el.appendChild(ui.card('按开盘时刻(' + PB.meta.tz + ')的盈亏', charts.bars(hours.map(function (x) {
         return { label: x.hour + ' 点', short: String(x.hour), value: x.pnl, dim: !x.rounds, tip: [PB.pad(x.hour) + ':00 – ' + PB.pad(x.hour) + ':59 开盘的轮次', '盈亏 ' + fmt.signed(x.pnl), x.rounds + ' 轮 · 胜率 ' + fmt.pct(x.wins, x.rounds), '成交额 ' + fmt.money(x.volume, 0)] };
       }), { height: 170, maxLabels: 24 })));
+      // 按成交价位的盈亏(从存下来的逐笔成交算, 单独请求, 不拖慢上面)
+      var lvBox = h('div', h('p.loading', '加载中 ……'));
+      el.appendChild(ui.card('按成交价位的盈亏', lvBox, h('a.small', { href: PB.link('versus', d.wallet, { params: { v: 'lv' } }) }, '对手方页里看 →')));
+      PB.api('/api/versus?' + PB.qs({ wallet: d.wallet, market: ctx.market, end: ctx.end, days: ctx.days, lite: 1 })).then(function (lv) {
+        lvBox.innerHTML = '';
+        lvBox.appendChild(ui.levels(lv));
+      }).catch(function (e) { lvBox.innerHTML = ''; lvBox.appendChild(ui.error(e)); });
       // 每一轮
       el.appendChild(ui.card('每一轮(' + d.rounds.length + ' 轮)', ui.table([
         { label: '开盘', key: 't', num: true, get: function (r) { return r.start_ts; }, cell: function (r) { return h('a', { href: PB.link('round', r.slug) }, fmt.time(r.start_ts, ctx.days > 1)); } },
@@ -382,7 +389,8 @@
         { label: '结算时持有', key: 'net', cls: 'hide-m', cell: function (r) { return netCell(r.up_net, r.down_net); } },
         { label: '挂单占比', key: 'mk', num: true, cls: 'hide-m', get: function (r) { return r.maker / Math.max(1e-9, r.maker + r.taker); }, cell: function (r) { return fmt.pct(r.maker, r.maker + r.taker); } },
         { label: '手续费', key: 'f', num: true, cls: 'hide-m', get: function (r) { return r.fee; }, cell: function (r) { return fmt.money(r.fee); } },
-        { label: '盈亏', key: 'p', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } }
+        { label: '盈亏', key: 'p', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
+        { label: '', key: 'vs', cell: function (r) { return h('a.small.button', { href: PB.link('versus', d.wallet, { params: { r: r.slug } }), title: '它这一轮和谁成交、在哪些价位' }, '对手方'); } }
       ], d.rounds, { limit: 100, rowClick: function (r) { PB.go('round', r.slug); } })));
     }
   };
@@ -489,7 +497,8 @@
         { label: '成交额', key: 'v', num: true, get: function (p) { return p.maker + p.taker; }, cell: function (p) { return fmt.money(p.maker + p.taker, 0); } },
         { label: '挂单占比', key: 'mk', num: true, cls: 'hide-m', get: function (p) { return p.maker / Math.max(1e-9, p.maker + p.taker); }, cell: function (p) { return fmt.pct(p.maker, p.maker + p.taker); } },
         { label: '首笔', key: 'f', num: true, cls: 'hide-m', get: function (p) { return p.first_ts; }, cell: function (p) { return h('span', { title: fmt.time(p.first_ts, true, true) }, relTime(p.first_ts, r.start_ts)); } },
-        { label: '盈亏', key: 'p', num: true, get: function (p) { return p.pnl; }, cell: function (p) { return p.pnl == null ? h('span.muted', '未结算') : ui.money(p.pnl); } }
+        { label: '盈亏', key: 'p', num: true, get: function (p) { return p.pnl; }, cell: function (p) { return p.pnl == null ? h('span.muted', '未结算') : ui.money(p.pnl); } },
+        { label: '', key: 'vs', cls: 'hide-s', cell: function (p) { return r.fetched ? h('a.small.button', { href: PB.link('versus', p.wallet, { params: { r: r.slug } }) }, '对手方') : null; } }
       ], parts, { limit: 100, sortKey: r.winner ? 'p' : 'v', rowClick: function (p) { PB.go('address', p.wallet); } })));
       // 逐笔
       var list = trades.slice().reverse();
@@ -565,7 +574,7 @@
         h('p', '成交来自 Polymarket Data API(买卖两边都有, 挂单的、吃单的都算); 拆分(split)、合并(merge)不在成交里, 但它们结算时正好值 1 USDC, 不影响盈亏; 赎回就是把份数换成钱, 已经按结算价算进去了。'),
         h('p', '手续费: Polymarket 只收吃单的, 份数 × 费率 × p × (1 − p); 费率按每一轮写的(BTC 5 / 15 分钟 0.05, 别的加密涨跌 0.01)。成交接口不直接给手续费, 这里是按公式估的。挂单返佣按天另发, 不在这里。'),
         h('p', '一轮算在它开盘那一刻(' + PB.meta.tz + ')所在的那一天。只统计已经结算的轮次; 收盘后一般半分钟左右能看到。'))));
-      el.appendChild(ui.card('快捷键', h('div.prose', h('p', '1–6 换页面 · ← → 前一天 / 后一天 · / 搜索'))));
+      el.appendChild(ui.card('快捷键', h('div.prose', h('p', '1–7 换页面 · ← → 前一天 / 后一天 · / 搜索'))));
     }
   };
 })();

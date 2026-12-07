@@ -9,6 +9,7 @@
     { view: 'board', label: '排行榜' },
     { view: 'all', label: '全部市场' },
     { view: 'address', label: '地址' },
+    { view: 'versus', label: '对手方' },
     { view: 'rounds', label: '轮次复盘' },
     { view: 'watch', label: '观察列表' },
     { view: 'help', label: '说明' }
@@ -68,8 +69,7 @@
   }
   PB.link = function (view, arg, opts) {
     opts = opts || {};
-    var params = {};
-    return hashFor(view, arg, params, { market: opts.market, end: opts.end, days: opts.days });
+    return hashFor(view, arg, opts.params || {}, { market: opts.market, end: opts.end, days: opts.days });
   };
   function writeHash(replace) {
     var hash = hashFor(route.view, route.arg, route.params);
@@ -205,7 +205,7 @@
       }
       // 跨过零点: 今天变了
       PB.api('/api/meta').then(function (m) { if (m.today !== PB.meta.today) { PB.meta.today = m.today; drawHeader(); } });
-      if (lastVersion !== null && s.data_version !== lastVersion && current && ['board', 'all', 'address', 'rounds', 'watch'].indexOf(route.view) >= 0) {
+      if (lastVersion !== null && s.data_version !== lastVersion && current && ['board', 'all', 'address', 'versus', 'rounds', 'watch'].indexOf(route.view) >= 0) {
         // 别在用户刚打开时刷; 大页面不要刷太勤
         if (Date.now() - current.at > Math.max(8000, current.took * 4)) render(true);
       }

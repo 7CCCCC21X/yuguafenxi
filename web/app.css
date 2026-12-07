@@ -210,3 +210,9 @@ svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
   .sync { display: none; }
   .stats { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* 对手方 / 按价位 */
+.lvline { font-size: 14px; line-height: 1.6; margin: 0 0 8px; }
+.lvbar { display: flex; justify-content: flex-end; margin: 8px 0; }
+.cardextra .small, .card > .muted { margin-top: 6px; }
+.nw { white-space: nowrap; }

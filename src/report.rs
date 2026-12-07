@@ -21,7 +21,7 @@ pub fn r4(x: f64) -> f64 {
     if !x.is_finite() {
         return 0.0;
     }
-    (x * 10_000.0).round() / 10_000.0
+    (x * 10_000.0).round() / 10_000.0 + 0.0 // + 0.0 把 -0 变成 0
 }
 
 pub fn winner_label(pay: Option<(f64, f64)>) -> Value {

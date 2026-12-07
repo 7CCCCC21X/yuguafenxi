@@ -248,12 +248,15 @@ impl Engine {
                         }
                     }
                 }
-                let pending: Vec<RoundRow> = store
-                    .pending(m.key, day)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .filter(|r| r.end_ts + GRACE_SECS <= now)
-                    .collect();
+                let all_pending = store.pending(m.key, day).map_err(|e| e.to_string())?;
+                if all_pending.is_empty() && !need && now > de + m.secs + 600 {
+                    // 老缓存补完了逐笔成交: 这一天又完整了
+                    let s = store.day_status(m.key, day, now).map_err(|e| e.to_string())?;
+                    if s.total > 0 && s.fetched == s.total {
+                        store.mark_complete(m.key, day).map_err(|e| e.to_string())?;
+                    }
+                }
+                let pending: Vec<RoundRow> = all_pending.into_iter().filter(|r| r.end_ts + GRACE_SECS <= now).collect();
                 // 分批
                 let mut cur: Vec<RoundRow> = Vec::new();
                 let mut vol = 0.0;
@@ -337,8 +340,9 @@ impl Engine {
         for r in &batch.rounds {
             let Some(pay) = r.pay() else { continue };
             let mine: Vec<_> = pos.iter().filter(|p| p.slug == r.slug).cloned().collect();
-            let n = fills.iter().filter(|f| f.condition_id == r.condition_id).count();
-            store.save_round(&r.slug, pay, &mine, n, &names).map_err(|e| e.to_string())?;
+            let these: Vec<&Fill> = fills.iter().filter(|f| f.condition_id == r.condition_id).collect();
+            let tape = crate::tape::encode(&these, r.start_ts);
+            store.save_round(&r.slug, pay, &mine, these.len(), &names, &tape).map_err(|e| e.to_string())?;
         }
         Ok(batch.rounds.len())
     }

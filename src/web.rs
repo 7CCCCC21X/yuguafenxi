@@ -23,6 +23,7 @@ const CSS: &str = include_str!("../web/app.css");
 const JS_UTIL: &str = include_str!("../web/js/util.js");
 const JS_CHARTS: &str = include_str!("../web/js/charts.js");
 const JS_VIEWS: &str = include_str!("../web/js/views.js");
+const JS_VERSUS: &str = include_str!("../web/js/versus.js");
 const JS_APP: &str = include_str!("../web/js/app.js");
 
 pub struct WebConfig {
@@ -233,6 +234,7 @@ fn handle(state: &Arc<State>, mut req: Request) {
         "/js/util.js" => return asset(req, "text/javascript; charset=utf-8", JS_UTIL),
         "/js/charts.js" => return asset(req, "text/javascript; charset=utf-8", JS_CHARTS),
         "/js/views.js" => return asset(req, "text/javascript; charset=utf-8", JS_VIEWS),
+        "/js/versus.js" => return asset(req, "text/javascript; charset=utf-8", JS_VERSUS),
         "/js/app.js" => return asset(req, "text/javascript; charset=utf-8", JS_APP),
         _ => {}
     }
@@ -444,10 +446,56 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             if row.start_ts > Clock::now() + 86_400 * 3 {
                 return Err(bad("这一轮还早"));
             }
-            let fills = engine.round_fills(&row.condition_id, row.pay().is_some()).map_err(ise)?;
+            // 统计过的轮次用存下来的逐笔成交; 还没统计的(正在进行、刚收盘)现拉
+            let saved = if row.fetched { st.tape(&row.slug).map_err(|e| ise(e.to_string()))? } else { None };
+            let fills = match saved.as_deref().and_then(|b| crate::tape::decode(b, row.start_ts)) {
+                Some(t) => Arc::new(t.to_fills(&row.slug, &row.condition_id)),
+                None => engine.round_fills(&row.condition_id, row.pay().is_some()).map_err(ise)?,
+            };
             let mut v = report::round_detail(&st, &row, &fills).map_err(ise)?;
             v["remarks"] = json!(remarks(state));
             Ok(Reply::Json(v))
+        }
+        (Method::Get, "/api/versus") => {
+            let st = store(state)?;
+            let text = q.get("wallet").cloned().unwrap_or_default();
+            let wallet = resolve_wallet(state, &st, &text).ok_or_else(|| bad(format!("找不到这个地址或名字: {text}")))?;
+            let slug = q.get("slug").cloned().filter(|s| !s.is_empty());
+            let lite = q.get("lite").map(|s| s == "1").unwrap_or(false);
+            let (m, d1, d2, round) = match &slug {
+                Some(slug) => {
+                    let row = st.round(slug).map_err(|e| ise(e.to_string()))?.ok_or_else(|| (404, "缓存里没有这一轮".to_string()))?;
+                    let m = markets::find(&row.market).ok_or_else(|| bad("不认识这个市场"))?;
+                    (m, row.day.clone(), row.day.clone(), Some(row))
+                }
+                None => {
+                    let m = market_of(state, q)?;
+                    let (d1, d2) = span(state, q)?;
+                    (m, d1, d2, None)
+                }
+            };
+            engine.want(&d1, &d2);
+            let key = format!("versus|{wallet}|{}|{d1}|{d2}|{}|{lite}", m.key, slug.clone().unwrap_or_default());
+            let reply = cached(state, key, || {
+                let rounds: Vec<_> = st
+                    .wallet_rounds(&wallet, &d1, &d2)
+                    .map_err(|e| ise(e.to_string()))?
+                    .into_iter()
+                    .filter(|(r, _, _)| r.market == m.key && slug.as_ref().map(|s| *s == r.slug).unwrap_or(true))
+                    .collect();
+                let board = st.board(m.key, &d1, &d2).map_err(|e| ise(e.to_string()))?;
+                let mut v = crate::versus::analyze(&st, &wallet, &rounds, &board, if lite { 0 } else { 3000 }).map_err(ise)?;
+                v["market"] = json!(m.key);
+                v["from"] = json!(d1);
+                v["to"] = json!(d2);
+                v["round"] = round.as_ref().map(crate::versus::round_head).unwrap_or(Value::Null);
+                v["progress"] = report::progress(&st, m, &d1, &d2, Clock::now()).map_err(ise)?;
+                if v["missing"].as_u64().unwrap_or(0) > 0 {
+                    engine.poke();
+                }
+                Ok(v)
+            })?;
+            Ok(reply)
         }
         (Method::Get, "/api/watch") => {
             let (d1, d2) = span(state, q)?;

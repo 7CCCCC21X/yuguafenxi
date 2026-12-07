@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS days (
     market TEXT NOT NULL, day TEXT NOT NULL, listed_at INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (market, day)
 ) WITHOUT ROWID;
+-- 每一轮的逐笔成交(压缩过的, 格式见 tape.rs)
+CREATE TABLE IF NOT EXISTS tapes (slug TEXT PRIMARY KEY, data BLOB NOT NULL);
 "#;
 
 #[derive(Debug, Clone, Serialize)]
@@ -187,6 +189,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         let store = Store { conn };
         store.check_tz(clock)?;
+        store.migrate()?;
         Ok(store)
     }
 
@@ -197,6 +200,18 @@ impl Store {
         let store = Store { conn };
         store.check_tz(clock)?;
         Ok(store)
+    }
+
+    /// 老版本的缓存没有逐笔成交: 已经统计完的日期重新打开, 让后台把逐笔成交补拉下来
+    fn migrate(&self) -> Result<()> {
+        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key = 'tapes'", [], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("UPDATE days SET complete = 0", [])?;
+        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('tapes', '1')", [])?;
+        tx.commit()
     }
 
     /// 换了时区: 每一轮算在哪一天要重新算
@@ -269,6 +284,12 @@ impl Store {
         Ok(())
     }
 
+    /// 这一天都统计完了(列表不变、逐笔成交也都有了)
+    pub fn mark_complete(&self, market: &str, day: &str) -> Result<()> {
+        self.conn.execute("UPDATE days SET complete = 1 WHERE market = ?1 AND day = ?2", params![market, day])?;
+        Ok(())
+    }
+
     pub fn day_status(&self, market: &str, day: &str, now: i64) -> Result<DayStatus> {
         let mut s = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(pay_up IS NOT NULL), 0), COALESCE(SUM(fetched), 0), COALESCE(SUM(end_ts <= ?3), 0)
@@ -299,10 +320,11 @@ impl Store {
         Ok(s)
     }
 
-    /// 已经结算、还没拉成交的轮次(开盘早的在前)
+    /// 已经结算、还没拉成交(或者老版本拉过、没存逐笔成交)的轮次(开盘早的在前)
     pub fn pending(&self, market: &str, day: &str) -> Result<Vec<RoundRow>> {
         let sql = format!(
-            "SELECT {ROUND_COLS} FROM rounds WHERE market = ?1 AND day = ?2 AND fetched = 0 AND pay_up IS NOT NULL AND condition_id != '' ORDER BY start_ts"
+            "SELECT {ROUND_COLS} FROM rounds WHERE market = ?1 AND day = ?2 AND pay_up IS NOT NULL AND condition_id != ''
+               AND (fetched = 0 OR NOT EXISTS (SELECT 1 FROM tapes t WHERE t.slug = rounds.slug)) ORDER BY start_ts"
         );
         let mut st = self.conn.prepare_cached(&sql)?;
         let it = st.query_map(params![market, day], |r| round_from(r, 0))?;
@@ -314,10 +336,11 @@ impl Store {
         self.conn.query_row(&sql, params![slug], |r| round_from(r, 0)).optional()
     }
 
-    /// 一轮拉完了: 存每个地址的持仓和盈亏, 记下昵称
-    pub fn save_round(&self, slug: &str, pay: (f64, f64), pos: &[Pos], fills: usize, names: &HashMap<String, String>) -> Result<()> {
+    /// 一轮拉完了: 存每个地址的持仓和盈亏、逐笔成交, 记下昵称
+    pub fn save_round(&self, slug: &str, pay: (f64, f64), pos: &[Pos], fills: usize, names: &HashMap<String, String>, tape: &[u8]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM pos WHERE slug = ?1", params![slug])?;
+        tx.execute("INSERT OR REPLACE INTO tapes (slug, data) VALUES (?1, ?2)", params![slug, tape])?;
         {
             let mut st = tx.prepare_cached(
                 "INSERT INTO pos (slug, wallet, up_buy_sh, up_buy_usd, up_sell_sh, up_sell_usd, dn_buy_sh, dn_buy_usd, dn_sell_sh, dn_sell_usd, taker_usd, maker_usd, fee, fills, first_ts, last_ts, pnl)
@@ -444,6 +467,12 @@ impl Store {
         it.collect()
     }
 
+    /// 一轮存下来的逐笔成交(压缩的)
+    pub fn tape(&self, slug: &str) -> Result<Option<Vec<u8>>> {
+        let mut st = self.conn.prepare_cached("SELECT data FROM tapes WHERE slug = ?1")?;
+        st.query_row(params![slug], |r| r.get(0)).optional()
+    }
+
     pub fn names(&self, wallets: &[&str]) -> Result<HashMap<String, String>> {
         let mut out = HashMap::new();
         let mut st = self.conn.prepare_cached("SELECT name FROM names WHERE wallet = ?1")?;
@@ -522,7 +551,7 @@ mod tests {
         let slug = &pending[0].slug;
         let mut names = HashMap::new();
         names.insert("0xa".to_string(), "alice".to_string());
-        s.save_round(slug, (1.0, 0.0), &[pos(slug, "0xa", 10.0, 6.0), pos(slug, "0xb", 0.0, 0.0)], 2, &names).unwrap();
+        s.save_round(slug, (1.0, 0.0), &[pos(slug, "0xa", 10.0, 6.0), pos(slug, "0xb", 0.0, 0.0)], 2, &names, &[1, 0]).unwrap();
         assert!(s.pending("btc-updown-5m", &day).unwrap().is_empty());
         let board = s.board("btc-updown-5m", &day, &day).unwrap();
         assert_eq!(board[0].wallet, "0xa");
