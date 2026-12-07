@@ -60,6 +60,8 @@ CREATE TABLE IF NOT EXISTS days (
 ) WITHOUT ROWID;
 -- 每一轮的逐笔成交(压缩过的, 格式见 tape.rs)
 CREATE TABLE IF NOT EXISTS tapes (slug TEXT PRIMARY KEY, data BLOB NOT NULL);
+-- 钱包类型(链上查的, 见 chain.rs): eoa / deposit / proxy / safe / contract / none
+CREATE TABLE IF NOT EXISTS wallet_kinds (wallet TEXT PRIMARY KEY, kind TEXT NOT NULL, checked_at INTEGER NOT NULL) WITHOUT ROWID;
 "#;
 
 #[derive(Debug, Clone, Serialize)]
@@ -646,6 +648,37 @@ impl Store {
     pub fn all_names(&self) -> Result<HashMap<String, String>> {
         let mut st = self.conn.prepare_cached("SELECT wallet, name FROM names")?;
         let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect()
+    }
+
+    /// 查过的全部钱包类型(地址 → 类型)
+    pub fn wallet_kinds(&self) -> Result<HashMap<String, String>> {
+        let mut st = self.conn.prepare_cached("SELECT wallet, kind FROM wallet_kinds")?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect()
+    }
+
+    pub fn save_wallet_kinds(&self, kinds: &[(String, &str)], now: i64) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut st = tx.prepare_cached("INSERT OR REPLACE INTO wallet_kinds (wallet, kind, checked_at) VALUES (?1, ?2, ?3)")?;
+            for (w, k) in kinds {
+                st.execute(params![w, k, now])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// 从 d1 起出现过、还没查过钱包类型的地址(成交额大的在前); 查出来是 none(没部署)的过了 recheck_before 再查
+    pub fn wallets_unchecked(&self, d1: &str, recheck_before: i64, limit: usize) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare_cached(
+            // CROSS JOIN: 先挑出这几天的轮次再按轮次找地址(不然 SQLite 会把整张 pos 扫一遍)
+            "SELECT p.wallet FROM rounds r CROSS JOIN pos p ON p.slug = r.slug
+             WHERE r.day >= ?1 AND r.fetched = 1
+               AND NOT EXISTS (SELECT 1 FROM wallet_kinds k WHERE k.wallet = p.wallet AND (k.kind <> 'none' OR k.checked_at >= ?2))
+             GROUP BY p.wallet ORDER BY SUM(p.taker_usd + p.maker_usd) DESC LIMIT ?3",
+        )?;
+        let it = st.query_map(params![d1, recheck_before, limit as i64], |r| r.get(0))?;
         it.collect()
     }
 

@@ -7,12 +7,13 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use serde::Serialize;
 
 use crate::api::{Client, Fill};
+use crate::chain::Rpc;
 use crate::clock::Clock;
 use crate::markets::Market;
 use crate::pnl::{aggregate, RoundInfo};
@@ -26,6 +27,8 @@ const BATCH_VOLUME: f64 = 60_000.0;
 const GRACE_SECS: i64 = 20;
 /// 一圈最多处理几批
 const BATCHES_PER_CYCLE: usize = 40;
+/// 后台一次最多查几个地址的钱包类型
+const KIND_SCAN: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct EngineStatus {
@@ -57,6 +60,10 @@ pub struct Engine {
     stop: AtomicBool,
     wake: (Mutex<bool>, std::sync::Condvar),
     live_cache: Mutex<VecDeque<(String, i64, Arc<Vec<Fill>>)>>,
+    /// 查钱包类型用的 Polygon RPC(None = 不查)
+    pub rpc: Option<Rpc>,
+    /// 查过的钱包类型(地址 → 类型), 第一次用时从缓存读
+    kinds: RwLock<Option<Arc<HashMap<String, String>>>>,
 }
 
 struct Batch {
@@ -80,6 +87,8 @@ impl Engine {
             stop: AtomicBool::new(false),
             wake: (Mutex::new(false), std::sync::Condvar::new()),
             live_cache: Mutex::new(VecDeque::new()),
+            rpc: None,
+            kinds: RwLock::new(None),
         }
     }
 
@@ -162,6 +171,10 @@ impl Engine {
 
     /// 后台一直跑
     pub fn run_forever(self: Arc<Self>) {
+        if self.rpc.is_some() {
+            let me = self.clone();
+            std::thread::spawn(move || me.kinds_forever());
+        }
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return;
@@ -185,6 +198,98 @@ impl Engine {
             // 有活就马上接着干, 没活隔几秒看一次(新的一轮收盘后半分钟内能看到结果)
             if worked == 0 {
                 self.sleep(8);
+            }
+        }
+    }
+
+    /// 已经查过的钱包类型(地址 → eoa / deposit / proxy / safe / contract / none)
+    pub fn wallet_kinds(&self) -> Arc<HashMap<String, String>> {
+        if let Some(m) = self.kinds.read().unwrap().as_ref() {
+            return m.clone();
+        }
+        let m = Arc::new(self.open_store().ok().and_then(|st| st.wallet_kinds().ok()).unwrap_or_default());
+        let mut w = self.kinds.write().unwrap();
+        w.get_or_insert(m).clone()
+    }
+
+    fn remember_kinds(&self, store: &Store, found: &[(String, &'static str)]) -> Result<(), String> {
+        if found.is_empty() {
+            return Ok(());
+        }
+        store.save_wallet_kinds(found, Clock::now()).map_err(|e| e.to_string())?;
+        let mut m = (*self.wallet_kinds()).clone();
+        for (w, k) in found {
+            m.insert(w.clone(), k.to_string());
+        }
+        *self.kinds.write().unwrap() = Some(Arc::new(m));
+        self.version.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 后台查钱包类型(单独一个线程, 不耽误拉成交): 跟着的日期里出现过、还没查过的地址, 成交额大的先查
+    fn kinds_forever(self: Arc<Self>) {
+        let Some(rpc) = self.rpc.as_ref() else { return };
+        let mut fails = 0u32;
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let pause = match self.check_kinds(rpc) {
+                Ok(n) => {
+                    fails = 0;
+                    // 还有没查完的接着查, 查完了隔一分钟看看有没有新地址
+                    if n >= KIND_SCAN { 1 } else { 60 }
+                }
+                Err(e) => {
+                    fails += 1;
+                    eprintln!("[钱包类型] {e}");
+                    (30 * fails as u64).min(600)
+                }
+            };
+            for _ in 0..pause {
+                if self.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+
+    /// 查一批; 返回这一批有多少个地址
+    fn check_kinds(&self, rpc: &Rpc) -> Result<usize, String> {
+        let store = self.open_store()?;
+        let first = self.days().last().cloned().unwrap_or_else(|| self.clock.today());
+        let now = Clock::now();
+        let list = store.wallets_unchecked(&first, now - 86_400, KIND_SCAN).map_err(|e| e.to_string())?;
+        for chunk in list.chunks(crate::chain::BATCH * 2) {
+            if self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let found = rpc.kinds(chunk)?;
+            if found.is_empty() {
+                return Err(format!("RPC 一个地址也没查出来({} 个)", chunk.len()));
+            }
+            self.remember_kinds(&store, &found)?;
+        }
+        Ok(list.len())
+    }
+
+    /// 页面上要显示的地址里还没查过的, 马上查(最多 50 个; 查不了就算了, 页面显示"没查")
+    pub fn kinds_now(&self, wallets: &[&str]) -> Arc<HashMap<String, String>> {
+        let known = self.wallet_kinds();
+        let Some(rpc) = self.rpc.as_ref() else { return known };
+        let mut todo: Vec<String> = wallets.iter().filter(|w| crate::web::is_address(w) && !known.contains_key(**w)).map(|w| w.to_ascii_lowercase()).collect();
+        todo.sort();
+        todo.dedup();
+        todo.truncate(crate::chain::BATCH);
+        if todo.is_empty() {
+            return known;
+        }
+        match rpc.kinds(&todo).and_then(|found| self.open_store().and_then(|st| self.remember_kinds(&st, &found))) {
+            Ok(()) => self.wallet_kinds(),
+            Err(e) => {
+                eprintln!("[钱包类型] {e}");
+                known
             }
         }
     }

@@ -144,6 +144,11 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .waddr { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
 .waddr.sub { color: var(--text-2); font-size: 11.5px; }
 .star { color: #e5a800; font-size: 11px; }
+/* 私钥钱包(肯定用 API 下单)的小标 */
+.apitag { display: inline-block; margin-left: 5px; padding: 0 4px; border-radius: 4px; font: 700 9.5px/1.45 system-ui, sans-serif; letter-spacing: .02em;
+  color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); vertical-align: 1px; }
+.wk { display: inline-block; font-size: 11.5px; padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-weight: 600; white-space: nowrap; cursor: help; }
+.wk.eoa { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .duo { display: flex; align-items: center; gap: 10px; justify-content: space-between; }
 
 .tag { display: inline-block; font-size: 11.5px; padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-weight: 600; white-space: nowrap; }

@@ -20,10 +20,29 @@
     var remark = PB.remarks[wallet];
     var label = remark || name;
     var star = PB.watched[wallet] ? h('span.star', { title: '在观察列表里' }, ' ★') : null;
+    // 私钥地址(EOA)下单的肯定是自己用 API / 程序交易, 标个 API
+    var api = PB.wk[wallet] === 'eoa' ? ui.apiTag() : null;
     var a = h('a.who', { href: PB.link('address', wallet), title: wallet },
       label ? h('span.wname' + (remark ? '.remark' : ''), label, star) : null,
-      h('span.waddr' + (label ? '.sub' : ''), fmt.addr(wallet), label ? null : star));
+      h('span.waddr' + (label ? '.sub' : ''), fmt.addr(wallet), label ? null : star, api));
     return a;
+  };
+  // 钱包类型: 链上查的, 不是推断。只有私钥钱包能断定是 API 用户
+  ui.walletKinds = {
+    eoa: { name: '私钥钱包', api: '肯定是 API 用户', tip: '下单的是普通私钥地址(EOA), 链上没有合约。网页 / App 下单用的都是平台建的合约钱包, 只有自己写程序用 API 下单才会直接用私钥地址, 所以肯定是 API(程序)交易。' },
+    deposit: { name: '存款钱包', api: '看不出是否用 API', tip: 'Polymarket 的存款钱包(2026 年 5 月以后注册的账户)。网页下单和 API 下单用的都是它, 从链上分不出来。' },
+    proxy: { name: '邮箱代理钱包', api: '看不出是否用 API', tip: '邮箱 / Magic 登录的老账户的代理钱包。网页下单和 API 下单用的都是它, 从链上分不出来。' },
+    safe: { name: 'Safe 钱包', api: '看不出是否用 API', tip: 'MetaMask 等浏览器钱包登录的老账户(Safe 合约钱包)。网页下单和 API 下单用的都是它, 从链上分不出来。' },
+    contract: { name: '其他合约', api: '看不出是否用 API', tip: '不是 Polymarket 常见的几种钱包合约, 多半是自己部署的合约在交易(那就是程序交易), 但这里不下结论。' },
+    none: { name: '还没部署', api: '看不出', tip: '这个地址链上没有代码、也没发过交易: 多半是还没部署的平台钱包。隔一天会再查一次。' }
+  };
+  ui.apiTag = function () {
+    return h('span.apitag', { title: ui.walletKinds.eoa.tip }, 'API');
+  };
+  ui.walletTag = function (kind) {
+    var k = ui.walletKinds[kind];
+    if (!k) return h('span.muted', { title: '还没查到这个地址在链上是什么钱包' }, '钱包类型没查到');
+    return h('span.wk' + (kind === 'eoa' ? '.eoa' : ''), { title: k.tip }, k.name + ' · ' + k.api);
   };
   // 交易类型(style.rs): 名字、小标签。lv 是像到什么程度, weak(轮数太少)的淡一些
   ui.styles = function () { return PB.meta.styles || []; };
@@ -138,6 +157,7 @@
     }
     function draw() {
       wrap.innerHTML = '';
+      if (opts.note) wrap.appendChild(h('p.muted.tnote', opts.note));
       var list = sorted();
       var head = h('tr', cols.map(function (c) {
         var on = state.key === c.key;
@@ -186,7 +206,7 @@
     render: function (ctx, data, el) {
       var s = data.summary, rows = data.rows;
       rows.forEach(function (r, i) { r.rank = i + 1; });
-      var q = ctx.params.q || '', minRounds = +(ctx.params.min || 0), onlyWatch = ctx.params.w === '1', kindSel = ctx.params.k || '';
+      var q = ctx.params.q || '', minRounds = +(ctx.params.min || 0), onlyWatch = ctx.params.w === '1', kindSel = ctx.params.k || '', wkSel = ctx.params.wk || '';
       el.appendChild(h('div.pagehead',
         h('h2', ui.marketLabel(ctx.market) + ' · 盈利排行榜'),
         h('div.pagesub', spanLabel(ctx) + ' · 时区 ' + PB.meta.tz + ' · 手续费按费率估算, 不含挂单返佣')));
@@ -203,17 +223,25 @@
       var kindBox = h('select', { title: '交易类型' }, [h('option', { value: '' }, '全部类型')].concat(ui.styles().map(function (k) {
         return h('option', { value: k.kind, selected: k.kind === kindSel }, k.name);
       })));
+      // 钱包类型(链上查的): 只有私钥钱包能断定是 API 用户
+      var nApi = rows.filter(function (r) { return r.wk === 'eoa'; }).length, nChecked = rows.filter(function (r) { return r.wk; }).length;
+      var wkBox = h('select', { title: '钱包类型(链上查的): 私钥钱包下单的肯定是 API 用户; 平台钱包(存款 / 邮箱代理 / Safe)看不出' },
+        [['', '全部钱包'], ['api', 'API 用户(私钥钱包) ' + nApi], ['platform', '平台钱包(看不出)']].map(function (o) {
+          return h('option', { value: o[0], selected: o[0] === wkSel }, o[1]);
+        }));
       var exportLink = h('a.button', { href: '/api/export.csv?' + PB.qs({ market: ctx.market, end: ctx.end, days: ctx.days }) }, '导出 CSV');
       var tableBox = h('div');
       // 排序写进地址栏(s=vol 从大到小, s=vol.up 从小到大): 刷新、返回、分享都还是这个排序
       var sortParam = (ctx.params.s || '').split('.');
       function apply() {
-        var text = search.value.trim().toLowerCase(), min = +minSel.value, w = watchBox.firstChild.checked, kind = kindBox.value;
-        PB.setParams({ q: search.value.trim(), min: min || '', w: w ? '1' : '', k: kind });
+        var text = search.value.trim().toLowerCase(), min = +minSel.value, w = watchBox.firstChild.checked, kind = kindBox.value, wk = wkBox.value;
+        PB.setParams({ q: search.value.trim(), min: min || '', w: w ? '1' : '', k: kind, wk: wk });
         drawWho(kind);
         var list = rows.filter(function (r) {
           if (min && r.rounds < min) return false;
           if (kind && r.kind !== kind) return false;
+          if (wk === 'api' && r.wk !== 'eoa') return false;
+          if (wk === 'platform' && !(r.wk && r.wk !== 'eoa' && r.wk !== 'none')) return false;
           if (w && !PB.watched[r.wallet]) return false;
           if (!text) return true;
           var nm = ((PB.remarks[r.wallet] || '') + ' ' + (r.name || '')).toLowerCase();
@@ -234,7 +262,7 @@
           { label: '手续费', key: 'fee', num: true, get: function (r) { return r.fee; }, cell: function (r) { return fmt.money(r.fee); }, cls: 'hide-m' },
           { label: '最后成交', key: 'last', num: true, get: function (r) { return r.last_ts; }, cell: function (r) { return fmt.time(r.last_ts, ctx.days > 1); }, cls: 'hide-m' }
         ], list, {
-          id: 'main', limit: 200, sortKey: sortParam[0] || null, desc: sortParam[1] !== 'up',
+          id: 'main', limit: 200, note: wk && nChecked < rows.length ? '钱包类型已查 ' + nChecked + ' / ' + rows.length + ' 个地址(后台在查, 成交额大的先查)' : null, sortKey: sortParam[0] || null, desc: sortParam[1] !== 'up',
           onSort: function (key, desc) { PB.setParams({ s: key === 'rank' && !desc ? '' : key + (desc ? '' : '.up') }); },
           rowClick: function (r) { PB.go('address', r.wallet); }, empty: rows.length ? '没有符合条件的地址' : '这段日期还没有统计好的轮次'
         }));
@@ -287,8 +315,9 @@
       search.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(apply, 200); });
       minSel.addEventListener('change', apply);
       kindBox.addEventListener('change', apply);
+      wkBox.addEventListener('change', apply);
       watchBox.firstChild.addEventListener('change', apply);
-      el.appendChild(h('div.toolbar', search, minSel, kindBox, watchBox, h('span.grow'), exportLink));
+      el.appendChild(h('div.toolbar', search, minSel, kindBox, wkBox, watchBox, h('span.grow'), exportLink));
       el.appendChild(tableBox);
       apply();
     }
@@ -473,7 +502,8 @@
       el.appendChild(h('div.pagehead',
         h('h2', label || fmt.addr(d.wallet), d.remark && d.name ? h('small.muted', ' (' + d.name + ')') : null),
         h('div.pagesub', h('code.copy', { title: '点一下复制', onclick: function () { PB.copy(d.wallet).then(function () { PB.toast('地址已复制'); }); } }, d.wallet), ' · ',
-          h('a', { href: 'https://polymarket.com/profile/' + d.wallet, target: '_blank', rel: 'noopener' }, 'Polymarket 主页 ↗')),
+          h('a', { href: 'https://polymarket.com/profile/' + d.wallet, target: '_blank', rel: 'noopener' }, 'Polymarket 主页 ↗'),
+          d.rpc ? [' · ', ui.walletTag(d.wallet_kind)] : null),
         h('div.headbtns', watchBtn, remarkBtn, h('a.button', { href: PB.link('versus', d.wallet) }, '对手方'))));
       el.appendChild(ui.progress(d.progress, ui.marketLabel(ctx.market)));
       el.appendChild(h('div.stats',
@@ -794,6 +824,13 @@
           { label: '是什么意思', key: 'm', cls: 'hide-s', cell: function (k) { return h('span.muted', k.meaning); } }
         ], ui.styles(), { limit: 20 }),
         h('p.muted', '至少 30 轮、每一条都离门槛有段距离的是\"很像\"; 不到 30 轮或有的数离门槛很近的是\"比较像\"; 不到 10 轮的标签是虚线, 仅供参考。参与率、有成交的钟点只按它有成交的那几天算。'))));
+      el.appendChild(ui.card('钱包类型 / 是不是 API 用户', h('div',
+        h('p', '这一项不是推断, 是到 Polygon 链上查的: 成交里的那个地址是普通私钥地址, 还是某种合约钱包。排行榜上带 ', ui.apiTag(), ' 的就是私钥钱包。'),
+        ui.table([
+          { label: '钱包类型', key: 'k', cell: function (k) { return ui.walletTag(k); } },
+          { label: '说明', key: 'm', cell: function (k) { return h('span.muted', ui.walletKinds[k].tip); } }
+        ], ['eoa', 'deposit', 'proxy', 'safe', 'contract'], { limit: 20 }),
+        h('p.muted', '能断定的只有私钥钱包: 它肯定是 API 用户。用存款钱包 / 邮箱代理 / Safe 的, 有人在网页上点, 也有人用 API 下单(很多做市商就是), 链上看不出来, 要看它的交易类型(挂单占比、参与率等)自己判断。钱包类型查一次就存进缓存, 新地址后台会接着查, 成交额大的先查。'))));
       el.appendChild(ui.card('快捷键', h('div.prose', h('p', '1–7 换页面 · ← → 前一天 / 后一天 · / 搜索'))));
     }
   };

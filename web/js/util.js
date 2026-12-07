@@ -126,6 +126,15 @@
     }
   };
 
+  // 钱包类型(链上查的, 见 chain.rs): 接口给带 wallet 的对象加了 wk, 记下来, 哪个页面画地址都能用
+  PB.wk = {};
+  function collectKinds(v, depth) {
+    if (!v || typeof v !== 'object' || depth > 6) return;
+    if (Array.isArray(v)) { for (var i = 0; i < v.length; i++) collectKinds(v[i], depth + 1); return; }
+    if (v.wk && typeof v.wallet === 'string') PB.wk[v.wallet] = v.wk;
+    for (var k in v) if (v[k] && typeof v[k] === 'object') collectKinds(v[k], depth + 1);
+  }
+
   // 取数据
   PB.api = function (path, opts) {
     opts = opts || {};
@@ -135,6 +144,7 @@
       if (r.status === 401) { window.location.href = '/login'; throw new Error('需要登录'); }
       return r.json().catch(function () { return { error: '接口返回的不是 JSON (HTTP ' + r.status + ')' }; }).then(function (j) {
         if (!r.ok || (j && j.error)) throw new Error((j && j.error) || ('HTTP ' + r.status));
+        collectKinds(j, 0);
         return j;
       });
     });

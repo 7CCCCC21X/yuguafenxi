@@ -5,6 +5,7 @@
 //! - `poly pnl`  一个(或几个)地址每天的盈亏
 
 mod api;
+mod chain;
 mod clock;
 mod markets;
 mod pnl;
@@ -88,6 +89,9 @@ struct WebArgs {
     /// 只看缓存, 不在后台拉新数据
     #[arg(long, default_value_t = false)]
     offline: bool,
+    /// 查钱包类型(是不是私钥地址 / API 用户)用的 Polygon RPC; 设成 off 不查
+    #[arg(long, env = "POLY_RPC", default_value = chain::DEFAULT_RPC)]
+    rpc: String,
 }
 
 #[derive(Args)]
@@ -192,7 +196,12 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         ));
     }
     let remarks = a.remarks.unwrap_or_else(|| a.watchlist.with_file_name("remarks.json"));
-    let engine = Arc::new(Engine::new(client, db.clone(), clock, list.clone(), a.backfill, a.workers));
+    let mut engine = Engine::new(client, db.clone(), clock, list.clone(), a.backfill, a.workers);
+    let rpc = a.rpc.trim();
+    if !a.offline && !rpc.is_empty() && rpc != "off" {
+        engine.rpc = Some(chain::Rpc::new(rpc));
+    }
+    let engine = Arc::new(engine);
     engine.open_store()?;
     eprintln!(
         "缓存: {}  时区: {}  市场: {} 个({} 等)  自动补拉最近 {} 天",

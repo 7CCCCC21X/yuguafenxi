@@ -339,6 +339,27 @@ fn watchlist(state: &State) -> Vec<WatchItem> {
     load_json(&state.watch_path)
 }
 
+/// 给 JSON 里每个带 "wallet" 的对象加上钱包类型 "wk"(查过的才有; 见 chain.rs)
+fn tag_kinds(v: &mut Value, kinds: &HashMap<String, String>) {
+    match v {
+        Value::Object(o) => {
+            let k = o.get("wallet").and_then(Value::as_str).and_then(|w| kinds.get(w)).cloned();
+            if let Some(k) = k {
+                o.insert("wk".into(), Value::String(k));
+            }
+            for (_, x) in o.iter_mut() {
+                tag_kinds(x, kinds);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                tag_kinds(x, kinds);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn is_address(s: &str) -> bool {
     s.len() == 42 && s.starts_with("0x") && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -387,6 +408,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                 let st = store(state)?;
                 let mut v = report::board(&st, m, &d1, &d2).map_err(ise)?;
                 v["progress"] = report::progress(&st, m, &d1, &d2, Clock::now()).map_err(ise)?;
+                tag_kinds(&mut v, &engine.wallet_kinds());
                 Ok(v)
             })
         }
@@ -402,6 +424,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             cached(state, key, || {
                 let mut v = report::overall(&st, &engine.markets, &d1, &d2, address.as_deref()).map_err(ise)?;
                 v["stamp_all"] = json!(report::stamp_all(&st, &d1, &d2).map_err(ise)?);
+                tag_kinds(&mut v, &engine.wallet_kinds());
                 Ok(v)
             })
         }
@@ -426,6 +449,10 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             v["remark"] = json!(remarks(state).get(&wallet).cloned().unwrap_or_default());
             v["watched"] = json!(watchlist(state).iter().any(|w| w.wallet == wallet));
             v["progress"] = report::progress(&st, m, &d1, &d2, Clock::now()).map_err(ise)?;
+            // 钱包类型: 没查过的现查(只有这一个地址, 很快)
+            let kinds = engine.kinds_now(&[wallet.as_str()]);
+            v["wallet_kind"] = json!(kinds.get(&wallet));
+            v["rpc"] = json!(engine.rpc.is_some());
             Ok(Reply::Json(v))
         }
         (Method::Get, "/api/rounds") => {
@@ -464,6 +491,10 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             };
             let mut v = report::round_detail(&st, &row, &fills).map_err(ise)?;
             v["remarks"] = json!(remarks(state));
+            // 参与的地址里没查过钱包类型的现查一批(成交额大的在前面)
+            let ws: Vec<String> = v["participants"].as_array().map(|a| a.iter().filter_map(|p| p["wallet"].as_str().map(String::from)).collect()).unwrap_or_default();
+            let ws: Vec<&str> = ws.iter().map(String::as_str).collect();
+            tag_kinds(&mut v, &engine.kinds_now(&ws));
             Ok(Reply::Json(v))
         }
         (Method::Get, "/api/versus") => {
@@ -505,6 +536,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                 if v["missing"].as_u64().unwrap_or(0) > 0 {
                     engine.poke();
                 }
+                tag_kinds(&mut v, &engine.wallet_kinds());
                 Ok(v)
             })?;
             Ok(reply)
@@ -518,6 +550,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             let rem = remarks(state);
             let wallets: Vec<&str> = list.iter().map(|w| w.wallet.as_str()).collect();
             let names = st.names(&wallets).map_err(|e| ise(e.to_string()))?;
+            let kinds = engine.kinds_now(&wallets);
             if all_markets {
                 // 全部市场: 每个地址各市场合计, 再列出盈亏最大的几个市场
                 let per = st.wallets_by_market(&wallets, &d1, &d2).map_err(|e| ise(e.to_string()))?;
@@ -546,7 +579,9 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                     })
                     .collect();
                 let stamp = report::stamp_all(&st, &d1, &d2).map_err(ise)?;
-                return Ok(Reply::Json(json!({"rows": rows, "market": "all", "from": d1, "to": d2, "stamp_all": stamp})));
+                let mut v = json!({"rows": rows, "market": "all", "from": d1, "to": d2, "stamp_all": stamp});
+                tag_kinds(&mut v, &kinds);
+                return Ok(Reply::Json(v));
             }
             let m = market_of(state, q)?;
             let board = st.board(m.key, &d1, &d2).map_err(|e| ise(e.to_string()))?;
@@ -566,7 +601,9 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                 })
                 .collect();
             let p = report::progress(&st, m, &d1, &d2, Clock::now()).map_err(ise)?;
-            Ok(Reply::Json(json!({"rows": rows, "market": m.key, "from": d1, "to": d2, "of": board.len(), "progress": p})))
+            let mut v = json!({"rows": rows, "market": m.key, "from": d1, "to": d2, "of": board.len(), "progress": p});
+            tag_kinds(&mut v, &kinds);
+            Ok(Reply::Json(v))
         }
         (Method::Post, "/api/watch") => {
             let body: Value = serde_json::from_str(&read_body(req)).map_err(|_| bad("要 JSON"))?;
@@ -613,15 +650,16 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             let st = store(state)?;
             let v = report::board(&st, m, &d1, &d2).map_err(ise)?;
             let rem = remarks(state);
+            let kinds = engine.wallet_kinds();
             let mut out = String::from("\u{feff}");
             out.push_str(&format!("# Polymarket {} 盈利排行榜 {d1} ~ {d2} (时区 {}); 手续费为按费率估算\n", m.label, engine.clock.name));
-            out.push_str("名次,地址,备注名,昵称,盈亏(USDC),成交额,轮数,赚钱的轮数,胜率,估算手续费,挂单成交额,吃单成交额,交易类型\n");
+            out.push_str("名次,地址,备注名,昵称,盈亏(USDC),成交额,轮数,赚钱的轮数,胜率,估算手续费,挂单成交额,吃单成交额,交易类型,钱包类型\n");
             for (i, r) in v["rows"].as_array().cloned().unwrap_or_default().iter().enumerate() {
                 let w = r["wallet"].as_str().unwrap_or("");
                 let rounds = r["rounds"].as_i64().unwrap_or(0);
                 let wins = r["wins"].as_i64().unwrap_or(0);
                 out.push_str(&format!(
-                    "{},{},{},{},{:.4},{:.2},{},{},{:.1}%,{:.4},{:.2},{:.2},{}{}\n",
+                    "{},{},{},{},{:.4},{:.2},{},{},{:.1}%,{:.4},{:.2},{:.2},{}{},{}\n",
                     i + 1,
                     w,
                     csv_cell(rem.get(w).map(String::as_str).unwrap_or("")),
@@ -636,6 +674,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                     r["taker"].as_f64().unwrap_or(0.0),
                     crate::style::name(r["kind"].as_str().unwrap_or("")),
                     if r["lv"] == "weak" { "(仅供参考)" } else { "" },
+                    crate::chain::name(kinds.get(w).map(String::as_str).unwrap_or("")),
                 ));
             }
             let name = if d1 == d2 { format!("poly-rank-{}-{d2}.csv", m.key) } else { format!("poly-rank-{}-{d1}_{d2}.csv", m.key) };
