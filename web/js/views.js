@@ -419,24 +419,73 @@
       }
       [sel, multiBox.firstChild, wkBox].forEach(function (x) { x.addEventListener('change', apply); });
       var t = null; search.addEventListener('input', function () { clearTimeout(t); t = setTimeout(apply, 200); });
+      if (byVol) el.appendChild(marketsCard(ctx, main, rows));
       var bySeg = ui.seg([['pnl', '按盈亏'], ['vol', '按成交额']], byVol ? 'vol' : 'pnl', function (v) { PB.setParams({ by: v === 'vol' ? 'vol' : '' }, true); });
       el.appendChild(ui.card((byVol ? '成交额排名(' : '地址榜(') + fmt.money(main.addresses, 0) + ' 个地址)', h('div', h('div.toolbar', search, sel, wkBox, multiBox), box), bySeg));
       apply();
-      // 各个市场
-      var traded = main.markets.filter(function (m) { return m.addresses > 0 || m.rounds > 0; });
-      var idle = main.markets.filter(function (m) { return !(m.addresses > 0 || m.rounds > 0); });
-      el.appendChild(ui.card('各个市场', h('div', ui.table([
-        { label: '市场', key: 'm', cell: function (m) { return h('a', { href: PB.link('board', '', { market: m.market }) }, m.label); } },
-        { label: '地址', key: 'n', num: true, get: function (m) { return m.addresses; }, cell: function (m) { return fmt.money(m.addresses, 0); } },
-        { label: '成交额', key: 'v', num: true, get: function (m) { return m.volume; }, cell: function (m) { return fmt.money(m.volume, 0); } },
-        { label: '估算手续费', key: 'f', num: true, get: function (m) { return m.fees; }, cell: function (m) { return fmt.money(m.fees, 0); }, cls: 'hide-s' },
-        { label: '轮次', key: 'r', num: true, get: function (m) { return m.rounds; }, cell: function (m) {
-          return m.fetched < m.resolved ? h('span', m.fetched + ' / ' + m.resolved + ' ', h('small.muted', '(还差 ' + (m.resolved - m.fetched) + ')')) : (m.fetched + ' / ' + m.rounds);
-        }, tip: '已统计 / 已结算(或全部)' }
-      ], traded, { sortKey: 'v', empty: '还没有数据' }),
-        idle.length ? h('p.muted', '所选日期没有轮次的: ' + idle.map(function (m) { return m.label; }).join('、')) : null)));
+      // 各个市场(按成交额时放在地址榜前面)
+      if (!byVol) el.appendChild(marketsCard(ctx, main, rows));
     }
   };
+
+  // 各个市场的成交额排名; 也可以按币种(BTC / ETH …)、按周期(5 分钟 / 15 分钟 …)合起来看
+  function marketsCard(ctx, main, rows) {
+    var mode = ctx.params.mg || '';
+    var meta = {};
+    (PB.meta.markets || []).forEach(function (m) { meta[m.key] = m; });
+    var asset = function (key) { return (meta[key] && meta[key].asset) || key.split('-')[0].toUpperCase(); };
+    var period = function (key) { var m = meta[key]; return m ? m.label.replace(m.asset + ' ', '') : key; };
+    var periodSecs = function (key) { return (meta[key] && meta[key].secs) || 0; };
+    var traded = main.markets.filter(function (m) { return m.addresses > 0 || m.rounds > 0; });
+    var idle = main.markets.filter(function (m) { return !(m.addresses > 0 || m.rounds > 0); });
+    var total = traded.reduce(function (a, m) { return a + m.volume; }, 0);
+    // 每个市场(或每一组)成交最多的地址、去重后的地址数: 用地址榜每一行里各市场的成交额算
+    function groupOf(key) { return mode === 'asset' ? asset(key) : mode === 'tf' ? period(key) : key; }
+    var groups = {}, order = [];
+    traded.forEach(function (m) {
+      var g = groupOf(m.market);
+      if (!groups[g]) { groups[g] = { key: g, label: mode ? g : m.label, market: mode ? '' : m.market, secs: periodSecs(m.market), volume: 0, fees: 0, rounds: 0, fetched: 0, resolved: 0, markets: 0, addrs: 0, best: null }; order.push(g); }
+      var x = groups[g];
+      x.volume += m.volume; x.fees += m.fees; x.rounds += m.rounds; x.fetched += m.fetched; x.resolved += m.resolved; x.markets++;
+      if (!mode) x.addrs = m.addresses;
+    });
+    rows.forEach(function (r) {
+      var per = {};
+      r.markets.forEach(function (m) { var g = groupOf(m[0]); if (groups[g]) per[g] = (per[g] || 0) + m[2]; });
+      Object.keys(per).forEach(function (g) {
+        var x = groups[g];
+        if (mode) x.addrs++;
+        if (!x.best || per[g] > x.best.v) x.best = { w: r.wallet, n: r.name, v: per[g] };
+      });
+    });
+    var list = order.map(function (g) { return groups[g]; });
+    list.slice().sort(function (a, b) { return b.volume - a.volume; }).forEach(function (x, i) { x.rank = i + 1; });
+    var head = mode === 'asset' ? '币种' : mode === 'tf' ? '周期' : '市场';
+    var tbl = ui.table([
+      { label: '名次', key: 'rank', num: true, get: function (x) { return x.rank; }, cell: function (x) { return String(x.rank); }, cls: 'rank' },
+      { label: head, key: 'm', get: mode === 'tf' ? function (x) { return x.secs; } : function (x) { return x.label; }, num: false, cell: function (x) {
+        return x.market ? h('a', { href: PB.link('board', '', { market: x.market, params: { s: 'vol' } }), title: '看这个市场谁成交最多' }, x.label) : h('span', x.label, h('small.muted', ' ' + x.markets + ' 个市场'));
+      } },
+      { label: '成交额', key: 'v', num: true, get: function (x) { return x.volume; }, cell: function (x) { return h('b', fmt.money(x.volume, 0)); } },
+      { label: '占比', key: 's', num: true, get: function (x) { return x.volume; }, cell: function (x) {
+        var pct = total ? x.volume * 100 / total : 0;
+        return h('span.nw', fmt.pct(x.volume, total), h('span.sharebar.hide-s', h('i', { style: { width: Math.max(1, Math.round(pct)) + '%' } })));
+      }, tip: '占全部市场成交额的比例' },
+      { label: '地址', key: 'n', num: true, get: function (x) { return x.addrs; }, cell: function (x) { return fmt.money(x.addrs, 0); }, cls: 'hide-s', tip: mode ? '这几个市场里有成交的地址(同一个地址只算一次)' : null },
+      { label: '平均每轮', key: 'a', num: true, get: function (x) { return x.fetched ? x.volume / x.fetched : null; }, cell: function (x) { return x.fetched ? fmt.money(x.volume / x.fetched, 0) : '–'; }, cls: 'hide-m', tip: '成交额 / 已统计的轮数' },
+      { label: '成交最多的地址', key: 'b', num: true, get: function (x) { return x.best ? x.best.v : null; }, cell: function (x) {
+        return x.best ? h('div.duo', ui.who(x.best.w, x.best.n), h('span.num.muted', fmt.compact(x.best.v))) : h('span.muted', '–');
+      }, cls: 'hide-s' },
+      { label: '估算手续费', key: 'f', num: true, get: function (x) { return x.fees; }, cell: function (x) { return fmt.money(x.fees, 0); }, cls: 'hide-m' },
+      { label: '轮次', key: 'r', num: true, get: function (x) { return x.rounds; }, cell: function (x) {
+        return x.fetched < x.resolved ? h('span', x.fetched + ' / ' + x.resolved + ' ', h('small.muted', '(还差 ' + (x.resolved - x.fetched) + ')')) : (x.fetched + ' / ' + x.rounds);
+      }, tip: '已统计 / 已结算(或全部)', cls: 'hide-s' }
+    ], list, { id: 'mk-' + (mode || 'm'), sortKey: 'v', limit: 50, empty: '还没有数据' });
+    var seg = ui.seg([['', '按市场'], ['asset', '按币种'], ['tf', '按周期']], mode, function (v) { PB.setParams({ mg: v }, true); });
+    return ui.card('各个市场的成交额(共 ' + fmt.compact(total) + ' USDC)', h('div', tbl,
+      h('p.muted', '成交额按吃单那一边算(每笔成交只算一次), 只算已经结算、统计好的轮次; 点市场名看这个市场的成交额排名。'),
+      idle.length ? h('p.muted', '所选日期没有轮次的: ' + idle.map(function (m) { return m.label; }).join('、')) : null), seg);
+  }
 
   function oneAddress(ctx, one, byVol) {
     var me = one.me;

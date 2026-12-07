@@ -157,6 +157,9 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .tag.live { background: color-mix(in srgb, var(--gain) 15%, transparent); color: var(--gain-text); }
 .tag.wait { background: color-mix(in srgb, var(--axis) 25%, transparent); }
 .tag + .tag { margin-left: 4px; }
+/* 成交额占比的小条 */
+.sharebar { display: inline-block; width: 64px; height: 6px; margin-left: 8px; background: var(--surface-2); border-radius: 3px; overflow: hidden; vertical-align: middle; }
+.sharebar i { display: block; height: 100%; background: var(--vol, var(--accent)); }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
 .chip { font-size: 12px; background: var(--surface-2); padding: 1px 7px; border-radius: 6px; white-space: nowrap; }
 .chip b { font-weight: 600; }
