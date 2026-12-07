@@ -31,6 +31,9 @@ const BATCHES_PER_CYCLE: usize = 40;
 pub struct EngineStatus {
     pub busy: bool,
     pub task: String,
+    /// 正在同步的市场、日期(页面据此说清"同步的是不是当前页")
+    pub task_market: String,
+    pub task_day: String,
     pub last_error: Option<String>,
     pub last_error_at: i64,
     pub last_cycle_at: i64,
@@ -91,9 +94,11 @@ impl Engine {
         s
     }
 
-    fn set_task(&self, task: &str) {
+    fn set_task(&self, task: &str, market: &str, day: &str) {
         let mut s = self.status.lock().unwrap();
         s.task = task.to_string();
+        s.task_market = market.to_string();
+        s.task_day = day.to_string();
     }
 
     fn set_error(&self, err: &str) {
@@ -230,7 +235,7 @@ impl Engine {
                     {
                         self.status.lock().unwrap().busy = true;
                     }
-                    self.set_task(&format!("列出 {} {} 的轮次", m.label, day));
+                    self.set_task(&format!("列出 {} {} 的轮次", m.label, day), m.key, day);
                     match self.client.rounds_ending(m.series_id, &m.slug_prefix(), ds + m.secs - 1, de + m.secs - 1) {
                         Ok(rounds) => {
                             let rounds: Vec<_> = rounds.into_iter().filter(|r| r.start_ts >= ds && r.start_ts < de).collect();
@@ -307,7 +312,8 @@ impl Engine {
                         }
                         let Some(batch) = queue.lock().unwrap().pop_front() else { return };
                         let first = batch.rounds.first().map(|r| self.clock.short(r.start_ts)).unwrap_or_default();
-                        self.set_task(&format!("拉 {} {} 起 {} 轮的成交", batch.market.label, first, batch.rounds.len()));
+                        let bday = batch.rounds.first().map(|r| r.day.as_str()).unwrap_or("");
+                        self.set_task(&format!("拉 {} {} 起 {} 轮的成交", batch.market.label, first, batch.rounds.len()), batch.market.key, bday);
                         match self.fetch_batch(&store, &batch) {
                             Ok(n) => {
                                 done.fetch_add(n as u64, Ordering::Relaxed);

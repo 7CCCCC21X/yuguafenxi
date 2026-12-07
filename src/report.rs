@@ -55,15 +55,29 @@ fn agg_json(a: &Agg, names: &HashMap<String, String>, style: Option<&(&str, &str
 pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Result<Value> {
     let mut days = Vec::new();
     let (mut total, mut resolved, mut fetched, mut ended) = (0, 0, 0, 0);
+    let (mut last_fetched, mut last_resolved) = (0, 0);
     for d in Clock::days_between(d1, d2) {
         let s = store.day_status(m.key, &d, now).map_err(e)?;
         total += s.total;
         resolved += s.resolved;
         fetched += s.fetched;
         ended += s.ended;
+        last_fetched = last_fetched.max(s.last_fetched);
+        last_resolved = last_resolved.max(s.last_resolved);
         days.push(json!({"day": d, "total": s.total, "resolved": s.resolved, "fetched": s.fetched, "ended": s.ended, "listed": s.listed_at > 0, "complete": s.complete}));
     }
-    Ok(json!({"total": total, "resolved": resolved, "fetched": fetched, "ended": ended, "days": days}))
+    // stamp: 这个市场这段日期的数据"指纹", 变了页面才需要重画(别的市场、别的日期在同步不算)
+    Ok(json!({
+        "total": total, "resolved": resolved, "fetched": fetched, "ended": ended, "days": days,
+        "last_fetched": last_fetched, "last_resolved": last_resolved,
+        "stamp": format!("{total}.{resolved}.{fetched}.{last_fetched}"),
+    }))
+}
+
+/// 所有市场这段日期的数据指纹(全部市场、观察列表"全部市场"用)
+pub fn stamp_all(store: &Store, d1: &str, d2: &str) -> Result<String> {
+    let (a, b, c, d) = store.span_stamp(d1, d2).map_err(e)?;
+    Ok(format!("{a}.{b}.{c}.{d}"))
 }
 
 /// 排行榜

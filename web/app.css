@@ -209,6 +209,15 @@ svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
   .spans button { padding: 5px 7px; }
   .sync { display: none; }
   .stats { grid-template-columns: repeat(2, 1fr); }
+  /* 手机: 顶栏不钉住(省出一屏的五分之一), 导航换行不横滑, 名次写进地址格 */
+  header#top { position: static; }
+  .nav { flex-wrap: wrap; overflow-x: visible; padding: 0 6px; }
+  .nav a { padding: 6px 8px; }
+  .wname { max-width: 8em; }
+  .pmeta { display: block; width: 100%; }
+  .tbl th, .tbl td { padding: 6px 6px; }
+  .whosum { display: block; white-space: normal; }
+  .chip { font-size: 11px; }
 }
 
 /* 对手方 / 按价位 */
@@ -245,3 +254,17 @@ details.fold > summary { cursor: pointer; color: var(--accent, #2b6cb0); user-se
 details.fold[open] > summary { margin-bottom: 6px; }
 .card.folded > :not(.cardhead) { display: none; }
 tr.dim td { opacity: .5; }
+
+/* 只在手机上显示的(比如排行榜地址前面的名次) */
+.show-s { display: none; }
+@media (max-width: 640px) { .show-s { display: inline; } }
+/* "谁在赚钱"收起时的一行结论 */
+.whosum { cursor: pointer; font-size: 13px; color: var(--text-2); margin-right: 6px; }
+.card:not(.folded) .whosum { display: none; }
+a.chip { color: inherit; }
+a.chip:hover { text-decoration: none; background: var(--border); }
+.pmeta { margin-left: auto; font-size: 12px; }
+/* 有新数据, 但用户正在操作: 不自动重画, 亮这个按钮 */
+button.stale { position: fixed; right: 16px; bottom: 16px; z-index: 40; display: none; background: var(--accent); color: #fff; border: 0; border-radius: 999px; padding: 8px 16px; box-shadow: var(--shadow); }
+button.stale.on { display: block; }
+button.stale:hover { background: var(--accent); filter: brightness(1.1); }

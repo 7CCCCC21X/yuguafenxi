@@ -376,7 +376,8 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             let (d1, d2) = span(state, q)?;
             let st = store(state)?;
             let p = report::progress(&st, m, &d1, &d2, Clock::now()).map_err(ise)?;
-            Ok(Reply::Json(json!({"engine": engine.status(), "progress": p, "data_version": engine.version.load(Ordering::Relaxed)})))
+            let all = report::stamp_all(&st, &d1, &d2).map_err(ise)?;
+            Ok(Reply::Json(json!({"engine": engine.status(), "progress": p, "stamp_all": all, "data_version": engine.version.load(Ordering::Relaxed)})))
         }
         (Method::Get, "/api/board") => {
             let m = market_of(state, q)?;
@@ -398,7 +399,11 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                 None => None,
             };
             let key = format!("overall|{d1}|{d2}|{}", address.clone().unwrap_or_default());
-            cached(state, key, || report::overall(&st, &engine.markets, &d1, &d2, address.as_deref()).map_err(ise))
+            cached(state, key, || {
+                let mut v = report::overall(&st, &engine.markets, &d1, &d2, address.as_deref()).map_err(ise)?;
+                v["stamp_all"] = json!(report::stamp_all(&st, &d1, &d2).map_err(ise)?);
+                Ok(v)
+            })
         }
         (Method::Get, "/api/address") => {
             let m = market_of(state, q)?;
@@ -506,13 +511,45 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
         }
         (Method::Get, "/api/watch") => {
             let (d1, d2) = span(state, q)?;
-            let m = market_of(state, q)?;
+            let all_markets = q.get("market").map(|s| s == "all").unwrap_or(false);
             engine.want(&d1, &d2);
             let st = store(state)?;
             let list = watchlist(state);
             let rem = remarks(state);
+            let wallets: Vec<&str> = list.iter().map(|w| w.wallet.as_str()).collect();
+            let names = st.names(&wallets).map_err(|e| ise(e.to_string()))?;
+            if all_markets {
+                // 全部市场: 每个地址各市场合计, 再列出盈亏最大的几个市场
+                let per = st.wallets_by_market(&wallets, &d1, &d2).map_err(|e| ise(e.to_string()))?;
+                let rows: Vec<Value> = list
+                    .iter()
+                    .map(|w| {
+                        let mut mine: Vec<&(String, crate::store::Agg)> = per.iter().filter(|(_, a)| a.wallet == w.wallet).collect();
+                        mine.sort_by(|a, b| b.1.pnl.abs().partial_cmp(&a.1.pnl.abs()).unwrap_or(std::cmp::Ordering::Equal));
+                        let base = json!({
+                            "wallet": w.wallet, "note": w.note, "added": w.added,
+                            "remark": rem.get(&w.wallet).cloned().unwrap_or_default(),
+                            "name": names.get(&w.wallet).cloned().unwrap_or_default(),
+                        });
+                        let mut v = base;
+                        if !mine.is_empty() {
+                            let last = mine.iter().max_by_key(|(_, a)| a.last_ts).unwrap();
+                            v["pnl"] = json!(report::r4(mine.iter().map(|(_, a)| a.pnl).sum::<f64>()));
+                            v["volume"] = json!(report::r4(mine.iter().map(|(_, a)| a.volume).sum::<f64>()));
+                            v["rounds"] = json!(mine.iter().map(|(_, a)| a.rounds).sum::<i64>());
+                            v["wins"] = json!(mine.iter().map(|(_, a)| a.wins).sum::<i64>());
+                            v["last_ts"] = json!(last.1.last_ts);
+                            v["last_market"] = json!(last.0);
+                            v["markets"] = json!(mine.iter().map(|(m, a)| json!([m, report::r4(a.pnl), report::r4(a.volume), a.rounds])).collect::<Vec<_>>());
+                        }
+                        v
+                    })
+                    .collect();
+                let stamp = report::stamp_all(&st, &d1, &d2).map_err(ise)?;
+                return Ok(Reply::Json(json!({"rows": rows, "market": "all", "from": d1, "to": d2, "stamp_all": stamp})));
+            }
+            let m = market_of(state, q)?;
             let board = st.board(m.key, &d1, &d2).map_err(|e| ise(e.to_string()))?;
-            let names = st.names(&list.iter().map(|w| w.wallet.as_str()).collect::<Vec<_>>()).map_err(|e| ise(e.to_string()))?;
             let rows: Vec<Value> = list
                 .iter()
                 .map(|w| {
@@ -528,7 +565,8 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                     })
                 })
                 .collect();
-            Ok(Reply::Json(json!({"rows": rows, "market": m.key, "from": d1, "to": d2, "of": board.len()})))
+            let p = report::progress(&st, m, &d1, &d2, Clock::now()).map_err(ise)?;
+            Ok(Reply::Json(json!({"rows": rows, "market": m.key, "from": d1, "to": d2, "of": board.len(), "progress": p})))
         }
         (Method::Post, "/api/watch") => {
             let body: Value = serde_json::from_str(&read_body(req)).map_err(|_| bad("要 JSON"))?;

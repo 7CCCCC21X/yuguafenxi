@@ -111,11 +111,11 @@
     title: '对手方',
     load: function (ctx) {
       if (!ctx.arg) return Promise.resolve(null);
-      return PB.api('/api/versus?' + PB.qs({ wallet: ctx.arg, market: ctx.market, end: ctx.end, days: ctx.days, slug: ctx.params.r || '' }));
+      return PB.api('/api/versus?' + PB.qs({ wallet: ctx.arg, market: ctx.market, end: ctx.end, days: ctx.days, slug: ctx.params.r || '' })).catch(function (e) { return { error: e.message }; });
     },
     render: function (ctx, d, el) {
-      var input = h('input.search', { type: 'search', placeholder: '填地址(0x…)、备注名或昵称', value: ctx.arg || '' });
-      el.appendChild(h('form.toolbar', { onsubmit: function (e) { e.preventDefault(); if (input.value.trim()) PB.go('versus', input.value.trim()); } }, input, h('button', { type: 'submit' }, '查对手方')));
+      el.appendChild(ui.lookupForm('versus', ctx.arg, '查对手方'));
+      if (d && d.error) { el.appendChild(ui.lookupError(ctx.arg, d.error)); return; }
       if (!d) {
         el.appendChild(ui.card('对手方是什么', h('div.prose',
           h('p', '每一笔成交都正好有两方: 吃单的一方, 和被它吃到的挂单。一个地址吃单时, 对手是被它吃到的每一笔挂单的主人; 它的挂单被吃时, 对手就是吃单的那个人。'),

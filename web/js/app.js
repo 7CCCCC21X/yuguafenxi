@@ -23,8 +23,14 @@
   var lastParams = {};
   var nodes = {};
   var token = 0;
-  var lastVersion = null;
-  var current = null;   // {view, key}
+  var current = null;   // 当前画着的页: {key, at, took, stamp}
+  // 返回时接着看: 每个地址栏位置的滚动高度; 最近取过的数据(60 秒内返回直接用, 不再等加载)
+  var scrollMemo = {};
+  var dataCache = {}, cacheOrder = [];
+  var lastInteract = 0;
+  var AUTO = ['board', 'all', 'address', 'versus', 'rounds', 'watch'];
+  PB.tableMem = {};
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   var theme = PB.store.get('theme', 'auto');
 
   function applyTheme() {
@@ -57,7 +63,8 @@
     opts = opts || {};
     var q = [];
     var m = opts.market || market;
-    if (m && m !== PB.meta.markets[0].key) q.push('market=' + m);
+    // 市场永远写进链接: 分享、收藏的链接在谁那儿打开都是同一个市场
+    if (m) q.push('market=' + m);
     var end = opts.end !== undefined ? opts.end : span.end;
     var days = opts.days || span.days;
     if (end && end !== PB.meta.today) q.push('end=' + end);
@@ -78,6 +85,7 @@
   }
 
   PB.go = function (view, arg, params) {
+    scrollMemo[window.location.hash] = window.scrollY;
     if (route.view !== view && PB.views[route.view] && PB.views[route.view].keepsParams) lastParams[route.view] = route.params;
     route = { view: view, arg: arg || '', params: params || (PB.views[view] && PB.views[view].keepsParams ? (lastParams[view] || {}) : {}) };
     writeHash(false);
@@ -102,6 +110,8 @@
   PB.refresh = function () { render(true); };
 
   PB.reloadLists = function () {
+    // 观察、备注改过了: 缓存的页面数据作废
+    dataCache = {}; cacheOrder = [];
     return Promise.all([PB.api('/api/remarks'), PB.api('/api/watch?days=1')]).then(function (x) {
       PB.remarks = x[0] || {};
       PB.watched = {};
@@ -120,7 +130,7 @@
       PB.store.set('market', market);
       // 单轮页换市场: 去那一天的轮次
       if (route.view === 'round') route = { view: 'rounds', arg: '', params: {} };
-      writeHash(false); render();
+      writeHash(false); drawHeader(); render();
     } }, Object.keys(groups).map(function (g) {
       return h('optgroup', { label: g }, groups[g].map(function (m) { return h('option', { value: m.key, selected: m.key === market }, m.label); }));
     }));
@@ -137,7 +147,8 @@
       theme = dark ? 'light' : 'dark'; PB.store.set('theme', theme); applyTheme();
     } }, '◐');
     top.appendChild(h('div.topbar',
-      h('a.brand', { href: '#/board' }, h('b', 'Poly'), ' 盈亏看板'),
+      // 点 Logo 回排行榜, 留在当前市场
+      h('a.brand', { href: hashFor('board', '', {}), onclick: function (e) { e.preventDefault(); PB.go('board'); } }, h('b', 'Poly'), ' 盈亏看板'),
       sel,
       h('div.datebox', prev, date, next, today),
       spans,
@@ -147,7 +158,7 @@
       PB.meta.auth ? h('a.small.button', { href: '/logout' }, '退出') : null));
     var nav = h('nav.nav', NAV.map(function (n, i) {
       return h('a' + (route.view === n.view || (route.view === 'round' && n.view === 'rounds') ? '.on' : ''), {
-        href: '#/' + n.view, title: '快捷键 ' + (i + 1), onclick: function (e) { e.preventDefault(); PB.go(n.view); }
+        href: hashFor(n.view, '', {}), title: '快捷键 ' + (i + 1), onclick: function (e) { e.preventDefault(); PB.go(n.view); }
       }, n.label);
     }));
     top.appendChild(nav);
@@ -159,25 +170,50 @@
   }
 
   // ---------- 画页面 ----------
-  function render(quiet) {
+  function cacheKey(c) {
+    return JSON.stringify([route.view, route.arg, c.market, c.end, c.days, route.params.a || '', route.params.r || '', route.params.m || '']);
+  }
+  // 数据"指纹": 这一页的数据变了没有(只看当前市场 / 日期, 后台在补别的不算)
+  function stampOf(data) {
+    if (!data || data.error) return null;
+    if (route.view === 'versus' && route.params.r) return null;   // 单轮的对手方: 结算了就不会再变
+    if (data.progress && data.progress.stamp) return { scope: 'm', v: data.progress.stamp };
+    var all = data.stamp_all || (data.main && data.main.stamp_all);
+    return all ? { scope: 'all', v: all } : null;
+  }
+  // quiet: 后台刷新(不清空页面、保持滚动位置); scrollTo: 画完滚到哪(返回时用)
+  function render(quiet, scrollTo) {
     var my = ++token;
     var v = PB.views[route.view];
     var c = ctx();
     drawHeaderNav();
     document.title = v.title + ' · Poly 盈亏看板';
     var main = nodes.main;
-    if (!quiet) { main.innerHTML = ''; main.appendChild(h('p.loading', '加载中 ……')); }
-    var key = JSON.stringify([route.view, route.arg, c.market, c.end, c.days, route.view === 'all' ? route.params.a : '']);
+    var key = cacheKey(c);
+    var hit = !quiet && dataCache[key] && Date.now() - dataCache[key].at < 60000 ? dataCache[key] : null;
+    if (!quiet && !hit) { main.innerHTML = ''; main.appendChild(h('p.loading', '加载中 ……')); }
     var started = Date.now();
-    Promise.resolve(v.load(c)).then(function (data) {
+    Promise.resolve(hit ? hit.data : v.load(c)).then(function (data) {
       if (my !== token) return;
+      var at = hit ? hit.at : Date.now();
+      if (!hit && data && !data.error) {
+        dataCache[key] = { data: data, at: at };
+        cacheOrder = cacheOrder.filter(function (k) { return k !== key; }).concat([key]);
+        while (cacheOrder.length > 8) delete dataCache[cacheOrder.shift()];
+      }
+      // 表格的排序、显示行数按"这一页"记住(views.js 的 ui.table 用)
+      PB.ctxKey = JSON.stringify([route.view, route.arg, c.market, c.end, c.days]);
+      PB.tableSeq = 0;
+      PB.dataAt = at;
       var box = h('div.view');
       try { v.render(c, data, box); } catch (e) { console.error(e); box.appendChild(PB.ui.error(e)); }
       var y = window.scrollY;
       main.innerHTML = '';
       main.appendChild(box);
-      if (quiet) window.scrollTo(0, y);
-      current = { key: key, at: Date.now(), took: Date.now() - started };
+      if (scrollTo != null) window.scrollTo(0, scrollTo);
+      else if (quiet) window.scrollTo(0, y);
+      current = { key: key, at: Date.now(), took: hit ? (current ? current.took : 500) : Date.now() - started, stamp: stampOf(data) };
+      staleChip(false);
     }).catch(function (e) {
       if (my !== token) return;
       main.innerHTML = '';
@@ -194,22 +230,42 @@
   }
 
   // ---------- 后台状态 / 自动刷新 ----------
+  // 用户正在操作(输入、刚点过、选中了文字)时不重画, 先亮"有新数据"按钮
+  function userBusy() {
+    var ae = document.activeElement;
+    if (ae && nodes.main.contains(ae) && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) return true;
+    if (Date.now() - lastInteract < 20000) return true;
+    return !!(window.getSelection && String(window.getSelection()));
+  }
+  function staleChip(on) {
+    if (!nodes.stale) {
+      if (!on) return;
+      nodes.stale = h('button.stale', { type: 'button', onclick: function () { staleChip(false); render(true); } }, '有新数据 · 点击更新');
+      document.body.appendChild(nodes.stale);
+    }
+    nodes.stale.classList.toggle('on', !!on);
+  }
   function poll() {
     var c = ctx();
-    PB.api('/api/status?' + PB.qs({ market: c.market, end: c.end, days: c.days })).then(function (s) {
+    // 轮次复盘只看最后一天
+    PB.api('/api/status?' + PB.qs({ market: c.market, end: c.end, days: route.view === 'rounds' ? 1 : c.days })).then(function (s) {
       var e = s.engine, p = s.progress;
       if (nodes.sync) {
-        nodes.sync.textContent = e.busy ? '同步中 · ' + (e.task || '') : (p.fetched < p.resolved ? '等待同步' : '已是最新');
-        nodes.sync.className = 'sync' + (e.busy ? ' busy' : '') + (e.last_error && Date.now() / 1000 - e.last_error_at < 120 ? ' bad' : '');
-        nodes.sync.title = e.last_error ? '最近一次出错: ' + e.last_error : '';
+        var cross = route.view === 'all' || (route.view === 'watch' && PB.watchScope && PB.watchScope(route.params) === 'all');
+        var mine = e.task_market && (cross || e.task_market === c.market) && e.task_day >= c.d1 && e.task_day <= c.d2;
+        nodes.sync.textContent = e.busy ? (mine ? '同步中 · ' + (e.task || '') : '后台在补别的数据, 不影响当前页 · ' + (e.task || ''))
+          : (p.fetched < p.resolved ? '等待同步' : '已是最新');
+        nodes.sync.className = 'sync' + (e.busy && mine ? ' busy' : '') + (e.last_error && Date.now() / 1000 - e.last_error_at < 120 ? ' bad' : '');
+        nodes.sync.title = e.last_error ? '最近一次出错: ' + e.last_error : (e.task || '');
       }
       // 跨过零点: 今天变了
       PB.api('/api/meta').then(function (m) { if (m.today !== PB.meta.today) { PB.meta.today = m.today; drawHeader(); } });
-      if (lastVersion !== null && s.data_version !== lastVersion && current && ['board', 'all', 'address', 'versus', 'rounds', 'watch'].indexOf(route.view) >= 0) {
-        // 别在用户刚打开时刷; 大页面不要刷太勤
-        if (Date.now() - current.at > Math.max(8000, current.took * 4)) render(true);
-      }
-      lastVersion = s.data_version;
+      if (!current || !current.stamp || current.key !== cacheKey(ctx()) || AUTO.indexOf(route.view) < 0) return;
+      var now = current.stamp.scope === 'all' ? s.stamp_all : (p && p.stamp);
+      if (!now || now === current.stamp.v) return;
+      if (userBusy()) { staleChip(true); return; }
+      // 别在用户刚打开时刷; 大页面不要刷太勤
+      if (Date.now() - current.at > Math.max(12000, current.took * 4)) render(true);
     }).catch(function () { if (nodes.sync) { nodes.sync.textContent = '连不上看板服务'; nodes.sync.className = 'sync bad'; } });
   }
 
@@ -231,9 +287,14 @@
       PB.meta = meta;
       PB.setZone(meta.tz);
       var parsed = parseHash();
-      market = parsed.market || (PB.hasMarket(PB.store.get('market', '')) ? PB.store.get('market', '') : meta.markets[0].key);
+      // 链接里带了页面但没带市场(旧版链接省掉了第一个市场): 就是第一个市场; 只有空地址才接着用上次的市场
+      var hasRoute = /^#\/?[a-z]/.test(window.location.hash || '');
+      var stored = PB.store.get('market', '');
+      market = parsed.market || (hasRoute || !PB.hasMarket(stored) ? meta.markets[0].key : stored);
+      PB.store.set('market', market);
       route = { view: parsed.view, arg: parsed.arg, params: parsed.params };
       span = { end: parsed.end && parsed.end < meta.today ? parsed.end : null, days: parsed.days };
+      writeHash(true);
       drawHeader();
       return PB.reloadLists();
     }).then(function () {
@@ -242,13 +303,17 @@
         var p = parseHash();
         var hash = hashFor(route.view, route.arg, route.params);
         if (window.location.hash === hash) return;
+        // 记下离开的那一页滚到哪了; 回到看过的页(浏览器返回)接着看, 新页从顶上开始
+        scrollMemo[hash] = window.scrollY;
         route = { view: p.view, arg: p.arg, params: p.params };
         span = { end: p.end && p.end < PB.meta.today ? p.end : null, days: p.days };
         if (p.market) market = p.market; else market = PB.meta.markets[0].key;
+        PB.store.set('market', market);
         drawHeader();
-        render();
+        render(false, scrollMemo[window.location.hash] || 0);
       });
       document.addEventListener('keydown', onKey);
+      ['pointerdown', 'keydown', 'input'].forEach(function (t) { nodes.main.addEventListener(t, function () { lastInteract = Date.now(); }, true); });
       setInterval(poll, 6000);
       poll();
     }).catch(function (e) {

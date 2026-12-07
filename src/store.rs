@@ -133,6 +133,9 @@ pub struct DayStatus {
     pub ended: i64,
     pub listed_at: i64,
     pub complete: bool,
+    /// 已统计 / 已结算的轮次里最晚的收盘时间(没有是 0)
+    pub last_fetched: i64,
+    pub last_resolved: i64,
 }
 
 pub struct Store {
@@ -404,7 +407,8 @@ impl Store {
 
     pub fn day_status(&self, market: &str, day: &str, now: i64) -> Result<DayStatus> {
         let mut s = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(pay_up IS NOT NULL), 0), COALESCE(SUM(fetched), 0), COALESCE(SUM(end_ts <= ?3), 0)
+            "SELECT COUNT(*), COALESCE(SUM(pay_up IS NOT NULL), 0), COALESCE(SUM(fetched), 0), COALESCE(SUM(end_ts <= ?3), 0),
+                    COALESCE(MAX(CASE WHEN fetched = 1 THEN end_ts END), 0), COALESCE(MAX(CASE WHEN pay_up IS NOT NULL THEN end_ts END), 0)
              FROM rounds WHERE market = ?1 AND day = ?2",
             params![market, day, now],
             |r| {
@@ -413,6 +417,8 @@ impl Store {
                     resolved: r.get(1)?,
                     fetched: r.get(2)?,
                     ended: r.get(3)?,
+                    last_fetched: r.get(4)?,
+                    last_resolved: r.get(5)?,
                     ..DayStatus::default()
                 })
             },
@@ -517,6 +523,35 @@ impl Store {
         let mut st = self.conn.prepare_cached(&sql)?;
         let it = st.query_map(params![d1, d2], |r| Ok((r.get::<_, String>(0)?, agg_from(r, 1, 2)?)))?;
         it.collect()
+    }
+
+    /// 几个地址在 [d1, d2] 里每个 (市场, 地址) 的合计(观察列表"全部市场"用)
+    pub fn wallets_by_market(&self, wallets: &[&str], d1: &str, d2: &str) -> Result<Vec<(String, Agg)>> {
+        if wallets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; wallets.len()].join(",");
+        let sql = format!(
+            "SELECT r.market, p.wallet, {AGG_SELECT} FROM pos p JOIN rounds r ON r.slug = p.slug
+             WHERE p.wallet IN ({marks}) AND r.day BETWEEN ? AND ? AND r.fetched = 1
+             GROUP BY r.market, p.wallet"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = wallets.iter().map(|w| w as &dyn rusqlite::ToSql).collect();
+        args.push(&d1);
+        args.push(&d2);
+        let it = st.query_map(args.as_slice(), |r| Ok((r.get::<_, String>(0)?, agg_from(r, 1, 2)?)))?;
+        it.collect()
+    }
+
+    /// 所有市场在 [d1, d2] 里: (轮数, 已结算, 已统计, 最晚统计到的收盘时间)。页面据此判断"跨市场"的页要不要刷新
+    pub fn span_stamp(&self, d1: &str, d2: &str) -> Result<(i64, i64, i64, i64)> {
+        self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(pay_up IS NOT NULL), 0), COALESCE(SUM(fetched), 0), COALESCE(MAX(CASE WHEN fetched = 1 THEN end_ts END), 0)
+             FROM rounds WHERE day BETWEEN ?1 AND ?2",
+            params![d1, d2],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
     }
 
     /// 一个市场在 [d1, d2] 里每天统计好的轮数、这些轮次开盘落在几个钟点里(判断"程序化押方向"用)
