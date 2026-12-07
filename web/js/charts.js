@@ -26,7 +26,7 @@
 
   function tipBox() {
     var t = document.getElementById('charttip');
-    if (!t) { t = h('div#charttip.charttip'); t.id = 'charttip'; document.body.appendChild(t); }
+    if (!t) { t = h('div.charttip'); t.id = 'charttip'; document.body.appendChild(t); }
     return t;
   }
   function showTip(evt, lines) {
@@ -42,10 +42,44 @@
   }
   function hideTip() { var t = document.getElementById('charttip'); if (t) t.style.display = 'none'; }
 
+  // 图的宽度(SVG 坐标): 宽屏固定 720; 手机上跟着页面宽度走, 让 1 个单位差不多就是 1 像素,
+  // 不然 720 宽的图缩到 330 像素, 11px 的刻度字只剩 5px 看不清
+  function chartWidth() {
+    var main = document.getElementById('main'), cw = main && main.clientWidth;
+    var w = cw ? cw - 60 : 720;   // 减掉页面和卡片的左右留白
+    return Math.max(280, Math.min(720, w));
+  }
+  // 窄图矮一点(不然手机上一张图占半屏), 但最多矮到 7 成
+  function chartHeight(H, W) { return Math.round(H * Math.max(0.7, W / 720)); }
+  // 先按估的宽度画; 放进页面后量一下实际宽度(两栏并排时只有一半宽), 差得多就按实际宽度重画一次
+  function responsive(build) {
+    var W = chartWidth();
+    var box = h('div.chartbox', build(W));
+    if (typeof ResizeObserver === 'undefined') return box;
+    var seen = false;
+    var ro = new ResizeObserver(function () {
+      if (!box.isConnected) { if (seen) ro.disconnect(); return; }   // 页面换掉了
+      seen = true;
+      var w = box.clientWidth;
+      if (!w) return;
+      var want = Math.max(280, Math.min(720, Math.round(w)));
+      if (Math.abs(want - W) < W * 0.1) return;
+      W = want;
+      hideTip();
+      box.innerHTML = '';
+      box.appendChild(build(W));
+    });
+    ro.observe(box);
+    return box;
+  }
+
   // 柱状图: items = [{label, value, tip:[...], onclick}], opts = {height, kind: 'pnl'|'vol', short: fn}
   function bars(items, opts) {
     opts = opts || {};
-    var W = 720, H = opts.height || 220, padL = 56, padR = 10, padT = 12, padB = 26;
+    return responsive(function (W) { return barsSvg(items, opts, W); });
+  }
+  function barsSvg(items, opts, W) {
+    var H = chartHeight(opts.height || 220, W), padL = 56, padR = 10, padT = 12, padB = 26;
     var vals = items.map(function (d) { return d.value || 0; });
     var min = Math.min(0, Math.min.apply(null, vals.concat([0]))), max = Math.max(0, Math.max.apply(null, vals.concat([0])));
     if (min === 0 && max === 0) max = 1;
@@ -58,7 +92,8 @@
       svg.appendChild(s('line', { x1: padL, x2: W - padR, y1: y(v), y2: y(v), class: v === 0 ? 'axis' : 'grid' }));
       svg.appendChild(s('text', { x: padL - 6, y: y(v) + 4, class: 'tick', 'text-anchor': 'end' }, [fmt.compact(v)]));
     });
-    var every = Math.ceil(n / (opts.maxLabels || 12));
+    // 窄图少标几个日期 / 钟点, 免得字挤在一起
+    var every = Math.ceil(n / Math.max(4, Math.floor((opts.maxLabels || 12) * Math.min(1, W / 720))));
     items.forEach(function (d, i) {
       var v = d.value || 0, x = padL + i * bw + bw * 0.14, w = Math.max(1, bw * 0.72);
       var y0 = y(Math.max(0, v)), y1 = y(Math.min(0, v));
@@ -74,15 +109,18 @@
       svg.appendChild(r); svg.appendChild(hit);
       if (i % every === 0) svg.appendChild(s('text', { x: padL + i * bw + bw / 2, y: H - 8, class: 'tick', 'text-anchor': 'middle' }, [d.short || d.label]));
     });
-    return h('div.chartbox', svg);
+    return svg;
   }
 
   // 折线: points = [{x(数字), y, label}], opts = {height, area: true}
   function line(points, opts) {
     opts = opts || {};
-    var W = 720, H = opts.height || 200, padL = 56, padR = 12, padT = 12, padB = 26;
+    return responsive(function (W) { return lineSvg(points, opts, W); });
+  }
+  function lineSvg(points, opts, W) {
+    var H = chartHeight(opts.height || 200, W), padL = 56, padR = 12, padT = 12, padB = 26;
     var svg = s('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'chart', preserveAspectRatio: 'none' });
-    if (!points.length) return h('div.chartbox', svg);
+    if (!points.length) return svg;
     var xs = points.map(function (p) { return p.x; }), ys = points.map(function (p) { return p.y; });
     var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
     if (x0 === x1) x1 = x0 + 1;
@@ -134,7 +172,7 @@
     hit.addEventListener('mouseleave', function () { guide.setAttribute('visibility', 'hidden'); hideTip(); });
     svg.appendChild(guide);
     if (!opts.dots || !opts.dots.length) svg.appendChild(hit);
-    return h('div.chartbox', svg);
+    return svg;
   }
 
   PB.charts = { bars: bars, line: line, hideTip: hideTip };

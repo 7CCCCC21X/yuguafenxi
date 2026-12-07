@@ -29,6 +29,9 @@
   var dataCache = {}, cacheOrder = [];
   var lastInteract = 0;
   var AUTO = ['board', 'all', 'address', 'versus', 'rounds', 'watch'];
+  // 换页时取消上一页还没回来的请求(按住方向键连换几天时, 不用等前面几天的大请求); loading: 有一页正在取
+  var pageCtrl = null, loading = false;
+  var polling = 0, metaAt = 0;   // polling: 上一次问状态的时间(还没回来), 0 = 没有在问
   PB.tableMem = {};
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   var theme = PB.store.get('theme', 'auto');
@@ -81,7 +84,10 @@
   function writeHash(replace) {
     var hash = hashFor(route.view, route.arg, route.params);
     if (window.location.hash === hash) return;
-    if (replace) history.replaceState(null, '', hash); else window.location.hash = hash;
+    // Safari 30 秒内改地址栏超过 100 次会抛 SecurityError: 改不了就算了, 页面照画
+    try {
+      if (replace) history.replaceState(null, '', hash); else window.location.hash = hash;
+    } catch (e) { /* 限频 */ }
   }
 
   PB.go = function (view, arg, params) {
@@ -98,7 +104,8 @@
     writeHash(true);
     if (redraw) render(true);
   };
-  PB.replaceArg = function (arg) { route.arg = arg; writeHash(true); };
+  // 页面画的时候把地址栏改成规范的样子(地址转小写、名字换成地址): 表格记忆的 key 跟着改
+  PB.replaceArg = function (arg) { route.arg = arg; writeHash(true); PB.ctxKey = ctxKeyOf(ctx()); };
   PB.setSpan = function (end, days) {
     span.end = end && end !== PB.meta.today ? end : null;
     span.days = days || 1;
@@ -106,7 +113,14 @@
     drawHeader();
     render();
   };
-  PB.setMarketQuiet = function (m) { market = m; drawHeader(); };
+  // 单轮 / 单轮对手方页发现这一轮是别的市场的: 换过去, 地址栏也写上(刷新、返回还是这个市场), 不重画
+  PB.setMarketQuiet = function (m) {
+    market = m;
+    PB.store.set('market', market);
+    writeHash(true);
+    PB.ctxKey = ctxKeyOf(ctx());
+    drawHeader();
+  };
   PB.refresh = function () { render(true); };
 
   PB.reloadLists = function () {
@@ -173,6 +187,8 @@
   function cacheKey(c) {
     return JSON.stringify([route.view, route.arg, c.market, c.end, c.days, route.params.a || '', route.params.r || '', route.params.m || '']);
   }
+  // 表格的排序、显示行数按"这一页"记住(views.js 的 ui.table 用)
+  function ctxKeyOf(c) { return JSON.stringify([c.view, c.arg, c.market, c.end, c.days]); }
   // 数据"指纹": 这一页的数据变了没有(只看当前市场 / 日期, 后台在补别的不算)
   function stampOf(data) {
     if (!data || data.error) return null;
@@ -184,38 +200,50 @@
   // quiet: 后台刷新(不清空页面、保持滚动位置); scrollTo: 画完滚到哪(返回时用)
   function render(quiet, scrollTo) {
     var my = ++token;
+    dayPending = false;   // 画的就是当前的"今天"
+    // 上一页还没回来的请求不要了
+    if (pageCtrl) pageCtrl.abort();
+    pageCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     var v = PB.views[route.view];
     var c = ctx();
+    c.signal = pageCtrl ? pageCtrl.signal : undefined;
     drawHeaderNav();
     document.title = v.title + ' · Poly 盈亏看板';
     var main = nodes.main;
     var key = cacheKey(c);
     var hit = !quiet && dataCache[key] && Date.now() - dataCache[key].at < 60000 ? dataCache[key] : null;
-    if (!quiet && !hit) { main.innerHTML = ''; main.appendChild(h('p.loading', '加载中 ……')); }
+    if (!quiet && !hit) { PB.charts.hideTip(); main.innerHTML = ''; main.appendChild(h('p.loading', '加载中 ……')); }
     var started = Date.now();
+    loading = !hit;
     Promise.resolve(hit ? hit.data : v.load(c)).then(function (data) {
       if (my !== token) return;
+      loading = false;
       var at = hit ? hit.at : Date.now();
       if (!hit && data && !data.error) {
         dataCache[key] = { data: data, at: at };
         cacheOrder = cacheOrder.filter(function (k) { return k !== key; }).concat([key]);
-        while (cacheOrder.length > 8) delete dataCache[cacheOrder.shift()];
+        // 大页面一份就好几 MB: 只留最近 4 份
+        while (cacheOrder.length > 4) delete dataCache[cacheOrder.shift()];
       }
-      // 表格的排序、显示行数按"这一页"记住(views.js 的 ui.table 用)
-      PB.ctxKey = JSON.stringify([route.view, route.arg, c.market, c.end, c.days]);
+      PB.ctxKey = ctxKeyOf(c);
       PB.tableSeq = 0;
       PB.dataAt = at;
       var box = h('div.view');
       try { v.render(c, data, box); } catch (e) { console.error(e); box.appendChild(PB.ui.error(e)); }
       var y = window.scrollY;
+      // 旧页面里的图被换掉时收不到 mouseleave, 悬浮的数值框会一直挂着
+      PB.charts.hideTip();
       main.innerHTML = '';
       main.appendChild(box);
       if (scrollTo != null) window.scrollTo(0, scrollTo);
       else if (quiet) window.scrollTo(0, y);
-      current = { key: key, at: Date.now(), took: hit ? (current ? current.took : 500) : Date.now() - started, stamp: stampOf(data) };
+      // 页面画的时候可能改了地址栏(地址转小写、名字换成地址、单轮换市场): 按改过之后的算, 不然自动刷新对不上就停了
+      current = { key: cacheKey(ctx()), at: Date.now(), took: hit ? (current ? current.took : 500) : Date.now() - started, stamp: stampOf(data) };
       staleChip(false);
     }).catch(function (e) {
       if (my !== token) return;
+      loading = false;
+      if (PB.aborted(e)) return;
       main.innerHTML = '';
       main.appendChild(PB.ui.error(e));
     });
@@ -245,10 +273,38 @@
     }
     nodes.stale.classList.toggle('on', !!on);
   }
+  // 跨过零点: 今天变了。看的是"今天"(没指定日期)的页面要跟着换到新的一天, 不然顶栏是今天、下面还是昨天, 自动刷新也对不上停了
+  var dayPending = false;
+  function checkToday() {
+    var now = Date.now();
+    // 平时一分钟问一次 /api/meta; 按看板时区算已经过了零点就早点问(最多 15 秒一次)
+    var rolled = PB.dayOf(now / 1000) !== PB.meta.today;
+    if (now - metaAt < (rolled ? 15000 : 60000)) return;
+    metaAt = now;
+    PB.api('/api/meta').then(function (m) {
+      if (!m || !m.today || m.today === PB.meta.today) return;
+      PB.meta.today = m.today;
+      drawHeader();
+      if (!span.end && route.view !== 'round' && route.view !== 'help') { dayPending = true; rollDay(); }
+    }).catch(function () { /* 下次再问 */ });
+  }
+  function rollDay() {
+    if (!dayPending || loading) return;
+    if (userBusy()) { staleChip(true); return; }
+    render(true);
+  }
   function poll() {
-    var c = ctx();
+    // 上一次还没回来、标签页在后台: 不问(切回来时会马上问一次)
+    if ((polling && Date.now() - polling < 30000) || document.hidden || !PB.meta) return;
+    checkToday();
+    rollDay();
+    var c = ctx(), k = cacheKey(c);
+    polling = Date.now();
     // 轮次复盘只看最后一天
     PB.api('/api/status?' + PB.qs({ market: c.market, end: c.end, days: route.view === 'rounds' ? 1 : c.days })).then(function (s) {
+      polling = 0;
+      // 请求期间换页了: 这是上一页的状态, 不用
+      if (k !== cacheKey(ctx())) return;
       var e = s.engine, p = s.progress;
       if (nodes.sync) {
         var cross = route.view === 'all' || (route.view === 'watch' && PB.watchScope && PB.watchScope(route.params) === 'all');
@@ -258,15 +314,16 @@
         nodes.sync.className = 'sync' + (e.busy && mine ? ' busy' : '') + (e.last_error && Date.now() / 1000 - e.last_error_at < 120 ? ' bad' : '');
         nodes.sync.title = e.last_error ? '最近一次出错: ' + e.last_error : (e.task || '');
       }
-      // 跨过零点: 今天变了
-      PB.api('/api/meta').then(function (m) { if (m.today !== PB.meta.today) { PB.meta.today = m.today; drawHeader(); } });
-      if (!current || !current.stamp || current.key !== cacheKey(ctx()) || AUTO.indexOf(route.view) < 0) return;
+      if (loading || !current || !current.stamp || current.key !== k || AUTO.indexOf(route.view) < 0) return;
       var now = current.stamp.scope === 'all' ? s.stamp_all : (p && p.stamp);
       if (!now || now === current.stamp.v) return;
       if (userBusy()) { staleChip(true); return; }
       // 别在用户刚打开时刷; 大页面不要刷太勤
       if (Date.now() - current.at > Math.max(12000, current.took * 4)) render(true);
-    }).catch(function () { if (nodes.sync) { nodes.sync.textContent = '连不上看板服务'; nodes.sync.className = 'sync bad'; } });
+    }, function () {
+      polling = 0;
+      if (nodes.sync) { nodes.sync.textContent = '连不上看板服务'; nodes.sync.className = 'sync bad'; }
+    });
   }
 
   function onKey(e) {
@@ -285,6 +342,7 @@
     nodes.main = document.getElementById('main');
     PB.api('/api/meta').then(function (meta) {
       PB.meta = meta;
+      metaAt = Date.now();
       PB.setZone(meta.tz);
       var parsed = parseHash();
       // 链接里带了页面但没带市场(旧版链接省掉了第一个市场): 就是第一个市场; 只有空地址才接着用上次的市场
@@ -315,6 +373,8 @@
       document.addEventListener('keydown', onKey);
       ['pointerdown', 'keydown', 'input'].forEach(function (t) { nodes.main.addEventListener(t, function () { lastInteract = Date.now(); }, true); });
       setInterval(poll, 6000);
+      // 标签页切回来: 马上问一次(在后台时不问)
+      document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(); });
       poll();
     }).catch(function (e) {
       nodes.main.innerHTML = '';

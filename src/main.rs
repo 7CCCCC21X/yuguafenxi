@@ -92,6 +92,9 @@ struct WebArgs {
     /// 查钱包类型(是不是私钥地址 / API 用户)用的 Polygon RPC; 设成 off 不查
     #[arg(long, env = "POLY_RPC", default_value = chain::DEFAULT_RPC)]
     rpc: String,
+    /// 缓存只留最近几天(页面正在看的不删); 0 = 一直留着
+    #[arg(long, env = "POLY_KEEP_DAYS", default_value_t = 0)]
+    keep_days: u32,
 }
 
 #[derive(Args)]
@@ -197,6 +200,7 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
     }
     let remarks = a.remarks.unwrap_or_else(|| a.watchlist.with_file_name("remarks.json"));
     let mut engine = Engine::new(client, db.clone(), clock, list.clone(), a.backfill, a.workers);
+    engine.keep_days = a.keep_days;
     let rpc = a.rpc.trim();
     if !a.offline && !rpc.is_empty() && rpc != "off" {
         engine.rpc = Some(chain::Rpc::new(rpc));
@@ -211,6 +215,11 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         list[0].label,
         a.backfill
     );
+    {
+        // 按天汇总、写回 WAL、清理老数据(只看缓存时也要)
+        let e = engine.clone();
+        std::thread::spawn(move || e.maintain_forever());
+    }
     if !a.offline {
         let e = engine.clone();
         std::thread::spawn(move || e.run_forever());

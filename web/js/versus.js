@@ -85,7 +85,7 @@
         { label: '轮数', key: 'k', num: true, cls: 'hide-m', get: function (l) { return l.rounds; }, cell: function (l) { return String(l.rounds); } },
         { label: '挂单占比', key: 'm', num: true, cls: 'hide-m', get: function (l) { return l.shares ? l.maker / l.shares : 0; }, cell: function (l) { return fmt.pct(l.maker, l.shares); } }
       ];
-      tableBox.appendChild(ui.table(cols, rows, { limit: opts.limit || 60 }));
+      tableBox.appendChild(ui.table(cols, rows, { id: 'lv-' + mode, limit: opts.limit || 60 }));
     }
     draw();
     function mkSeg() {
@@ -111,7 +111,7 @@
     title: '对手方',
     load: function (ctx) {
       if (!ctx.arg) return Promise.resolve(null);
-      return PB.api('/api/versus?' + PB.qs({ wallet: ctx.arg, market: ctx.market, end: ctx.end, days: ctx.days, slug: ctx.params.r || '' })).catch(function (e) { return { error: e.message }; });
+      return PB.api('/api/versus?' + PB.qs({ wallet: ctx.arg, market: ctx.market, end: ctx.end, days: ctx.days, slug: ctx.params.r || '' }), { signal: ctx.signal }).catch(function (e) { return { error: e.message }; });
     },
     render: function (ctx, d, el) {
       el.appendChild(ui.lookupForm('versus', ctx.arg, '查对手方'));
@@ -161,7 +161,7 @@
           { label: '类型', key: 'k', cls: 'hide-s', cell: function (r) { return ui.kindTag(r.kind, r.lv); } },
           { label: '输赢', key: 'p', num: true, cell: function (r) { return ui.money(r.pnl); } },
           { label: '成交额', key: 'v', num: true, cls: 'hide-s', cell: function (r) { return fmt.money(r.volume, 0); } }
-        ], list.slice(0, 8), { rowClick: function (r) { PB.go('versus', r.wallet, round ? { r: round.slug } : null); } }) : ui.empty('没有'),
+        ], list.slice(0, 8), { id: 'top-' + what + '-' + title, rowClick: function (r) { PB.go('versus', r.wallet, round ? { r: round.slug } : null); } }) : ui.empty('没有'),
         h('button.small', { type: 'button', title: '按输赢的金额从大到小, 一行一个', onclick: function () { copyList(list.map(function (r) { return r.wallet; }), what); } }, '复制全部 ' + list.length + ' 个'));
       }
       var winners = others.filter(function (r) { return r.pnl > 0.005; }).sort(function (a, b) { return b.pnl - a.pnl; });
@@ -176,7 +176,7 @@
           { label: '成交额', key: 'v', num: true, get: function (t) { return t.volume; }, cell: function (t) { return fmt.money(t.volume, 0) + ' (' + fmt.pct(t.volume, s.volume - s.self_volume) + ')'; } },
           { label: '它的输赢', key: 'p', num: true, get: function (t) { return t.pnl; }, cell: function (t) { return ui.money(t.pnl); } },
           { label: '赢 / 输', key: 'wl', cell: function (t) { return h('span.nw', t.win + ' / ' + t.lose); } }
-        ], d.types, { rowClick: function (t) { PB.setParams({ t: t.kind === kindSel ? '' : t.kind }, true); } }),
+        ], d.types, { id: 'types', rowClick: function (t) { PB.setParams({ t: t.kind === kindSel ? '' : t.kind }, true); } }),
         h('span.muted', '对手像哪类交易者, 和排行榜的"类型"列是同一个判断(按对手自己在这个市场、这段日期里的成交行为推断); 排行榜里没有它的算"没判断出来" · 点一行, 下面的表只看这一类')));
       }
       // 全部对手
@@ -221,14 +221,16 @@
       function draw() {
         current = filtered();
         tableBox.innerHTML = '';
-        tbl = ui.table(cols, current, { limit: 200, sortKey: 'sh', rowClick: function (r) { if (!r.self) PB.go('versus', r.wallet, round ? { r: round.slug } : null); }, empty: '没有符合条件的对手' });
+        tbl = ui.table(cols, current, { id: 'cps', limit: 200, sortKey: 'sh', rowClick: function (r) { if (!r.self) PB.go('versus', r.wallet, round ? { r: round.slug } : null); }, empty: '没有符合条件的对手' });
         tableBox.appendChild(tbl);
       }
       function onFilter() {
         PB.setParams({ q: search.value.trim(), f: fSel.value, t: tSel.value, w: wBox.firstChild.checked ? '1' : '' });
         draw();
       }
-      search.addEventListener('input', onFilter);
+      // 打字时等停下 300ms 再筛、再改地址栏(每个键都改地址栏, Safari 30 秒超过 100 次会报错); 页面换掉了就不做
+      var searchTimer = null;
+      search.addEventListener('input', function () { clearTimeout(searchTimer); searchTimer = setTimeout(function () { if (!el.isConnected) return; onFilter(); }, 300); });
       fSel.addEventListener('change', onFilter);
       tSel.addEventListener('change', onFilter);
       wBox.firstChild.addEventListener('change', onFilter);

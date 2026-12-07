@@ -66,30 +66,36 @@ pub fn name(kind: &str) -> &'static str {
 
 pub struct Rpc {
     agent: ureq::Agent,
+    /// 页面上现查用的: 超时短、不重试(查不了页面就先显示"没查", 不能让页面一直转圈)
+    quick: ureq::Agent,
     url: String,
+}
+
+fn agent(secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(secs)))
+        .http_status_as_error(false)
+        .user_agent(concat!("poly-pnl/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
 }
 
 impl Rpc {
     pub fn new(url: &str) -> Rpc {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(25)))
-            .http_status_as_error(false)
-            .user_agent(concat!("poly-pnl/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
-        Rpc { agent, url: url.trim().to_string() }
+        Rpc { agent: agent(25), quick: agent(4), url: url.trim().to_string() }
     }
 
     /// 一次批量请求: 每个地址调一次 `method(地址, "latest")`, 返回 地址 → 结果(十六进制字符串)。
     /// 单个地址出错的不放进结果(下次再查), 不会当成"没有代码"。
-    fn batch(&self, method: &str, wallets: &[&str]) -> Result<HashMap<String, String>, String> {
+    fn batch(&self, method: &str, wallets: &[&str], quick: bool) -> Result<HashMap<String, String>, String> {
         let body: Vec<Value> = wallets.iter().map(|w| json!({"jsonrpc": "2.0", "id": w, "method": method, "params": [w, "latest"]})).collect();
         let mut last = String::new();
-        for attempt in 0..3 {
+        let (agent, tries) = if quick { (&self.quick, 1) } else { (&self.agent, 3) };
+        for attempt in 0..tries {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_secs(2 * attempt));
             }
-            let mut resp = match self.agent.post(&self.url).header("Content-Type", "application/json").send(Value::Array(body.clone()).to_string()) {
+            let mut resp = match agent.post(&self.url).header("Content-Type", "application/json").send(Value::Array(body.clone()).to_string()) {
                 Ok(r) => r,
                 Err(e) => {
                     last = format!("网络错误: {e}");
@@ -121,15 +127,26 @@ impl Rpc {
         Err(format!("问 RPC {} 失败: {last}", self.url))
     }
 
-    /// 查一批地址的钱包类型(每 50 个一次请求); 返回查出来的 (地址, 类型), 没查出来的不在里面
-    pub fn kinds(&self, wallets: &[String]) -> Result<Vec<(String, &'static str)>, String> {
+    /// 查一批地址的钱包类型(每 50 个一次请求); 返回查出来的 (地址, 类型)(没查出来的不在里面),
+    /// 和中途出的错(出错前查出来的照样返回)。`quick`: 页面上现查, 超时短、不重试
+    pub fn kinds(&self, wallets: &[String], quick: bool) -> (Vec<(String, &'static str)>, Option<String>) {
         let mut out = Vec::new();
         for chunk in wallets.chunks(BATCH) {
+            match self.kinds_chunk(chunk, quick, &mut out) {
+                Ok(()) => {}
+                Err(e) => return (out, Some(e)),
+            }
+        }
+        (out, None)
+    }
+
+    fn kinds_chunk(&self, chunk: &[String], quick: bool, out: &mut Vec<(String, &'static str)>) -> Result<(), String> {
+        {
             let ws: Vec<&str> = chunk.iter().map(String::as_str).collect();
-            let codes = self.batch("eth_getCode", &ws)?;
+            let codes = self.batch("eth_getCode", &ws, quick)?;
             // 没有代码的再看发没发过交易(没部署的平台钱包也没有代码, 但它自己从不发交易)
             let empty: Vec<&str> = ws.iter().copied().filter(|w| codes.get(*w).map(|c| c.trim_start_matches("0x").is_empty()).unwrap_or(false)).collect();
-            let nonces = if empty.is_empty() { HashMap::new() } else { self.batch("eth_getTransactionCount", &empty)? };
+            let nonces = if empty.is_empty() { HashMap::new() } else { self.batch("eth_getTransactionCount", &empty, quick)? };
             for w in ws {
                 let Some(code) = codes.get(w) else { continue };
                 let bare = code.trim_start_matches("0x");
@@ -144,7 +161,7 @@ impl Rpc {
                 out.push((w.to_string(), classify(code, nonce)));
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 

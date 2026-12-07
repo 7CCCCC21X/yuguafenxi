@@ -171,6 +171,18 @@ poly --series btc-updown-5m,btc-updown-15m web   # 只管这两个市场
 从没有这张表的老版本升级时, 已经统计过的轮次会在后台重新拉一遍成交补上(期间对手方页面写着"还有 N 轮没存下来")。
 判断交易类型要的"开盘前买入 / 最后两段买入"两列, 升级时直接用存下来的逐笔成交补算(启动时打印"缓存升级: 补算了 N 轮的买入时段", 几秒钟)。
 
+### 多天查询为什么快 / 缓存怎么更新
+
+- **按天汇总**: 一个市场的一天统计完(收盘十分钟后所有轮次都拉完)以后, 后台把这一天按地址汇总进 `wday` 表(一个市场一天一个地址一行)。
+  多天的排行榜、全部市场直接把这张表加起来, 只有今天这种还没统计完的日子才现从每轮持仓算。
+  某一天有轮次重新统计时, 这一天的汇总自动作废、后台重建。老缓存升级后会在后台慢慢补建(每次几个, 不影响页面)。
+- **按数据指纹缓存**: 排行榜、全部市场、对手方的结果按"这个市场这几天的数据指纹"(轮数、已统计数、最近统计时间……)缓存,
+  别的市场、别的日期在同步不会让它失效; 同一个请求同时只算一次; 钱包类型新查出来的最多 30 秒后贴上, 不用重算。
+- **压缩**: 浏览器支持就用 gzip 发(排行榜 1.7 MB → 约 0.45 MB)。
+- **补抓**: 收盘后很快统计的轮次, 收盘 10 分钟后再拉一次成交核对; 多出来成交就重新统计(日志里写"补抓 …")。
+- **页面上看的别的日期**: 加进后台同步列表, 半小时没人看就不再跟着。`--keep-days` 设了的话, 更早的数据每小时清一次(正在看的日期不删)。
+- 空闲时把 SQLite 的 WAL 写回主库并截短, 每小时 `PRAGMA optimize` 一次。
+
 ### 参数
 
 | 参数 | 环境变量 | 默认 | 说明 |
@@ -185,6 +197,8 @@ poly --series btc-updown-5m,btc-updown-15m web   # 只管这两个市场
 | `--no-password` | `POLY_WEB_NO_PASSWORD` | 否 | 对外开放但不要密码(前面另有访问控制时才用) |
 | `--offline` | | 否 | 只看缓存, 不在后台拉新数据 |
 | `--rpc` | `POLY_RPC` | `https://polygon-bor-rpc.publicnode.com` | 查钱包类型用的 Polygon RPC(要支持批量请求); `off` 不查 |
+| `--keep-days` | `POLY_KEEP_DAYS` | `0` | 缓存只留最近几天(页面正在看的不删); `0` 一直留着 |
+| | `POLY_ALLOWED_HOSTS` | 无 | 只监听本机时, 默认只接受 Host 是 `127.0.0.1` / `localhost` 的请求(防 DNS 重绑定); 要从别的域名(比如反向代理)访问就把域名加在这里, 逗号分隔, `*` 不检查 |
 | `--series` | `POLY_SERIES` | 全部 | 全局参数, 管哪些市场 |
 | `--cache-dir` | `POLY_CACHE_DIR` | `cache` | 全局参数 |
 | `--tz` | `POLY_TZ` | `Asia/Shanghai` | 全局参数, 按哪个时区划分每一天; 换时区后已缓存的轮次会按新时区重新归到每一天 |
@@ -210,7 +224,11 @@ docker run -d --name poly -p 8787:8787 -v poly-data:/data \
 - 监听 `127.0.0.1` 时只有本机能打开, 不需要密码。
 - 监听其他地址(`0.0.0.0`、Docker、Railway)时**必须**设 `POLY_WEB_PASSWORD`(至少 8 位), 否则拒绝启动;
   确实不要密码(前面已有反向代理的密码、IP 白名单或 VPN)才设 `POLY_WEB_NO_PASSWORD=true`。
-- 登录后用 Cookie 保持; 改了密码, 之前登录的都会失效。看板只读公开数据, 没有任何能动资金的操作。
+- 登录后用 Cookie 保持(每次登录一个随机令牌, 30 天过期, 退出登录就作废; 令牌的哈希存在观察列表同目录的 `sessions.json`, 重启不用重新登录)。
+  通过 HTTPS 反向代理(带 `X-Forwarded-Proto: https`)访问时 Cookie 带 `Secure`。
+- 同一个 IP 10 分钟里输错 8 次密码, 之后 10 分钟直接拒绝。
+- 改东西的接口(`POST /api/*`)只收 `Content-Type: application/json`, 并且带 `Origin` 头的必须和 `Host` 一样: 别的网站没法替你改观察列表。
+- 看板只读公开数据, 没有任何能动资金的操作。
 
 ### 接口
 
@@ -227,7 +245,7 @@ docker run -d --name poly -p 8787:8787 -v poly-data:/data \
 | `GET /api/round?slug=` | 一轮的明细 |
 | `GET /api/versus?wallet=&market=&end=&days=[&slug=][&lite=1]` | 对手方和按价位的盈亏(给 `slug` 只看那一轮; `lite=1` 只要价位) |
 | `GET/POST /api/watch`, `GET /api/remarks`, `POST /api/remark` | 观察列表与备注名(`GET /api/watch?market=all` 是全部市场合计) |
-| `GET /api/export.csv?market=&end=&days=` | 排行榜导出 |
+| `GET /api/export.csv?market=&end=&days=` | 排行榜导出(以 `= + - @` 开头的名字前面加 `'`, 防表格软件当成公式) |
 
 带 `wallet` 字段的对象(排行榜每一行、对手、参与者、观察列表……)查过钱包类型的会多一个 `wk`: `eoa` / `deposit` / `proxy` / `safe` / `contract` / `none`。
 

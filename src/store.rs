@@ -62,7 +62,34 @@ CREATE TABLE IF NOT EXISTS days (
 CREATE TABLE IF NOT EXISTS tapes (slug TEXT PRIMARY KEY, data BLOB NOT NULL);
 -- 钱包类型(链上查的, 见 chain.rs): eoa / deposit / proxy / safe / contract / none
 CREATE TABLE IF NOT EXISTS wallet_kinds (wallet TEXT PRIMARY KEY, kind TEXT NOT NULL, checked_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rounds_day ON rounds (day);
+-- 按天汇总(统计完的日子才有): 每个市场每天每个地址一行, 多天的排行榜直接加这张表, 不用再扫 pos。
+-- rollups 里有 (市场, 日期) 才说明这一天汇总好了; 这一天有轮次重新统计时两张表一起删掉, 等后台重建
+CREATE TABLE IF NOT EXISTS wday (
+    market TEXT NOT NULL, day TEXT NOT NULL, wallet TEXT NOT NULL,
+    pnl REAL NOT NULL, volume REAL NOT NULL, rounds INTEGER NOT NULL, wins INTEGER NOT NULL, fee REAL NOT NULL,
+    maker REAL NOT NULL, taker REAL NOT NULL, first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL,
+    buy REAL NOT NULL, sell REAL NOT NULL, buy_sh REAL NOT NULL, buy_pre REAL NOT NULL, buy_late REAL NOT NULL,
+    both_rounds INTEGER NOT NULL, sold_rounds INTEGER NOT NULL, pair_rounds INTEGER NOT NULL, pair_low INTEGER NOT NULL,
+    taker_rounds INTEGER NOT NULL, hours INTEGER NOT NULL,
+    PRIMARY KEY (market, day, wallet)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS wday_wallet ON wday (wallet);
+CREATE INDEX IF NOT EXISTS wday_day ON wday (day);
+CREATE TABLE IF NOT EXISTS rollups (market TEXT NOT NULL, day TEXT NOT NULL, built_at INTEGER NOT NULL, PRIMARY KEY (market, day)) WITHOUT ROWID;
 "#;
+
+/// 每个连接都要设的(连接会复用, 只在打开时设一次)
+const PRAGMAS: &str = r#"
+PRAGMA synchronous = NORMAL;
+PRAGMA journal_size_limit = 67108864;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16384;
+PRAGMA mmap_size = 268435456;
+"#;
+
+/// 收盘后多久再补抓一次成交(接口偶尔晚几十秒才把最后几笔收进去)
+pub const REFETCH_AFTER: i64 = 600;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RoundRow {
@@ -138,6 +165,17 @@ pub struct DayStatus {
     /// 已统计 / 已结算的轮次里最晚的收盘时间(没有是 0)
     pub last_fetched: i64,
     pub last_resolved: i64,
+    /// 最近一次统计(或补抓)的时间
+    pub fetch_at: i64,
+}
+
+/// 一轮统计好了要存的东西
+pub struct RoundSave<'a> {
+    pub slug: &'a str,
+    pub pay: (f64, f64),
+    pub pos: Vec<Pos>,
+    pub fills: usize,
+    pub tape: Vec<u8>,
 }
 
 pub struct Store {
@@ -191,15 +229,34 @@ fn pos_from(row: &rusqlite::Row<'_>, at: usize) -> Result<(Pos, f64)> {
     ))
 }
 
-const AGG_SELECT: &str = "SUM(p.pnl), SUM(p.taker_usd + p.maker_usd), COUNT(*), SUM(p.pnl > 0), SUM(p.fee), SUM(p.maker_usd), SUM(p.taker_usd), MIN(p.first_ts), MAX(p.last_ts),
+/// wday 表里一天的合计列(和下面 DAY_AGG 一一对应)
+const DAY_COLS: &str = "pnl, volume, rounds, wins, fee, maker, taker, first_ts, last_ts, buy, sell, buy_sh, buy_pre, buy_late, both_rounds, sold_rounds, pair_rounds, pair_low, taker_rounds, hours";
+
+/// 从 pos 算一个地址一天的合计
+const DAY_AGG: &str = "SUM(p.pnl), SUM(p.taker_usd + p.maker_usd), COUNT(*), SUM(p.pnl > 0), SUM(p.fee), SUM(p.maker_usd), SUM(p.taker_usd), MIN(p.first_ts), MAX(p.last_ts),
     SUM(p.up_buy_usd + p.dn_buy_usd), SUM(p.up_sell_usd + p.dn_sell_usd), SUM(p.up_buy_sh + p.dn_buy_sh), SUM(p.buy_pre), SUM(p.buy_late),
     SUM(p.up_buy_sh + p.up_sell_sh > 0 AND p.dn_buy_sh + p.dn_sell_sh > 0),
     SUM(p.up_sell_sh + p.dn_sell_sh > 0),
     SUM(p.up_buy_sh > 0 AND p.dn_buy_sh > 0),
     SUM(p.up_buy_sh > 0 AND p.dn_buy_sh > 0 AND p.up_buy_usd / p.up_buy_sh + p.dn_buy_usd / p.dn_buy_sh < 0.97),
     SUM(p.taker_usd > 0.000003), -- 一轮里主动吃单额只有百万分之几(浮点误差)的不算吃过单
-    COUNT(DISTINCT r.start_ts / 3600),
-    GROUP_CONCAT(DISTINCT r.day)";
+    COUNT(DISTINCT r.start_ts / 3600)";
+
+/// 把每天的合计再加起来(钟点数: 每个钟点只属于一天, 各天加起来就是一共几个钟点; 半点时区会多算一点点)
+const AGG_SELECT: &str = "SUM(pnl), SUM(volume), SUM(rounds), SUM(wins), SUM(fee), SUM(maker), SUM(taker), MIN(first_ts), MAX(last_ts),
+    SUM(buy), SUM(sell), SUM(buy_sh), SUM(buy_pre), SUM(buy_late), SUM(both_rounds), SUM(sold_rounds), SUM(pair_rounds), SUM(pair_low),
+    SUM(taker_rounds), SUM(hours), GROUP_CONCAT(day)";
+
+/// 每个 (市场, 日期, 地址) 一行: 汇总好的日子读 wday, 没汇总的(今天、还在统计的)现从 pos 算
+fn day_rows(wday_where: &str, pos_where: &str, join: &str) -> String {
+    format!(
+        "SELECT market, day, wallet, {DAY_COLS} FROM wday WHERE {wday_where}
+         UNION ALL
+         SELECT r.market, r.day, p.wallet, {DAY_AGG} FROM rounds r {join} pos p ON p.slug = r.slug
+          WHERE {pos_where} AND r.fetched = 1 AND NOT EXISTS (SELECT 1 FROM rollups u WHERE u.market = r.market AND u.day = r.day)
+          GROUP BY r.market, r.day, p.wallet"
+    )
+}
 
 fn agg_from(row: &rusqlite::Row<'_>, wallet_at: usize, at: usize) -> Result<Agg> {
     Ok(Agg {
@@ -236,10 +293,44 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(PRAGMAS)?;
         let store = Store { conn };
         store.check_tz(clock)?;
         store.migrate()?;
         Ok(store)
+    }
+
+    /// 已经用 `open` 打开过一次(建表、升级都做过了): 只连上、设 PRAGMA
+    pub fn open_fast(path: &Path) -> Result<Store> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.execute_batch(PRAGMAS)?;
+        Ok(Store { conn })
+    }
+
+    /// 后台空闲时: 把 WAL 写回主库并截短(有人在读就下次再说)
+    pub fn checkpoint(&self) -> Result<(i64, i64, i64)> {
+        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    }
+
+    /// 让 SQLite 更新统计信息(选对索引)
+    pub fn optimize(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA optimize")
+    }
+
+    /// 在 BEGIN IMMEDIATE 里跑(先拿写锁, 免得读到一半被别的连接改了)
+    fn immediate<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f() {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -338,20 +429,27 @@ impl Store {
         if old.as_deref() == Some(clock.name.as_str()) {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
-        if old.is_some() {
-            let rows: Vec<(String, i64)> = {
-                let mut st = tx.prepare("SELECT slug, start_ts FROM rounds")?;
-                let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                it.collect::<Result<_>>()?
-            };
-            for (slug, ts) in rows {
-                tx.execute("UPDATE rounds SET day = ?1 WHERE slug = ?2", params![clock.day_of(ts), slug])?;
+        self.immediate(|| {
+            let old = self.meta("tz")?;
+            if old.as_deref() == Some(clock.name.as_str()) {
+                return Ok(());
             }
-            tx.execute("DELETE FROM days", [])?;
-        }
-        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('tz', ?1)", params![clock.name])?;
-        tx.commit()
+            if let Some(old) = &old {
+                eprintln!("注意: 缓存原来按 {old} 时区分日期, 现在改成 {} —— 每一轮算在哪一天要重算(看板和命令行请用同一个时区)", clock.name);
+                let rows: Vec<(String, i64)> = {
+                    let mut st = self.conn.prepare("SELECT slug, start_ts FROM rounds")?;
+                    let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    it.collect::<Result<_>>()?
+                };
+                let mut up = self.conn.prepare("UPDATE rounds SET day = ?1 WHERE slug = ?2")?;
+                for (slug, ts) in rows {
+                    up.execute(params![clock.day_of(ts), slug])?;
+                }
+                self.conn.execute_batch("DELETE FROM days; DELETE FROM wday; DELETE FROM rollups;")?;
+            }
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('tz', ?1)", params![clock.name])?;
+            Ok(())
+        })
     }
 
     /// 存(或更新)轮次; 已经拉过成交的不动成交那部分
@@ -410,7 +508,8 @@ impl Store {
     pub fn day_status(&self, market: &str, day: &str, now: i64) -> Result<DayStatus> {
         let mut s = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(pay_up IS NOT NULL), 0), COALESCE(SUM(fetched), 0), COALESCE(SUM(end_ts <= ?3), 0),
-                    COALESCE(MAX(CASE WHEN fetched = 1 THEN end_ts END), 0), COALESCE(MAX(CASE WHEN pay_up IS NOT NULL THEN end_ts END), 0)
+                    COALESCE(MAX(CASE WHEN fetched = 1 THEN end_ts END), 0), COALESCE(MAX(CASE WHEN pay_up IS NOT NULL THEN end_ts END), 0),
+                    COALESCE(MAX(fetched_at), 0)
              FROM rounds WHERE market = ?1 AND day = ?2",
             params![market, day, now],
             |r| {
@@ -421,6 +520,7 @@ impl Store {
                     ended: r.get(3)?,
                     last_fetched: r.get(4)?,
                     last_resolved: r.get(5)?,
+                    fetch_at: r.get(6)?,
                     ..DayStatus::default()
                 })
             },
@@ -451,65 +551,163 @@ impl Store {
         it.collect()
     }
 
+    /// 收盘后很快就统计了的轮次, 过了 REFETCH_AFTER 再补抓一次(只补一次: 补完 fetched_at 就晚于这个时间了)
+    pub fn refetch_due(&self, market: &str, day: &str, now: i64) -> Result<Vec<RoundRow>> {
+        let sql = format!(
+            "SELECT {ROUND_COLS} FROM rounds WHERE market = ?1 AND day = ?2 AND fetched = 1 AND fetched_at > 0
+               AND fetched_at < end_ts + ?4 AND end_ts + ?4 <= ?3 ORDER BY start_ts"
+        );
+        let mut st = self.conn.prepare_cached(&sql)?;
+        let it = st.query_map(params![market, day, now, REFETCH_AFTER], |r| round_from(r, 0))?;
+        it.collect()
+    }
+
+    /// 补抓了但成交没变: 只记一下时间
+    pub fn touch_fetched(&self, slugs: &[&str]) -> Result<()> {
+        if slugs.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut st = tx.prepare_cached("UPDATE rounds SET fetched_at = ?2 WHERE slug = ?1")?;
+            let now = Clock::now();
+            for s in slugs {
+                st.execute(params![s, now])?;
+            }
+        }
+        tx.commit()
+    }
+
     pub fn round(&self, slug: &str) -> Result<Option<RoundRow>> {
         let sql = format!("SELECT {ROUND_COLS} FROM rounds WHERE slug = ?1");
         self.conn.query_row(&sql, params![slug], |r| round_from(r, 0)).optional()
     }
 
     /// 一轮拉完了: 存每个地址的持仓和盈亏、逐笔成交, 记下昵称
+    #[cfg(test)]
     pub fn save_round(&self, slug: &str, pay: (f64, f64), pos: &[Pos], fills: usize, names: &HashMap<String, String>, tape: &[u8]) -> Result<()> {
+        self.save_rounds(&[RoundSave { slug, pay, pos: pos.to_vec(), fills, tape: tape.to_vec() }], names).map(|_| ())
+    }
+
+    /// 一批轮次拉完了(一个事务): 存每个地址的持仓和盈亏、逐笔成交, 记下昵称; 返回改了几个昵称
+    pub fn save_rounds(&self, rounds: &[RoundSave<'_>], names: &HashMap<String, String>) -> Result<usize> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM pos WHERE slug = ?1", params![slug])?;
-        tx.execute("INSERT OR REPLACE INTO tapes (slug, data) VALUES (?1, ?2)", params![slug, tape])?;
+        let now = Clock::now();
+        let mut renamed = 0;
         {
+            let mut unroll = tx.prepare_cached("DELETE FROM rollups WHERE (market, day) IN (SELECT market, day FROM rounds WHERE slug = ?1)")?;
+            let mut unroll_rows = tx.prepare_cached("DELETE FROM wday WHERE (market, day) IN (SELECT market, day FROM rounds WHERE slug = ?1)")?;
+            let mut del = tx.prepare_cached("DELETE FROM pos WHERE slug = ?1")?;
+            let mut tape_st = tx.prepare_cached("INSERT OR REPLACE INTO tapes (slug, data) VALUES (?1, ?2)")?;
+            let mut done = tx.prepare_cached(
+                "UPDATE rounds SET fetched = 1, pay_up = ?2, pay_down = ?3, fills = ?4, traders = ?5, fetched_at = ?6 WHERE slug = ?1",
+            )?;
             let mut st = tx.prepare_cached(
                 "INSERT INTO pos (slug, wallet, up_buy_sh, up_buy_usd, up_sell_sh, up_sell_usd, dn_buy_sh, dn_buy_usd, dn_sell_sh, dn_sell_usd, taker_usd, maker_usd, fee, fills, first_ts, last_ts, pnl, buy_pre, buy_late)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             )?;
-            for p in pos {
-                st.execute(params![
-                    p.slug,
-                    p.wallet,
-                    p.buy_sh[0],
-                    p.buy_usd[0],
-                    p.sell_sh[0],
-                    p.sell_usd[0],
-                    p.buy_sh[1],
-                    p.buy_usd[1],
-                    p.sell_sh[1],
-                    p.sell_usd[1],
-                    p.taker_usd,
-                    p.maker_usd,
-                    p.fee,
-                    p.fills as i64,
-                    p.first_ts,
-                    p.last_ts,
-                    p.pnl(pay),
-                    p.buy_pre,
-                    p.buy_late
-                ])?;
+            for r in rounds {
+                let (slug, pay) = (r.slug, r.pay);
+                // 这一天原来汇总好了: 汇总作废, 等后台重建
+                if unroll.execute(params![slug])? > 0 {
+                    unroll_rows.execute(params![slug])?;
+                }
+                del.execute(params![slug])?;
+                tape_st.execute(params![slug, r.tape])?;
+                for p in &r.pos {
+                    st.execute(params![
+                        p.slug,
+                        p.wallet,
+                        p.buy_sh[0],
+                        p.buy_usd[0],
+                        p.sell_sh[0],
+                        p.sell_usd[0],
+                        p.buy_sh[1],
+                        p.buy_usd[1],
+                        p.sell_sh[1],
+                        p.sell_usd[1],
+                        p.taker_usd,
+                        p.maker_usd,
+                        p.fee,
+                        p.fills as i64,
+                        p.first_ts,
+                        p.last_ts,
+                        p.pnl(pay),
+                        p.buy_pre,
+                        p.buy_late
+                    ])?;
+                }
+                done.execute(params![slug, pay.0, pay.1, r.fills as i64, r.pos.len() as i64, now])?;
             }
-            let mut st = tx.prepare_cached("INSERT OR REPLACE INTO names (wallet, name) VALUES (?1, ?2)")?;
+            // 名字没变的不写
+            let mut st = tx.prepare_cached(
+                "INSERT INTO names (wallet, name) VALUES (?1, ?2) ON CONFLICT (wallet) DO UPDATE SET name = excluded.name WHERE names.name <> excluded.name",
+            )?;
             for (w, n) in names {
                 if !n.is_empty() {
-                    st.execute(params![w, n])?;
+                    renamed += st.execute(params![w, n])?;
                 }
             }
         }
-        tx.execute(
-            "UPDATE rounds SET fetched = 1, pay_up = ?2, pay_down = ?3, fills = ?4, traders = ?5, fetched_at = ?6 WHERE slug = ?1",
-            params![slug, pay.0, pay.1, fills as i64, pos.len() as i64, Clock::now()],
+        tx.commit()?;
+        Ok(renamed)
+    }
+
+    /// 统计完了、还没汇总的日子(新的在前)
+    pub fn rollups_missing(&self, limit: usize) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT d.market, d.day FROM days d WHERE d.complete = 1
+               AND NOT EXISTS (SELECT 1 FROM rollups u WHERE u.market = d.market AND u.day = d.day)
+             ORDER BY d.day DESC LIMIT ?1",
         )?;
-        tx.commit()
+        let it = st.query_map(params![limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect()
+    }
+
+    /// 把一个市场一天按地址汇总进 wday; 返回几行
+    pub fn build_rollup(&self, market: &str, day: &str) -> Result<usize> {
+        self.immediate(|| {
+            self.conn.execute("DELETE FROM wday WHERE market = ?1 AND day = ?2", params![market, day])?;
+            let n = self.conn.execute(
+                &format!(
+                    "INSERT INTO wday (market, day, wallet, {DAY_COLS})
+                     SELECT r.market, r.day, p.wallet, {DAY_AGG} FROM rounds r CROSS JOIN pos p ON p.slug = r.slug
+                     WHERE r.market = ?1 AND r.day = ?2 AND r.fetched = 1 GROUP BY p.wallet"
+                ),
+                params![market, day],
+            )?;
+            self.conn.execute("INSERT OR REPLACE INTO rollups (market, day, built_at) VALUES (?1, ?2, ?3)", params![market, day, Clock::now()])?;
+            Ok(n)
+        })
+    }
+
+    /// 删掉 before 之前的日子(keep 里的不删: 页面正在看); 返回删了几天
+    pub fn prune_before(&self, before: &str, keep: &[String]) -> Result<usize> {
+        let days: Vec<String> = {
+            let mut st = self.conn.prepare("SELECT DISTINCT day FROM rounds WHERE day < ?1")?;
+            let it = st.query_map(params![before], |r| r.get(0))?;
+            it.collect::<Result<_>>()?
+        };
+        let mut n = 0;
+        for d in days.iter().filter(|d| !keep.contains(d)) {
+            // 一天一个事务, 别把写锁占太久
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM pos WHERE slug IN (SELECT slug FROM rounds WHERE day = ?1)", params![d])?;
+            tx.execute("DELETE FROM tapes WHERE slug IN (SELECT slug FROM rounds WHERE day = ?1)", params![d])?;
+            tx.execute("DELETE FROM wday WHERE day = ?1", params![d])?;
+            tx.execute("DELETE FROM rollups WHERE day = ?1", params![d])?;
+            tx.execute("DELETE FROM days WHERE day = ?1", params![d])?;
+            tx.execute("DELETE FROM rounds WHERE day = ?1", params![d])?;
+            tx.commit()?;
+            n += 1;
+        }
+        Ok(n)
     }
 
     /// 一个市场在 [d1, d2] 里每个地址的合计(按盈亏从高到低)
     pub fn board(&self, market: &str, d1: &str, d2: &str) -> Result<Vec<Agg>> {
-        let sql = format!(
-            "SELECT p.wallet, {AGG_SELECT} FROM pos p JOIN rounds r ON r.slug = p.slug
-             WHERE r.market = ?1 AND r.day BETWEEN ?2 AND ?3 AND r.fetched = 1
-             GROUP BY p.wallet ORDER BY SUM(p.pnl) DESC"
-        );
+        let src = day_rows("market = ?1 AND day BETWEEN ?2 AND ?3", "r.market = ?1 AND r.day BETWEEN ?2 AND ?3", "CROSS JOIN");
+        let sql = format!("SELECT wallet, {AGG_SELECT} FROM ({src}) GROUP BY wallet ORDER BY SUM(pnl) DESC");
         let mut st = self.conn.prepare_cached(&sql)?;
         let it = st.query_map(params![market, d1, d2], |r| agg_from(r, 0, 1))?;
         it.collect()
@@ -517,11 +715,8 @@ impl Store {
 
     /// 全部市场在 [d1, d2] 里每个 (市场, 地址) 的合计
     pub fn overall(&self, d1: &str, d2: &str) -> Result<Vec<(String, Agg)>> {
-        let sql = format!(
-            "SELECT r.market, p.wallet, {AGG_SELECT} FROM pos p JOIN rounds r ON r.slug = p.slug
-             WHERE r.day BETWEEN ?1 AND ?2 AND r.fetched = 1
-             GROUP BY r.market, p.wallet"
-        );
+        let src = day_rows("day BETWEEN ?1 AND ?2", "r.day BETWEEN ?1 AND ?2", "CROSS JOIN");
+        let sql = format!("SELECT market, wallet, {AGG_SELECT} FROM ({src}) GROUP BY market, wallet");
         let mut st = self.conn.prepare_cached(&sql)?;
         let it = st.query_map(params![d1, d2], |r| Ok((r.get::<_, String>(0)?, agg_from(r, 1, 2)?)))?;
         it.collect()
@@ -532,12 +727,15 @@ impl Store {
         if wallets.is_empty() {
             return Ok(Vec::new());
         }
-        let marks = vec!["?"; wallets.len()].join(",");
-        let sql = format!(
-            "SELECT r.market, p.wallet, {AGG_SELECT} FROM pos p JOIN rounds r ON r.slug = p.slug
-             WHERE p.wallet IN ({marks}) AND r.day BETWEEN ? AND ? AND r.fetched = 1
-             GROUP BY r.market, p.wallet"
+        let n = wallets.len();
+        let marks = (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+        let (a, b) = (n + 1, n + 2);
+        let src = day_rows(
+            &format!("wallet IN ({marks}) AND day BETWEEN ?{a} AND ?{b}"),
+            &format!("p.wallet IN ({marks}) AND r.day BETWEEN ?{a} AND ?{b}"),
+            "JOIN",
         );
+        let sql = format!("SELECT market, wallet, {AGG_SELECT} FROM ({src}) GROUP BY market, wallet");
         let mut st = self.conn.prepare(&sql)?;
         let mut args: Vec<&dyn rusqlite::ToSql> = wallets.iter().map(|w| w as &dyn rusqlite::ToSql).collect();
         args.push(&d1);
@@ -547,12 +745,13 @@ impl Store {
     }
 
     /// 所有市场在 [d1, d2] 里: (轮数, 已结算, 已统计, 最晚统计到的收盘时间)。页面据此判断"跨市场"的页要不要刷新
-    pub fn span_stamp(&self, d1: &str, d2: &str) -> Result<(i64, i64, i64, i64)> {
+    pub fn span_stamp(&self, d1: &str, d2: &str) -> Result<(i64, i64, i64, i64, i64)> {
         self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(pay_up IS NOT NULL), 0), COALESCE(SUM(fetched), 0), COALESCE(MAX(CASE WHEN fetched = 1 THEN end_ts END), 0)
+            "SELECT COUNT(*), COALESCE(SUM(pay_up IS NOT NULL), 0), COALESCE(SUM(fetched), 0), COALESCE(MAX(CASE WHEN fetched = 1 THEN end_ts END), 0),
+                    COALESCE(MAX(fetched_at), 0)
              FROM rounds WHERE day BETWEEN ?1 AND ?2",
             params![d1, d2],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
     }
 
@@ -653,7 +852,7 @@ impl Store {
 
     /// 查过的全部钱包类型(地址 → 类型)
     pub fn wallet_kinds(&self) -> Result<HashMap<String, String>> {
-        let mut st = self.conn.prepare_cached("SELECT wallet, kind FROM wallet_kinds")?;
+        let mut st = self.conn.prepare_cached("SELECT wallet, kind FROM wallet_kinds WHERE kind <> 'error'")?;
         let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         it.collect()
     }
@@ -669,16 +868,19 @@ impl Store {
         tx.commit()
     }
 
-    /// 从 d1 起出现过、还没查过钱包类型的地址(成交额大的在前); 查出来是 none(没部署)的过了 recheck_before 再查
-    pub fn wallets_unchecked(&self, d1: &str, recheck_before: i64, limit: usize) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached(
-            // CROSS JOIN: 先挑出这几天的轮次再按轮次找地址(不然 SQLite 会把整张 pos 扫一遍)
-            "SELECT p.wallet FROM rounds r CROSS JOIN pos p ON p.slug = r.slug
-             WHERE r.day >= ?1 AND r.fetched = 1
-               AND NOT EXISTS (SELECT 1 FROM wallet_kinds k WHERE k.wallet = p.wallet AND (k.kind <> 'none' OR k.checked_at >= ?2))
-             GROUP BY p.wallet ORDER BY SUM(p.taker_usd + p.maker_usd) DESC LIMIT ?3",
-        )?;
-        let it = st.query_map(params![d1, recheck_before, limit as i64], |r| r.get(0))?;
+    /// 从 d1 起出现过、还没查过钱包类型的地址(成交额大的在前);
+    /// 查出来是 none(没部署)的过了 recheck_none 再查, RPC 没答上来(error)的过了 recheck_error 再查
+    pub fn wallets_unchecked(&self, d1: &str, recheck_none: i64, recheck_error: i64, limit: usize) -> Result<Vec<String>> {
+        // CROSS JOIN: 先挑出这几天的轮次再按轮次找地址(不然 SQLite 会把整张 pos 扫一遍); 汇总好的日子直接读 wday
+        let src = day_rows("day >= ?1", "r.day >= ?1", "CROSS JOIN");
+        let sql = format!(
+            "SELECT x.wallet FROM ({src}) x GROUP BY x.wallet
+             HAVING NOT EXISTS (SELECT 1 FROM wallet_kinds k WHERE k.wallet = x.wallet
+                 AND ((k.kind <> 'none' AND k.kind <> 'error') OR (k.kind = 'none' AND k.checked_at >= ?2) OR (k.kind = 'error' AND k.checked_at >= ?4)))
+             ORDER BY SUM(x.volume) DESC LIMIT ?3"
+        );
+        let mut st = self.conn.prepare_cached(&sql)?;
+        let it = st.query_map(params![d1, recheck_none, limit as i64, recheck_error], |r| r.get(0))?;
         it.collect()
     }
 
@@ -760,5 +962,33 @@ mod tests {
         assert_eq!(s.wallet_by_name("ALICE").unwrap().as_deref(), Some("0xa"));
         let ov = s.overall(&day, &day).unwrap();
         assert_eq!(ov.len(), 2);
+    }
+
+    #[test]
+    fn rollup_matches_raw() {
+        let c = clock();
+        let s = Store::memory(&c).unwrap();
+        let ts = 1796613300;
+        s.upsert_rounds("btc-updown-5m", &[round(ts, Some((1.0, 0.0))), round(ts + 300, Some((0.0, 1.0))), round(ts + 7200, Some((1.0, 0.0)))], &c).unwrap();
+        let day = c.day_of(ts);
+        for (i, r) in s.pending("btc-updown-5m", &day).unwrap().iter().enumerate() {
+            let p = vec![pos(&r.slug, "0xa", 10.0, 6.0 + i as f64), pos(&r.slug, "0xb", 5.0, 1.0)];
+            s.save_round(&r.slug, r.pay().unwrap(), &p, 2, &HashMap::new(), &[1]).unwrap();
+        }
+        let raw = s.board("btc-updown-5m", &day, &day).unwrap();
+        s.mark_listed("btc-updown-5m", &day, ts, true).unwrap();
+        assert_eq!(s.rollups_missing(10).unwrap().len(), 1);
+        assert_eq!(s.build_rollup("btc-updown-5m", &day).unwrap(), 2);
+        assert!(s.rollups_missing(10).unwrap().is_empty());
+        let rolled = s.board("btc-updown-5m", &day, &day).unwrap();
+        assert_eq!(format!("{raw:?}"), format!("{rolled:?}"));
+        assert_eq!(rolled[0].active_hours, 2);
+        // 重新统计一轮: 汇总作废, 结果跟着变
+        let slug = format!("btc-updown-5m-{ts}");
+        s.save_round(&slug, (1.0, 0.0), &[pos(&slug, "0xc", 100.0, 1.0)], 1, &HashMap::new(), &[1]).unwrap();
+        assert_eq!(s.rollups_missing(10).unwrap().len(), 1);
+        let after = s.board("btc-updown-5m", &day, &day).unwrap();
+        assert_eq!(after[0].wallet, "0xc");
+        assert_eq!(s.wallets_unchecked(&day, 0, 0, 10).unwrap().len(), 3);
     }
 }

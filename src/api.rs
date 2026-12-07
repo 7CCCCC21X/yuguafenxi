@@ -140,12 +140,23 @@ impl Client {
                         .read_to_string()
                         .unwrap_or_default();
                     if status == 200 {
-                        return serde_json::from_str(&body)
-                            .map_err(|e| ApiError(format!("接口返回的不是 JSON ({e}): {url}")));
+                        match serde_json::from_str(&body) {
+                            Ok(v) => return Ok(v),
+                            // 偶尔会回一半(连接断了)或者回一个错误页: 等一下再试
+                            Err(e) => {
+                                last_err = format!("接口返回的不是 JSON ({e})");
+                                if attempt < 5 {
+                                    std::thread::sleep(delay);
+                                    delay = (delay * 2).min(Duration::from_secs(20));
+                                }
+                                continue;
+                            }
+                        }
                     }
                     last_err = format!("HTTP {status}: {}", body.chars().take(300).collect::<String>());
                     if status == 429 || status >= 500 {
-                        let wait = retry_after.map(|s| Duration::from_secs_f64(s.clamp(0.2, 60.0))).unwrap_or(delay);
+                        // Retry-After 可能是 nan / inf 这种怪值: 不认就按自己的退避
+                        let wait = retry_after.filter(|s| s.is_finite()).map(|s| Duration::from_secs_f64(s.clamp(0.2, 60.0))).unwrap_or(delay);
                         std::thread::sleep(wait);
                         delay = (delay * 2).min(Duration::from_secs(20));
                         continue;
@@ -189,7 +200,7 @@ impl Client {
             }
             offset += arr.len();
             if offset > 5000 {
-                break;
+                return Err(ApiError(format!("Gamma 列表超过 5000 条还没完, 只拿一部分会漏轮次: {url}")));
             }
         }
         out.sort_by_key(|r| r.start_ts);
@@ -222,7 +233,11 @@ impl Client {
     fn trades_raw(&self, query: &str, taker_only: bool) -> Result<Vec<Fill>> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
-        for _page in 0..5000 {
+        let mut bad = 0usize;
+        for page_no in 0..=MAX_PAGES {
+            if page_no == MAX_PAGES {
+                return Err(ApiError(format!("成交翻了 {MAX_PAGES} 页还没完, 只拿一部分盈亏会算错: {query}")));
+            }
             let url = match &cursor {
                 None => format!("{}/v2/trades?{query}&taker_only={taker_only}&filter_amount=0&limit=1000", self.data),
                 Some(c) => format!(
@@ -234,15 +249,24 @@ impl Client {
             let v = self.get_json(&url, false)?;
             let page: TradesPage = serde_json::from_value(v)
                 .map_err(|e| ApiError(format!("成交的格式和预期的不一样 ({e}): {url}")))?;
-            for t in page.data {
-                if let Some(f) = t.into_fill() {
-                    out.push(f);
+            // 一行一行解析: 某一行格式怪(比如字段是 null)只丢这一行, 不让整批失败
+            for row in page.data {
+                match serde_json::from_value::<RawTrade>(row) {
+                    Ok(t) => {
+                        if let Some(f) = t.into_fill() {
+                            out.push(f);
+                        }
+                    }
+                    Err(_) => bad += 1,
                 }
             }
             match page.pagination.and_then(|p| p.next_cursor).filter(|c| !c.is_empty()) {
                 Some(c) => cursor = Some(c),
                 None => break,
             }
+        }
+        if bad > 0 {
+            eprintln!("[接口] {query}: {bad} 行成交格式不对, 跳过了");
         }
         Ok(out)
     }
@@ -254,40 +278,62 @@ impl Default for Client {
     }
 }
 
+/// 成交最多翻几页(每页 1000 行)
+const MAX_PAGES: usize = 5000;
+
 #[derive(Deserialize)]
 struct TradesPage {
+    #[serde(default, deserialize_with = "nullable")]
+    data: Vec<Value>,
     #[serde(default)]
-    data: Vec<RawTrade>,
     pagination: Option<Pagination>,
+}
+
+/// null 当成默认值(`#[serde(default)]` 只管字段缺了, 不管字段是 null)
+fn nullable<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 #[derive(Deserialize)]
 struct Pagination {
+    #[serde(default)]
     next_cursor: Option<String>,
 }
 #[derive(Deserialize)]
 struct RawTrade {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     proxy_wallet: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     side: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     condition_id: String,
-    #[serde(default)]
+    #[serde(default = "no_outcome", deserialize_with = "nullable_outcome")]
     outcome_index: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     size: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     price: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     timestamp: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     transaction_hash: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     slug: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pseudonym: String,
+}
+
+/// 结果序号缺了 / 是 null: 当成不认识(不能默认成 0 = Up)
+fn no_outcome() -> i64 {
+    -1
+}
+fn nullable_outcome<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
+    Ok(Option::<i64>::deserialize(d)?.unwrap_or(-1))
 }
 
 impl RawTrade {
@@ -383,7 +429,9 @@ pub fn parse_event(ev: &Value) -> Option<Round> {
     let status = m.get("resolutionStatus").and_then(Value::as_str).unwrap_or("");
     let p: Vec<f64> = prices.iter().filter_map(|s| s.trim().parse().ok()).collect();
     let exact = p.len() == 2 && p.iter().all(|x| *x == 0.0 || *x == 1.0 || *x == 0.5) && (p[0] + p[1] - 1.0).abs() < 1e-9;
-    let pay = if exact && (status == "resolved" || closed) { Some((p[0], p[1])) } else { None };
+    // 只是 closed(还没正式 resolved)时价格停在 0.5/0.5 不一定是平局, 可能只是还没结算: 那时只认 0/1
+    let tie = exact && p[0] == 0.5;
+    let pay = if exact && (status == "resolved" || (closed && !tie)) { Some((p[0], p[1])) } else { None };
     let fees_enabled = m.get("feesEnabled").and_then(Value::as_bool).unwrap_or(false);
     let sched = m.get("feeSchedule");
     let (fee_rate, fee_exp) = if fees_enabled {
@@ -467,6 +515,27 @@ mod tests {
         let mut ev = event("[\"0.785\", \"0.215\"]", "active");
         ev["markets"][0]["closed"] = json!(false);
         assert_eq!(parse_event(&ev).unwrap().pay, None);
+    }
+
+    #[test]
+    fn half_half_needs_resolution() {
+        assert_eq!(parse_event(&event("[\"0.5\", \"0.5\"]", "")).unwrap().pay, None);
+        assert_eq!(parse_event(&event("[\"0.5\", \"0.5\"]", "resolved")).unwrap().pay, Some((0.5, 0.5)));
+        assert_eq!(parse_event(&event("[\"1\", \"0\"]", "")).unwrap().pay, Some((1.0, 0.0)));
+    }
+
+    #[test]
+    fn null_fields_do_not_break_a_page() {
+        let page: TradesPage = serde_json::from_value(json!({"data": [
+            {"proxy_wallet": "0xA", "side": "BUY", "condition_id": "0xC", "outcome_index": 0, "size": 2.0, "price": 0.5, "timestamp": 1, "transaction_hash": "0xT", "name": null, "pseudonym": null, "slug": null},
+            {"proxy_wallet": "0xB", "side": "SELL", "outcome_index": null, "size": 1.0},
+            {"proxy_wallet": 5}
+        ], "pagination": null})).unwrap();
+        let rows: Vec<Option<Fill>> = page.data.into_iter().map(|v| serde_json::from_value::<RawTrade>(v).ok().and_then(RawTrade::into_fill)).collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].as_ref().unwrap().wallet, "0xa");
+        assert!(rows[1].is_none()); // 不知道是哪一边
+        assert!(rows[2].is_none()); // 格式不对
     }
 
     #[test]

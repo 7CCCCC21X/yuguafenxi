@@ -55,7 +55,7 @@ fn agg_json(a: &Agg, names: &HashMap<String, String>, style: Option<&(&str, &str
 pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Result<Value> {
     let mut days = Vec::new();
     let (mut total, mut resolved, mut fetched, mut ended) = (0, 0, 0, 0);
-    let (mut last_fetched, mut last_resolved) = (0, 0);
+    let (mut last_fetched, mut last_resolved, mut fetch_at) = (0, 0, 0);
     for d in Clock::days_between(d1, d2) {
         let s = store.day_status(m.key, &d, now).map_err(e)?;
         total += s.total;
@@ -64,38 +64,44 @@ pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Resu
         ended += s.ended;
         last_fetched = last_fetched.max(s.last_fetched);
         last_resolved = last_resolved.max(s.last_resolved);
+        fetch_at = fetch_at.max(s.fetch_at);
         days.push(json!({"day": d, "total": s.total, "resolved": s.resolved, "fetched": s.fetched, "ended": s.ended, "listed": s.listed_at > 0, "complete": s.complete}));
     }
     // stamp: 这个市场这段日期的数据"指纹", 变了页面才需要重画(别的市场、别的日期在同步不算)
     Ok(json!({
         "total": total, "resolved": resolved, "fetched": fetched, "ended": ended, "days": days,
         "last_fetched": last_fetched, "last_resolved": last_resolved,
-        "stamp": format!("{total}.{resolved}.{fetched}.{last_fetched}"),
+        "stamp": format!("{total}.{resolved}.{fetched}.{last_fetched}.{fetch_at}"),
     }))
 }
 
 /// 所有市场这段日期的数据指纹(全部市场、观察列表"全部市场"用)
 pub fn stamp_all(store: &Store, d1: &str, d2: &str) -> Result<String> {
-    let (a, b, c, d) = store.span_stamp(d1, d2).map_err(e)?;
-    Ok(format!("{a}.{b}.{c}.{d}"))
+    let (a, b, c, d, f) = store.span_stamp(d1, d2).map_err(e)?;
+    Ok(format!("{a}.{b}.{c}.{d}.{f}"))
 }
 
-/// 排行榜
+/// 排行榜(命令行用; 看板那边会复用算好的合计, 见 board_json)
 pub fn board(store: &Store, m: &Market, d1: &str, d2: &str) -> Result<Value> {
     let rows = store.board(m.key, d1, d2).map_err(e)?;
     let names = store.all_names().map_err(e)?;
     let days = store.day_hours(m.key, d1, d2).map_err(e)?;
     let styles = crate::style::of_board(&rows, &days);
+    Ok(board_json(m, d1, d2, &rows, &styles, &names))
+}
+
+/// 排行榜 JSON(合计、交易类型、昵称都已经有了)
+pub fn board_json(m: &Market, d1: &str, d2: &str, rows: &[Agg], styles: &HashMap<String, (&'static str, &'static str)>, names: &HashMap<String, String>) -> Value {
     let volume: f64 = rows.iter().map(|a| a.taker).sum();
     let fees: f64 = rows.iter().map(|a| a.fee).sum();
     let winners = rows.iter().filter(|a| a.pnl > 0.0).count();
     let losers = rows.iter().filter(|a| a.pnl < 0.0).count();
     let gain: f64 = rows.iter().filter(|a| a.pnl > 0.0).map(|a| a.pnl).sum();
-    Ok(json!({
+    json!({
         "market": m.key,
         "from": d1,
         "to": d2,
-        "rows": rows.iter().map(|a| agg_json(a, &names, styles.get(&a.wallet))).collect::<Vec<_>>(),
+        "rows": rows.iter().map(|a| agg_json(a, names, styles.get(&a.wallet))).collect::<Vec<_>>(),
         "summary": {
             "addresses": rows.len(),
             "volume": r4(volume),
@@ -104,13 +110,11 @@ pub fn board(store: &Store, m: &Market, d1: &str, d2: &str) -> Result<Value> {
             "losers": losers,
             "gain": r4(gain),
         }
-    }))
+    })
 }
 
-/// 全部市场合起来
-pub fn overall(store: &Store, list: &[&'static Market], d1: &str, d2: &str, address: Option<&str>) -> Result<Value> {
-    let rows = store.overall(d1, d2).map_err(e)?;
-    let names = store.all_names().map_err(e)?;
+/// 全部市场合起来; rows 是 store.overall 的结果(看板会缓存它, 查某个地址时不用再扫一遍)
+pub fn overall(store: &Store, list: &[&'static Market], d1: &str, d2: &str, address: Option<&str>, rows: &[(String, Agg)], names: &HashMap<String, String>) -> Result<Value> {
     let wanted: HashMap<&str, usize> = list.iter().enumerate().map(|(i, m)| (m.key, i)).collect();
     #[derive(Default)]
     struct W {
@@ -125,7 +129,7 @@ pub fn overall(store: &Store, list: &[&'static Market], d1: &str, d2: &str, addr
     }
     let mut per: HashMap<String, W> = HashMap::new();
     let mut market_tot: HashMap<String, (usize, f64, f64)> = HashMap::new();
-    for (mk, a) in &rows {
+    for (mk, a) in rows {
         if !wanted.contains_key(mk.as_str()) {
             continue;
         }

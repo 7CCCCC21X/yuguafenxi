@@ -40,27 +40,35 @@
     return p.join('.');
   }
 
+  // 四舍五入后是不是 0("0"、"0.00"): 是 0 就不带正负号, 免得出现 +0、-0
+  function nonZero(s) { return /[1-9]/.test(s); }
+
   var fmt = PB.fmt = {
     // 金额: 1,234.56
     money: function (x, digits) {
       if (x == null || isNaN(x)) return '–';
       digits = digits == null ? 2 : digits;
       var s = group(x, digits);
-      return (x < 0 && Math.abs(x) >= Math.pow(10, -digits) / 2 ? '-' : '') + s;
+      return (x < 0 && nonZero(s) ? '-' : '') + s;
     },
     // 带正负号
     signed: function (x, digits) {
       if (x == null || isNaN(x)) return '–';
       var s = fmt.money(x, digits);
-      return x > 0 && s !== '0.00' ? '+' + s : s;
+      return x > 0 && nonZero(s) ? '+' + s : s;
     },
-    // 大数字缩写: 1.2 万
+    // 大数字缩写: 1.2 万。先按要显示的位数四舍五入, 再定单位: 9999.7 → 1.0 万(不是 10,000), 9999.96 万 → 1.00 亿
     compact: function (x) {
       if (x == null || isNaN(x)) return '–';
-      var a = Math.abs(x), sign = x < 0 ? '-' : '';
-      if (a >= 1e8) return sign + (a / 1e8).toFixed(2) + ' 亿';
-      if (a >= 1e4) return sign + (a / 1e4).toFixed(a >= 1e6 ? 0 : 1) + ' 万';
-      return sign + group(a, a >= 100 ? 0 : 2);
+      var a = Math.abs(x), body;
+      var r = +a.toFixed(a >= 100 ? 0 : 2);
+      if (r < 1e4) body = group(r, r >= 100 ? 0 : 2);
+      else {
+        var w = a / 1e4, dw = w >= 100 ? 0 : 1, rw = +w.toFixed(dw);
+        if (rw >= 100 && dw === 1) { dw = 0; rw = +w.toFixed(0); }
+        body = rw < 1e4 ? rw.toFixed(dw) + ' 万' : (a / 1e8).toFixed(2) + ' 亿';
+      }
+      return (x < 0 && nonZero(body) ? '-' : '') + body;
     },
     pct: function (a, b) {
       if (!b) return '–';
@@ -68,7 +76,8 @@
     },
     shares: function (x) {
       if (x == null || isNaN(x)) return '–';
-      return group(x, Math.abs(x) >= 100 ? 0 : 2).replace(/^/, x < 0 ? '-' : '');
+      var s = group(x, Math.abs(x) >= 100 ? 0 : 2);
+      return (x < 0 && nonZero(s) ? '-' : '') + s;
     },
     price: function (p) {
       if (p == null || isNaN(p)) return '–';
@@ -128,21 +137,34 @@
 
   // 钱包类型(链上查的, 见 chain.rs): 接口给带 wallet 的对象加了 wk, 记下来, 哪个页面画地址都能用
   PB.wk = {};
+  // 只往对象 / 对象数组里走: 逐笔成交那种"数组的数组"、数字数组整个跳过(大页面不用一个个元素看)
   function collectKinds(v, depth) {
     if (!v || typeof v !== 'object' || depth > 6) return;
-    if (Array.isArray(v)) { for (var i = 0; i < v.length; i++) collectKinds(v[i], depth + 1); return; }
+    if (Array.isArray(v)) {
+      var first = null;
+      for (var j = 0; j < v.length && first == null; j++) first = v[j];
+      if (!first || typeof first !== 'object' || Array.isArray(first)) return;
+      for (var i = 0; i < v.length; i++) collectKinds(v[i], depth + 1);
+      return;
+    }
     if (v.wk && typeof v.wallet === 'string') PB.wk[v.wallet] = v.wk;
     for (var k in v) if (v[k] && typeof v[k] === 'object') collectKinds(v[k], depth + 1);
   }
 
-  // 取数据
+  // 请求是被我们自己取消的(换页了): 不算出错, 不用提示
+  PB.aborted = function (e) { return !!e && e.name === 'AbortError'; };
+
+  // 取数据。opts.signal: 换页时取消还没回来的请求(app.js 每画一页给一个)
   PB.api = function (path, opts) {
     opts = opts || {};
-    var init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
-    if (opts.body !== undefined) { init.body = JSON.stringify(opts.body); init.headers['Content-Type'] = 'application/json'; }
+    var method = opts.method || 'GET';
+    var init = { method: method, headers: {}, credentials: 'same-origin' };
+    // 改东西的请求一律发 JSON(后台要求 Content-Type: application/json)
+    if (opts.body !== undefined || method !== 'GET') { init.body = JSON.stringify(opts.body === undefined ? {} : opts.body); init.headers['Content-Type'] = 'application/json'; }
+    if (opts.signal) init.signal = opts.signal;
     return fetch(path, init).then(function (r) {
       if (r.status === 401) { window.location.href = '/login'; throw new Error('需要登录'); }
-      return r.json().catch(function () { return { error: '接口返回的不是 JSON (HTTP ' + r.status + ')' }; }).then(function (j) {
+      return r.json().catch(function (e) { if (PB.aborted(e)) throw e; return { error: '接口返回的不是 JSON (HTTP ' + r.status + ')' }; }).then(function (j) {
         if (!r.ok || (j && j.error)) throw new Error((j && j.error) || ('HTTP ' + r.status));
         collectKinds(j, 0);
         return j;
