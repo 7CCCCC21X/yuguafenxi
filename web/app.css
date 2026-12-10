@@ -156,6 +156,12 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .tbl th { text-align: left; font-weight: 600; color: var(--text-2); font-size: 12.5px; padding: 7px 10px; border-bottom: 1px solid var(--border-strong); white-space: nowrap; position: sticky; top: 0; background: var(--surface); }
 .tbl th.sortable { cursor: pointer; user-select: none; }
 .tbl th.sortable:hover { color: var(--text); }
+/* 表格上面的"排序"下拉框: 只在窄屏(表头收起了几列, 点不到)上出现 */
+.sortbar { display: none; }
+@media (max-width: 900px) {
+  .sortbar { display: flex; justify-content: flex-end; margin: 0 0 8px; }
+  .sortbar label { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); }
+}
 .tbl td { padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 .tbl .num { text-align: right; white-space: nowrap; }
 .tbl tr.click { cursor: pointer; }
@@ -288,7 +294,7 @@ svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
   .nav a { padding: 7px 10px; flex-shrink: 0; }
   .wname { max-width: 8em; }
   .pmeta { display: block; width: 100%; }
-  .tbl th, .tbl td { padding: 6px 6px; }
+  .tbl th, .tbl td { padding: 6px 5px; }
   .whosum { display: block; white-space: normal; }
   .chip { font-size: 11px; }
 }

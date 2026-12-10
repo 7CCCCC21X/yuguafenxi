@@ -278,6 +278,14 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
         eprintln!("同步完了(这次拉了 {n} 轮)");
     }
     let store = engine.open_store()?;
+    // 老缓存升级后盘前成交额还没补算完的(看板在后台慢慢算): 这里先算完再出结果
+    loop {
+        let (did, left) = store.backfill_pre_volume(sync::PRE_BATCH).map_err(|e| e.to_string())?;
+        if did == 0 || left == 0 {
+            break;
+        }
+        eprintln!("补算盘前成交额: 还剩 {left} 轮 ……");
+    }
     let v = report::board(&store, m, &first, &end)?;
     let prog = report::progress(&store, m, &first, &end, Clock::now())?;
     let rows = v["rows"].as_array().cloned().unwrap_or_default();
@@ -289,25 +297,31 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
         engine.clock.name
     );
     println!(
-        "已结算并统计 {} 轮 / 共 {} 轮;  {} 个地址, 成交额 {} USDC, 估算手续费 {}",
-        prog["fetched"], prog["total"], rows.len(), money(v["summary"]["volume"].as_f64().unwrap_or(0.0)), money(v["summary"]["fees"].as_f64().unwrap_or(0.0))
+        "已结算并统计 {} 轮 / 共 {} 轮;  {} 个地址, 成交额 {} USDC(其中盘前 {}), 估算手续费 {}",
+        prog["fetched"],
+        prog["total"],
+        rows.len(),
+        money(v["summary"]["volume"].as_f64().unwrap_or(0.0)),
+        money(v["summary"]["pre_volume"].as_f64().unwrap_or(0.0)),
+        money(v["summary"]["fees"].as_f64().unwrap_or(0.0))
     );
     let print = |i: usize, r: &serde_json::Value| {
         let rounds = r["rounds"].as_i64().unwrap_or(0);
         let wins = r["wins"].as_i64().unwrap_or(0);
         let name = r["name"].as_str().unwrap_or("");
         println!(
-            "{:>5}  {:<42}  {:>14}  {:>14}  {:>5}  {:>6}  {}",
+            "{:>5}  {:<42}  {:>14}  {:>14}  {:>12}  {:>5}  {:>6}  {}",
             i + 1,
             r["wallet"].as_str().unwrap_or(""),
             money(r["pnl"].as_f64().unwrap_or(0.0)),
             money(r["volume"].as_f64().unwrap_or(0.0)),
+            money(r["pre_volume"].as_f64().unwrap_or(0.0)),
             rounds,
             if rounds > 0 { format!("{:.0}%", wins as f64 * 100.0 / rounds as f64) } else { "-".into() },
             name.chars().take(20).collect::<String>()
         );
     };
-    println!("\n{:>5}  {:<42}  {:>14}  {:>14}  {:>5}  {:>6}  昵称", "名次", "地址", "盈亏", "成交额", "轮数", "胜率");
+    println!("\n{:>5}  {:<42}  {:>14}  {:>14}  {:>12}  {:>5}  {:>6}  昵称", "名次", "地址", "盈亏", "成交额", "盘前成交额", "轮数", "胜率");
     for (i, r) in rows.iter().enumerate().take(a.top) {
         print(i, r);
     }
@@ -319,10 +333,10 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
         }
     }
     if let Some(path) = a.csv {
-        let mut out = String::from("\u{feff}名次,地址,昵称,盈亏,成交额,轮数,赚钱的轮数,估算手续费,挂单成交额,吃单成交额\n");
+        let mut out = String::from("\u{feff}名次,地址,昵称,盈亏,成交额,轮数,赚钱的轮数,估算手续费,挂单成交额,吃单成交额,盘前成交额\n");
         for (i, r) in rows.iter().enumerate() {
             out.push_str(&format!(
-                "{},{},{},{:.4},{:.2},{},{},{:.4},{:.2},{:.2}\n",
+                "{},{},{},{:.4},{:.2},{},{},{:.4},{:.2},{:.2},{:.2}\n",
                 i + 1,
                 web::csv_cell(r["wallet"].as_str().unwrap_or("")),
                 web::csv_cell(r["name"].as_str().unwrap_or("")),
@@ -332,7 +346,8 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
                 r["wins"],
                 r["fee"].as_f64().unwrap_or(0.0),
                 r["maker"].as_f64().unwrap_or(0.0),
-                r["taker"].as_f64().unwrap_or(0.0)
+                r["taker"].as_f64().unwrap_or(0.0),
+                r["pre_volume"].as_f64().unwrap_or(0.0)
             ));
         }
         std::fs::write(&path, out).map_err(|e| format!("写不了 {}: {e}", path.display()))?;
@@ -366,9 +381,9 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
                 }
             }
         }
-        // (日期 → (盈亏, 成交额, 轮数, 赚的轮数, 手续费)), 还有每个市场的
-        let mut daily: BTreeMap<String, (f64, f64, i64, i64, f64)> = BTreeMap::new();
-        let mut per_market: BTreeMap<&str, (f64, f64, i64, i64)> = BTreeMap::new();
+        // (日期 → (盈亏, 成交额, 轮数, 赚的轮数, 手续费, 盘前成交额)), 还有每个市场的
+        let mut daily: BTreeMap<String, (f64, f64, i64, i64, f64, f64)> = BTreeMap::new();
+        let mut per_market: BTreeMap<&str, (f64, f64, i64, i64, f64)> = BTreeMap::new();
         let mut open = 0;
         // 这些轮次的结算结果: 每个 (市场, 日期) 向 Gamma 列一次(比一轮一轮问快得多)
         let mut need: BTreeMap<(&'static str, String), ()> = BTreeMap::new();
@@ -414,22 +429,37 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             let p: f64 = pos.iter().map(|x| x.pnl(pay)).sum();
             let v: f64 = pos.iter().map(|x| x.volume()).sum();
             let fee: f64 = pos.iter().map(|x| x.fee).sum();
+            let pre: f64 = pos.iter().map(|x| x.pre_volume()).sum();
             let d = daily.entry(r.day.clone()).or_default();
             d.0 += p;
             d.1 += v;
             d.2 += 1;
             d.3 += (p > 0.0) as i64;
             d.4 += fee;
+            d.5 += pre;
             let mk = markets::find(&r.market).map(|m| m.label).unwrap_or("");
             let pm = per_market.entry(mk).or_default();
             pm.0 += p;
             pm.1 += v;
             pm.2 += 1;
             pm.3 += (p > 0.0) as i64;
+            pm.4 += pre;
         }
         println!("\n地址 {addr}  {first} ~ {end}  (时区 {})", clock.name);
-        println!("{:<10}  {:>14}  {:>14}  {:>6}  {:>6}  {:>10}", "日期", "盈亏", "成交额", "轮数", "胜率", "估算手续费");
-        let mut tot = (0.0, 0.0, 0, 0, 0.0);
+        println!("{:<10}  {:>14}  {:>14}  {:>12}  {:>6}  {:>6}  {:>10}", "日期", "盈亏", "成交额", "盘前成交额", "轮数", "胜率", "估算手续费");
+        let mut tot = (0.0, 0.0, 0, 0, 0.0, 0.0);
+        let line = |d: &str, x: &(f64, f64, i64, i64, f64, f64)| {
+            println!(
+                "{:<10}  {:>14}  {:>14}  {:>12}  {:>6}  {:>6}  {:>10}",
+                d,
+                money(x.0),
+                money(x.1),
+                money(x.5),
+                x.2,
+                if x.2 > 0 { format!("{:.0}%", x.3 as f64 * 100.0 / x.2 as f64) } else { "-".into() },
+                money(x.4)
+            );
+        };
         for d in Clock::days_between(&first, &end) {
             let x = daily.get(&d).cloned().unwrap_or_default();
             tot.0 += x.0;
@@ -437,31 +467,16 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             tot.2 += x.2;
             tot.3 += x.3;
             tot.4 += x.4;
-            println!(
-                "{:<10}  {:>14}  {:>14}  {:>6}  {:>6}  {:>10}",
-                d,
-                money(x.0),
-                money(x.1),
-                x.2,
-                if x.2 > 0 { format!("{:.0}%", x.3 as f64 * 100.0 / x.2 as f64) } else { "-".into() },
-                money(x.4)
-            );
+            tot.5 += x.5;
+            line(&d, &x);
         }
-        println!(
-            "{:<10}  {:>14}  {:>14}  {:>6}  {:>6}  {:>10}",
-            "合计",
-            money(tot.0),
-            money(tot.1),
-            tot.2,
-            if tot.2 > 0 { format!("{:.0}%", tot.3 as f64 * 100.0 / tot.2 as f64) } else { "-".into() },
-            money(tot.4)
-        );
+        line("合计", &tot);
         if !per_market.is_empty() {
             println!("\n各市场:");
             let mut v: Vec<_> = per_market.into_iter().collect();
             v.sort_by(|a, b| b.1 .0.abs().partial_cmp(&a.1 .0.abs()).unwrap_or(std::cmp::Ordering::Equal));
             for (m, x) in v {
-                println!("  {:<12} 盈亏 {:>12}  成交额 {:>12}  {} 轮", m, money(x.0), money(x.1), x.2);
+                println!("  {:<12} 盈亏 {:>12}  成交额 {:>12}  盘前 {:>10}  {} 轮", m, money(x.0), money(x.1), money(x.4), x.2);
             }
         }
         if open > 0 {

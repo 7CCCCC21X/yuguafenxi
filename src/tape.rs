@@ -167,6 +167,11 @@ impl Reader<'_> {
     }
 }
 
+/// 是不是这个版本写的(第一个字节是版本号): 解不出来时分清"数据坏了"和"更新的版本写的、这个版本不认识"
+pub fn is_current(b: &[u8]) -> bool {
+    b.first() == Some(&VERSION)
+}
+
 /// 解码; 数据坏了返回 None
 pub fn decode(b: &[u8], start_ts: i64) -> Option<Tape> {
     let mut r = Reader { b, at: 0 };

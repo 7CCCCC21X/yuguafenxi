@@ -37,6 +37,8 @@ const KIND_SCAN: usize = 500;
 const EXTRA_TTL: i64 = 1800;
 /// 连接池里最多留几个连接
 const POOL_MAX: usize = 16;
+/// 老缓存升级后补算盘前成交额: 一个事务补几轮(一轮几千条逐笔成交, 一批零点几秒)
+pub const PRE_BATCH: usize = 300;
 
 /// 锁坏了(拿着锁的线程 panic 了)也接着用: 里面的数据都是能重算的缓存
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -302,7 +304,7 @@ impl Engine {
         }
     }
 
-    /// 维护缓存(单独一个线程; 只看缓存时也跑): 统计完的日子按天汇总、空闲时把 WAL 写回主库、每小时整理一次
+    /// 维护缓存(单独一个线程; 只看缓存时也跑): 统计完的日子按天汇总、老缓存升级后补算盘前成交额、空闲时把 WAL 写回主库、每小时整理一次
     pub fn maintain_forever(self: Arc<Self>) {
         let mut last_hourly = 0i64;
         let mut last_ckpt = 0i64;
@@ -315,6 +317,12 @@ impl Engine {
                     st.build_rollup(&m, &d).map_err(|e| format!("汇总 {m} {d} 失败: {e}"))?;
                     built += 1;
                 }
+                // 老缓存升级: 盘前成交额在这里分批补算(一批一个短事务, 不长时间占着写锁)
+                let (did, left) = st.backfill_pre_volume(PRE_BATCH).map_err(|e| format!("补算盘前成交额失败: {e}"))?;
+                if did > 0 && left == 0 {
+                    eprintln!("缓存升级: 盘前成交额补算完了");
+                }
+                built += (left > 0) as usize;
                 let idle = !lock(&self.status).busy;
                 if idle && now - last_ckpt >= 60 {
                     last_ckpt = now;

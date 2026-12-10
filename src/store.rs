@@ -2,7 +2,7 @@
 //!
 //! 只缓存已经结算、成交已经拉完的轮次; 排行榜、地址页都是在这上面按天汇总出来的。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::api::Round;
 use crate::clock::Clock;
 use crate::pnl::Pos;
+use crate::tape::Tape;
 
 pub type Result<T> = rusqlite::Result<T>;
 
@@ -50,6 +51,7 @@ CREATE TABLE IF NOT EXISTS pos (
     fills INTEGER NOT NULL, first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL,
     pnl REAL NOT NULL,
     buy_pre REAL NOT NULL DEFAULT 0, buy_late REAL NOT NULL DEFAULT 0,
+    taker_pre REAL NOT NULL DEFAULT 0, maker_pre REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (slug, wallet)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pos_wallet ON pos (wallet);
@@ -73,11 +75,14 @@ CREATE TABLE IF NOT EXISTS wday (
     buy REAL NOT NULL, sell REAL NOT NULL, buy_sh REAL NOT NULL, buy_pre REAL NOT NULL, buy_late REAL NOT NULL,
     both_rounds INTEGER NOT NULL, sold_rounds INTEGER NOT NULL, pair_rounds INTEGER NOT NULL, pair_low INTEGER NOT NULL,
     taker_rounds INTEGER NOT NULL, hours INTEGER NOT NULL,
+    taker_pre REAL NOT NULL DEFAULT 0, maker_pre REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (market, day, wallet)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS wday_wallet ON wday (wallet);
 CREATE INDEX IF NOT EXISTS wday_day ON wday (day);
 CREATE TABLE IF NOT EXISTS rollups (market TEXT NOT NULL, day TEXT NOT NULL, built_at INTEGER NOT NULL, PRIMARY KEY (market, day)) WITHOUT ROWID;
+-- 老缓存升级时还要从逐笔成交补算盘前成交额的轮次(后台分批做, 做完就空了; 见 backfill_pre_volume)
+CREATE TABLE IF NOT EXISTS pre_todo (slug TEXT PRIMARY KEY) WITHOUT ROWID;
 "#;
 
 /// 每个连接都要设的(连接会复用, 只在打开时设一次)
@@ -151,8 +156,18 @@ pub struct Agg {
     pub taker_rounds: i64,
     /// 有成交的钟点数(按开盘时刻)
     pub active_hours: i64,
+    /// 开盘前成交的金额: 吃单的、挂单的(盘前成交额)
+    pub taker_pre: f64,
+    pub maker_pre: f64,
     /// 有成交的日子(逗号隔开)
     pub days: String,
+}
+
+impl Agg {
+    /// 盘前成交额(和 volume 同一个口径: 挂单 + 吃单)
+    pub fn pre_volume(&self) -> f64 {
+        self.taker_pre + self.maker_pre
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -168,6 +183,25 @@ pub struct DayStatus {
     pub last_resolved: i64,
     /// 最近一次统计(或补抓)的时间
     pub fetch_at: i64,
+}
+
+/// 统计过、存着逐笔成交的一轮(缓存升级时一轮一轮地重算用)
+struct TapeRound {
+    slug: String,
+    condition_id: String,
+    start_ts: i64,
+    end_ts: i64,
+}
+
+/// 一个市场某一天里一轮的统计(轮次复盘用)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RoundStat {
+    /// 赚得最多 / 亏得最多的地址和盈亏
+    pub best: (String, f64),
+    pub worst: (String, f64),
+    /// 成交额(按吃单那一边算, 每笔撮合只算一次)和其中开盘前成交的
+    pub taker: f64,
+    pub taker_pre: f64,
 }
 
 /// 一轮统计好了要存的东西
@@ -206,7 +240,7 @@ fn round_from(row: &rusqlite::Row<'_>, at: usize) -> Result<RoundRow> {
     })
 }
 
-const POS_COLS: &str = "p.slug, p.wallet, p.up_buy_sh, p.up_buy_usd, p.up_sell_sh, p.up_sell_usd, p.dn_buy_sh, p.dn_buy_usd, p.dn_sell_sh, p.dn_sell_usd, p.taker_usd, p.maker_usd, p.fee, p.fills, p.first_ts, p.last_ts, p.pnl, p.buy_pre, p.buy_late";
+const POS_COLS: &str = "p.slug, p.wallet, p.up_buy_sh, p.up_buy_usd, p.up_sell_sh, p.up_sell_usd, p.dn_buy_sh, p.dn_buy_usd, p.dn_sell_sh, p.dn_sell_usd, p.taker_usd, p.maker_usd, p.fee, p.fills, p.first_ts, p.last_ts, p.pnl, p.buy_pre, p.buy_late, p.taker_pre, p.maker_pre";
 
 fn pos_from(row: &rusqlite::Row<'_>, at: usize) -> Result<(Pos, f64)> {
     Ok((
@@ -225,13 +259,15 @@ fn pos_from(row: &rusqlite::Row<'_>, at: usize) -> Result<(Pos, f64)> {
             last_ts: row.get(at + 15)?,
             buy_pre: row.get(at + 17)?,
             buy_late: row.get(at + 18)?,
+            taker_pre: row.get(at + 19)?,
+            maker_pre: row.get(at + 20)?,
         },
         row.get(at + 16)?,
     ))
 }
 
 /// wday 表里一天的合计列(和下面 DAY_AGG 一一对应)
-const DAY_COLS: &str = "pnl, volume, rounds, wins, fee, maker, taker, first_ts, last_ts, buy, sell, buy_sh, buy_pre, buy_late, both_rounds, sold_rounds, pair_rounds, pair_low, taker_rounds, hours";
+const DAY_COLS: &str = "pnl, volume, rounds, wins, fee, maker, taker, first_ts, last_ts, buy, sell, buy_sh, buy_pre, buy_late, both_rounds, sold_rounds, pair_rounds, pair_low, taker_rounds, hours, taker_pre, maker_pre";
 
 /// 从 pos 算一个地址一天的合计
 const DAY_AGG: &str = "SUM(p.pnl), SUM(p.taker_usd + p.maker_usd), COUNT(*), SUM(p.pnl > 0), SUM(p.fee), SUM(p.maker_usd), SUM(p.taker_usd), MIN(p.first_ts), MAX(p.last_ts),
@@ -241,12 +277,27 @@ const DAY_AGG: &str = "SUM(p.pnl), SUM(p.taker_usd + p.maker_usd), COUNT(*), SUM
     SUM(p.up_buy_sh > 0 AND p.dn_buy_sh > 0),
     SUM(p.up_buy_sh > 0 AND p.dn_buy_sh > 0 AND p.up_buy_usd / p.up_buy_sh + p.dn_buy_usd / p.dn_buy_sh < 0.97),
     SUM(p.taker_usd > 0.000003), -- 一轮里主动吃单额只有百万分之几(浮点误差)的不算吃过单
-    COUNT(DISTINCT r.start_ts / 3600)";
+    COUNT(DISTINCT r.start_ts / 3600),
+    SUM(p.taker_pre), SUM(p.maker_pre)";
 
 /// 把每天的合计再加起来(钟点数: 每个钟点只属于一天, 各天加起来就是一共几个钟点; 半点时区会多算一点点)
 const AGG_SELECT: &str = "SUM(pnl), SUM(volume), SUM(rounds), SUM(wins), SUM(fee), SUM(maker), SUM(taker), MIN(first_ts), MAX(last_ts),
     SUM(buy), SUM(sell), SUM(buy_sh), SUM(buy_pre), SUM(buy_late), SUM(both_rounds), SUM(sold_rounds), SUM(pair_rounds), SUM(pair_low),
-    SUM(taker_rounds), SUM(hours), GROUP_CONCAT(day)";
+    SUM(taker_rounds), SUM(hours), SUM(taker_pre), SUM(maker_pre), GROUP_CONCAT(day)";
+
+/// 一轮里每个地址开盘前成交的金额: 地址序号(`Tape::wallets`) → (吃单, 挂单); 和 pnl::aggregate 同一条: 成交时间早于开盘
+fn pre_of(t: &Tape, start_ts: i64) -> HashMap<u32, (f64, f64)> {
+    let mut pre: HashMap<u32, (f64, f64)> = HashMap::new();
+    for f in t.fills.iter().filter(|f| f.ts < start_ts) {
+        let e = pre.entry(f.wallet).or_default();
+        if f.taker {
+            e.0 += f.size * f.price;
+        } else {
+            e.1 += f.size * f.price;
+        }
+    }
+    pre
+}
 
 /// 每个 (市场, 日期, 地址) 一行: 汇总好的日子读 wday, 没汇总的(今天、还在统计的)现从 pos 算
 fn day_rows(wday_where: &str, pos_where: &str, join: &str) -> String {
@@ -282,7 +333,9 @@ fn agg_from(row: &rusqlite::Row<'_>, wallet_at: usize, at: usize) -> Result<Agg>
         pair_low: row.get(at + 17)?,
         taker_rounds: row.get(at + 18)?,
         active_hours: row.get(at + 19)?,
-        days: row.get::<_, Option<String>>(at + 20)?.unwrap_or_default(),
+        taker_pre: row.get(at + 20)?,
+        maker_pre: row.get(at + 21)?,
+        days: row.get::<_, Option<String>>(at + 22)?.unwrap_or_default(),
     })
 }
 
@@ -353,7 +406,68 @@ impl Store {
 
     fn migrate(&self) -> Result<()> {
         self.migrate_tapes()?;
-        self.migrate_phases()
+        // 老版本的持仓表没有"开盘前 / 最后两段买入"两列: 加上, 再用存下来的逐笔成交算出来(没有逐笔成交的轮次等后台重拉)
+        let n = self.upgrade("phases", || {
+            self.add_columns("pos", &["buy_pre", "buy_late"])?;
+            self.rebuild_phases()
+        })?;
+        if n > 0 {
+            eprintln!("缓存升级: 用存下来的逐笔成交补算了 {n} 轮的买入时段");
+        }
+        // 老版本没有"盘前成交额"两列(pos、wday): 加上(很快); 统计过、存着逐笔成交的轮次记进 pre_todo,
+        // 由后台分批补算(backfill_pre_volume, 一批一个短事务), 缓存再大也不耽误启动
+        let n = self.upgrade("pre_volume", || {
+            self.add_columns("pos", &["taker_pre", "maker_pre"])?;
+            self.add_columns("wday", &["taker_pre", "maker_pre"])?;
+            self.conn.execute("INSERT OR IGNORE INTO pre_todo (slug) SELECT r.slug FROM rounds r WHERE r.fetched = 1 AND EXISTS (SELECT 1 FROM tapes t WHERE t.slug = r.slug)", [])
+        })?;
+        if n > 0 {
+            eprintln!("缓存升级: 有 {n} 轮的盘前成交额要用存下来的逐笔成交补算(看板在后台分批算, 算完之前以前的日子盘前成交额偏小)");
+        }
+        Ok(())
+    }
+
+    /// 缓存升级: meta 里还没有 key 才做, 做完记下 key(同一个事务); 拿到写锁再看一次, 好几个连接同时打开时只做一遍
+    fn upgrade(&self, key: &str, f: impl FnOnce() -> Result<usize>) -> Result<usize> {
+        if self.meta(key)?.is_some() {
+            return Ok(0);
+        }
+        self.immediate(|| {
+            if self.meta(key)?.is_some() {
+                return Ok(0);
+            }
+            let n = f()?;
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')", params![key])?;
+            Ok(n)
+        })
+    }
+
+    /// 表里没有的列加上(都是 REAL NOT NULL DEFAULT 0; 表名、列名只来自代码里写死的)
+    fn add_columns(&self, table: &str, cols: &[&str]) -> Result<()> {
+        for c in cols {
+            let has: i64 = self.conn.query_row("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2", params![table, c], |r| r.get(0))?;
+            if has == 0 {
+                self.conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {c} REAL NOT NULL DEFAULT 0"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 一轮一轮地读统计过的轮次存下来的逐笔成交, 交给 f(在调用方的事务里)。
+    /// 不把全部逐笔成交一次读进内存(一个月的缓存有好几百 MB); 解不出来的跳过。返回处理了几轮
+    fn each_tape(&self, mut f: impl FnMut(&TapeRound, &Tape) -> Result<()>) -> Result<usize> {
+        let mut st = self.conn.prepare(
+            "SELECT r.slug, r.condition_id, r.start_ts, r.end_ts, t.data FROM rounds r JOIN tapes t ON t.slug = r.slug WHERE r.fetched = 1",
+        )?;
+        let mut rows = st.query([])?;
+        let mut n = 0;
+        while let Some(row) = rows.next()? {
+            let r = TapeRound { slug: row.get(0)?, condition_id: row.get(1)?, start_ts: row.get(2)?, end_ts: row.get(3)? };
+            let Some(t) = row.get_ref(4)?.as_blob().ok().and_then(|b| crate::tape::decode(b, r.start_ts)) else { continue };
+            f(&r, &t)?;
+            n += 1;
+        }
+        Ok(n)
     }
 
     fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -371,64 +485,93 @@ impl Store {
         tx.commit()
     }
 
-    /// 老版本的持仓表没有"开盘前 / 最后两段买入"两列: 加上, 再用存下来的逐笔成交算出来(没有逐笔成交的轮次等后台重拉)
-    fn migrate_phases(&self) -> Result<()> {
-        if self.meta("phases")?.is_some() {
-            return Ok(());
-        }
-        // 拿到写锁再看一次: 好几个连接同时打开时只算一遍
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let run = || -> Result<usize> {
-            if self.meta("phases")?.is_some() {
-                return Ok(0);
-            }
-            let has: bool = self.conn.query_row("SELECT COUNT(*) FROM pragma_table_info('pos') WHERE name = 'buy_pre'", [], |r| r.get::<_, i64>(0))? > 0;
-            if !has {
-                self.conn.execute_batch("ALTER TABLE pos ADD COLUMN buy_pre REAL NOT NULL DEFAULT 0; ALTER TABLE pos ADD COLUMN buy_late REAL NOT NULL DEFAULT 0;")?;
-            }
-            let n = self.rebuild_phases()?;
-            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('phases', '1')", [])?;
-            Ok(n)
-        };
-        match run() {
-            Ok(n) => {
-                self.conn.execute_batch("COMMIT")?;
-                if n > 0 {
-                    eprintln!("缓存升级: 用存下来的逐笔成交补算了 {n} 轮的买入时段");
-                }
-                Ok(())
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(err)
-            }
-        }
-    }
-
     /// 用存下来的逐笔成交重算每一轮每个地址的"开盘前 / 最后两段买入"(在调用方的事务里)
     fn rebuild_phases(&self) -> Result<usize> {
-        let rows: Vec<(String, String, i64, i64, Vec<u8>)> = {
-            let mut st = self.conn.prepare(
-                "SELECT r.slug, r.condition_id, r.start_ts, r.end_ts, t.data FROM rounds r JOIN tapes t ON t.slug = r.slug WHERE r.fetched = 1",
-            )?;
-            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
-            it.collect::<Result<_>>()?
-        };
         let mut up = self.conn.prepare("UPDATE pos SET buy_pre = ?3, buy_late = ?4 WHERE slug = ?1 AND wallet = ?2")?;
-        let mut n = 0;
-        for (slug, cond, start, end, data) in rows {
-            let Some(t) = crate::tape::decode(&data, start) else { continue };
-            let fills = t.to_fills(&slug, &cond);
+        self.each_tape(|r, t| {
+            let fills = t.to_fills(&r.slug, &r.condition_id);
             let mut infos = HashMap::new();
-            infos.insert(cond.clone(), crate::pnl::RoundInfo { slug: slug.clone(), fee_rate: 0.0, fee_exp: 1.0, start_ts: start, end_ts: end });
+            infos.insert(r.condition_id.clone(), crate::pnl::RoundInfo { slug: r.slug.clone(), fee_rate: 0.0, fee_exp: 1.0, start_ts: r.start_ts, end_ts: r.end_ts });
             for p in crate::pnl::aggregate(&fills, &infos) {
                 if p.buy_pre != 0.0 || p.buy_late != 0.0 {
-                    up.execute(params![slug, p.wallet, p.buy_pre, p.buy_late])?;
+                    up.execute(params![r.slug, p.wallet, p.buy_pre, p.buy_late])?;
                 }
             }
-            n += 1;
+            Ok(())
+        })
+    }
+
+    /// 后台补算盘前成交额(老缓存升级时记进 pre_todo 的轮次), 一次最多 limit 轮、一个短事务: 每一轮从存下来的逐笔成交
+    /// 算出每个地址开盘前成交的金额写进 pos(和 pnl::aggregate 同一条: 成交时间早于开盘); 涉及的日子已经汇总好的, wday 这两列按 pos 重算
+    /// (只改这两列, 汇总不用重建; 是重算不是累加, 同一轮补算两次也不会算重)。
+    /// 逐笔成交坏了(这个版本写的却解不出来)的轮次: 删掉坏的逐笔成交, 这一天标成没统计完, 后台同步会把这一轮的成交重新拉一遍,
+    /// 盘前成交额、对手方都跟着补上(只看缓存、不联网时先是 0)。返回 (这次处理了几轮, 还剩几轮)
+    pub fn backfill_pre_volume(&self, limit: usize) -> Result<(usize, usize)> {
+        // 平常没有要补算的: 不拿写锁(后台每隔几秒来看一次)
+        let any: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM pre_todo)", [], |r| r.get(0))?;
+        if !any {
+            return Ok((0, 0));
         }
-        Ok(n)
+        self.immediate(|| {
+            let slugs: Vec<String> = {
+                let mut st = self.conn.prepare_cached("SELECT slug FROM pre_todo ORDER BY slug LIMIT ?1")?;
+                let it = st.query_map(params![limit as i64], |r| r.get(0))?;
+                it.collect::<Result<_>>()?
+            };
+            if slugs.is_empty() {
+                return Ok((0, 0));
+            }
+            let mut get = self.conn.prepare_cached(
+                "SELECT r.market, r.day, r.start_ts, t.data FROM rounds r JOIN tapes t ON t.slug = r.slug WHERE r.slug = ?1 AND r.fetched = 1",
+            )?;
+            let mut clear = self.conn.prepare_cached("UPDATE pos SET taker_pre = 0, maker_pre = 0 WHERE slug = ?1 AND (taker_pre <> 0 OR maker_pre <> 0)")?;
+            let mut up = self.conn.prepare_cached("UPDATE pos SET taker_pre = ?3, maker_pre = ?4 WHERE slug = ?1 AND wallet = ?2")?;
+            let mut done = self.conn.prepare_cached("DELETE FROM pre_todo WHERE slug = ?1")?;
+            let mut drop_tape = self.conn.prepare_cached("DELETE FROM tapes WHERE slug = ?1")?;
+            let mut reopen = self.conn.prepare_cached("UPDATE days SET complete = 0 WHERE market = ?1 AND day = ?2")?;
+            let mut days: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut broken = 0;
+            for slug in &slugs {
+                let row = get
+                    .query_row(params![slug], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?)))
+                    .optional()?;
+                // 删掉了的轮次(或者在等重新统计的)直接出队: 重新统计时会算上
+                if let Some((market, day, start, data)) = row {
+                    match crate::tape::decode(&data, start) {
+                        Some(t) => {
+                            clear.execute(params![slug])?;
+                            for (w, (taker, maker)) in pre_of(&t, start) {
+                                up.execute(params![slug, t.wallets[w as usize], taker, maker])?;
+                            }
+                            days.insert((market, day));
+                        }
+                        // 数据坏了: 删掉, 让后台重新拉这一轮(和老版本缓存补拉逐笔成交是同一条路)
+                        None if crate::tape::is_current(&data) => {
+                            drop_tape.execute(params![slug])?;
+                            reopen.execute(params![market, day])?;
+                            broken += 1;
+                        }
+                        // 更新的版本写的: 这个版本不认识, 不动它
+                        None => {}
+                    }
+                }
+                done.execute(params![slug])?;
+            }
+            if broken > 0 {
+                eprintln!("[缓存] 有 {broken} 轮存下来的逐笔成交解不出来(数据坏了), 删掉了; 联网同步时会重新拉这几轮的成交, 盘前成交额、对手方到时一起补上");
+            }
+            let mut fix = self.conn.prepare_cached(
+                "UPDATE wday SET taker_pre = s.tp, maker_pre = s.mp
+                 FROM (SELECT p.wallet AS wallet, SUM(p.taker_pre) AS tp, SUM(p.maker_pre) AS mp FROM rounds r CROSS JOIN pos p ON p.slug = r.slug
+                       WHERE r.market = ?1 AND r.day = ?2 AND r.fetched = 1 GROUP BY p.wallet) AS s
+                 WHERE wday.market = ?1 AND wday.day = ?2 AND wday.wallet = s.wallet",
+            )?;
+            for (m, d) in &days {
+                fix.execute(params![m, d])?;
+            }
+            let left: i64 = self.conn.query_row("SELECT COUNT(*) FROM pre_todo", [], |r| r.get(0))?;
+            Ok((slugs.len(), left as usize))
+        })
     }
 
     /// 换了时区: 每一轮算在哪一天要重新算
@@ -607,13 +750,15 @@ impl Store {
             let mut unroll = tx.prepare_cached("DELETE FROM rollups WHERE (market, day) IN (SELECT market, day FROM rounds WHERE slug = ?1)")?;
             let mut unroll_rows = tx.prepare_cached("DELETE FROM wday WHERE (market, day) IN (SELECT market, day FROM rounds WHERE slug = ?1)")?;
             let mut del = tx.prepare_cached("DELETE FROM pos WHERE slug = ?1")?;
+            // 重新统计的轮次盘前成交额已经算好了, 不用再补算
+            let mut todo = tx.prepare_cached("DELETE FROM pre_todo WHERE slug = ?1")?;
             let mut tape_st = tx.prepare_cached("INSERT OR REPLACE INTO tapes (slug, data) VALUES (?1, ?2)")?;
             let mut done = tx.prepare_cached(
                 "UPDATE rounds SET fetched = 1, pay_up = ?2, pay_down = ?3, fills = ?4, traders = ?5, fetched_at = ?6 WHERE slug = ?1",
             )?;
             let mut st = tx.prepare_cached(
-                "INSERT INTO pos (slug, wallet, up_buy_sh, up_buy_usd, up_sell_sh, up_sell_usd, dn_buy_sh, dn_buy_usd, dn_sell_sh, dn_sell_usd, taker_usd, maker_usd, fee, fills, first_ts, last_ts, pnl, buy_pre, buy_late)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                "INSERT INTO pos (slug, wallet, up_buy_sh, up_buy_usd, up_sell_sh, up_sell_usd, dn_buy_sh, dn_buy_usd, dn_sell_sh, dn_sell_usd, taker_usd, maker_usd, fee, fills, first_ts, last_ts, pnl, buy_pre, buy_late, taker_pre, maker_pre)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             )?;
             for r in rounds {
                 let (slug, pay) = (r.slug, r.pay);
@@ -622,6 +767,7 @@ impl Store {
                     unroll_rows.execute(params![slug])?;
                 }
                 del.execute(params![slug])?;
+                todo.execute(params![slug])?;
                 tape_st.execute(params![slug, r.tape])?;
                 for p in &r.pos {
                     st.execute(params![
@@ -643,7 +789,9 @@ impl Store {
                         p.last_ts,
                         p.pnl(pay),
                         p.buy_pre,
-                        p.buy_late
+                        p.buy_late,
+                        p.taker_pre,
+                        p.maker_pre
                     ])?;
                 }
                 done.execute(params![slug, pay.0, pay.1, r.fills as i64, r.pos.len() as i64, now])?;
@@ -703,6 +851,7 @@ impl Store {
             let tx = self.conn.unchecked_transaction()?;
             tx.execute("DELETE FROM pos WHERE slug IN (SELECT slug FROM rounds WHERE day = ?1)", params![d])?;
             tx.execute("DELETE FROM tapes WHERE slug IN (SELECT slug FROM rounds WHERE day = ?1)", params![d])?;
+            tx.execute("DELETE FROM pre_todo WHERE slug IN (SELECT slug FROM rounds WHERE day = ?1)", params![d])?;
             tx.execute("DELETE FROM wday WHERE day = ?1", params![d])?;
             tx.execute("DELETE FROM rollups WHERE day = ?1", params![d])?;
             tx.execute("DELETE FROM days WHERE day = ?1", params![d])?;
@@ -814,21 +963,25 @@ impl Store {
         it.collect()
     }
 
-    /// 一个市场某一天每一轮: 赚得最多 / 亏得最多的地址
-    pub fn round_extremes(&self, market: &str, day: &str) -> Result<HashMap<String, ((String, f64), (String, f64))>> {
+    /// 一个市场某一天每一轮(统计过、有人成交的): 赚得最多 / 亏得最多的地址, 成交额和其中开盘前成交的
+    pub fn round_stats(&self, market: &str, day: &str) -> Result<HashMap<String, RoundStat>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT p.slug, p.wallet, p.pnl FROM pos p JOIN rounds r ON r.slug = p.slug WHERE r.market = ?1 AND r.day = ?2",
+            "SELECT p.slug, p.wallet, p.pnl, p.taker_usd, p.taker_pre FROM pos p JOIN rounds r ON r.slug = p.slug WHERE r.market = ?1 AND r.day = ?2",
         )?;
-        let mut out: HashMap<String, ((String, f64), (String, f64))> = HashMap::new();
-        let rows = st.query_map(params![market, day], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)))?;
+        let mut out: HashMap<String, RoundStat> = HashMap::new();
+        let rows = st.query_map(params![market, day], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?))
+        })?;
         for row in rows {
-            let (slug, w, pnl) = row?;
-            let e = out.entry(slug).or_insert_with(|| ((w.clone(), pnl), (w.clone(), pnl)));
-            if pnl > e.0 .1 {
-                e.0 = (w.clone(), pnl);
+            let (slug, w, pnl, taker, pre) = row?;
+            let e = out.entry(slug).or_insert_with(|| RoundStat { best: (w.clone(), pnl), worst: (w.clone(), pnl), ..RoundStat::default() });
+            e.taker += taker;
+            e.taker_pre += pre;
+            if pnl > e.best.1 {
+                e.best = (w.clone(), pnl);
             }
-            if pnl < e.1 .1 {
-                e.1 = (w, pnl);
+            if pnl < e.worst.1 {
+                e.worst = (w, pnl);
             }
         }
         Ok(out)
@@ -1002,7 +1155,8 @@ mod tests {
         s.upsert_rounds("btc-updown-5m", &[round(ts, Some((1.0, 0.0))), round(ts + 300, Some((0.0, 1.0))), round(ts + 7200, Some((1.0, 0.0)))], &c).unwrap();
         let day = c.day_of(ts);
         for (i, r) in s.pending("btc-updown-5m", &day).unwrap().iter().enumerate() {
-            let p = vec![pos(&r.slug, "0xa", 10.0, 6.0 + i as f64), pos(&r.slug, "0xb", 5.0, 1.0)];
+            let a = Pos { taker_pre: 1.0 + i as f64, maker_pre: 0.5, ..pos(&r.slug, "0xa", 10.0, 6.0 + i as f64) };
+            let p = vec![a, pos(&r.slug, "0xb", 5.0, 1.0)];
             s.save_round(&r.slug, r.pay().unwrap(), &p, 2, &HashMap::new(), &[1]).unwrap();
         }
         let raw = s.board("btc-updown-5m", &day, &day).unwrap();
@@ -1013,6 +1167,8 @@ mod tests {
         let rolled = s.board("btc-updown-5m", &day, &day).unwrap();
         assert_eq!(format!("{raw:?}"), format!("{rolled:?}"));
         assert_eq!(rolled[0].active_hours, 2);
+        let a = rolled.iter().find(|x| x.wallet == "0xa").unwrap();
+        assert_eq!((a.taker_pre, a.maker_pre, a.pre_volume()), (6.0, 1.5, 7.5));
         // 重新统计一轮: 汇总作废, 结果跟着变
         let slug = format!("btc-updown-5m-{ts}");
         s.save_round(&slug, (1.0, 0.0), &[pos(&slug, "0xc", 100.0, 1.0)], 1, &HashMap::new(), &[1]).unwrap();
@@ -1020,5 +1176,153 @@ mod tests {
         let after = s.board("btc-updown-5m", &day, &day).unwrap();
         assert_eq!(after[0].wallet, "0xc");
         assert_eq!(s.wallets_unchecked(&day, 0, 0, 10).unwrap().len(), 3);
+    }
+
+    /// 一轮的成交(两条一笔撮合): 开盘前 a 吃 b 的挂单买 10 份 @0.5, 开盘后 b 吃 a 的挂单买 4 份 @0.25
+    fn fills_of(r: &Round, a: &str, b: &str) -> Vec<crate::api::Fill> {
+        let f = |wallet: &str, buy: bool, taker: bool, size: f64, price: f64, dt: i64, tx: &str| crate::api::Fill {
+            condition_id: r.condition_id.clone(),
+            slug: r.slug.clone(),
+            wallet: wallet.into(),
+            buy,
+            outcome: 0,
+            size,
+            price,
+            ts: r.start_ts + dt,
+            tx: tx.into(),
+            taker,
+            name: String::new(),
+        };
+        vec![f(a, true, true, 10.0, 0.5, -60, "0x01"), f(b, false, false, 10.0, 0.5, -60, "0x01"), f(b, true, true, 4.0, 0.25, 30, "0x02"), f(a, false, false, 4.0, 0.25, 30, "0x02")]
+    }
+
+    /// 补算盘前成交额时逐笔成交解不出来: 这个版本写的(数据坏了)删掉、这一天标成没统计完, 后台同步会重新拉这一轮;
+    /// 重新拉下来以后盘前成交额对上。更新的版本写的(这个版本不认识)不动
+    #[test]
+    fn broken_tape_refetched() {
+        let c = clock();
+        let s = Store::memory(&c).unwrap();
+        let (a, b) = ("0x00000000000000000000000000000000000000aa", "0x00000000000000000000000000000000000000bb");
+        let ts = 1796613300;
+        let rounds = [round(ts, Some((1.0, 0.0))), round(ts + 300, Some((0.0, 1.0)))];
+        let day = c.day_of(ts);
+        let now = ts + 3 * 86_400;
+        let save = |r: &Round| {
+            let fills = fills_of(r, a, b);
+            let mut infos = HashMap::new();
+            infos.insert(r.condition_id.clone(), crate::pnl::RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp, start_ts: r.start_ts, end_ts: r.end_ts });
+            let pos = crate::pnl::aggregate(&fills, &infos);
+            let refs: Vec<&crate::api::Fill> = fills.iter().collect();
+            s.save_round(&r.slug, r.pay.unwrap(), &pos, fills.len(), &HashMap::new(), &crate::tape::encode(&refs, r.start_ts)).unwrap();
+        };
+        let pending = || -> Vec<String> { s.pending("btc-updown-5m", &day).unwrap().into_iter().map(|r| r.slug).collect() };
+        s.upsert_rounds("btc-updown-5m", &rounds, &c).unwrap();
+        for r in &rounds {
+            save(r);
+        }
+        s.mark_listed("btc-updown-5m", &day, ts, true).unwrap();
+        assert!(s.day_status("btc-updown-5m", &day, now).unwrap().complete);
+        assert!(pending().is_empty());
+        // 第一轮的逐笔成交坏了(版本号对, 后面是乱的); 第二轮是更新的版本写的
+        s.conn.execute("UPDATE tapes SET data = ?2 WHERE slug = ?1", params![rounds[0].slug, vec![1u8, 0xff, 0xff, 0xff]]).unwrap();
+        s.conn.execute("UPDATE tapes SET data = ?2 WHERE slug = ?1", params![rounds[1].slug, vec![99u8, 0, 0]]).unwrap();
+        s.conn.execute("UPDATE pos SET taker_pre = 0, maker_pre = 0", []).unwrap();
+        s.conn.execute("INSERT INTO pre_todo (slug) SELECT slug FROM rounds", []).unwrap();
+        assert_eq!(s.backfill_pre_volume(10).unwrap(), (2, 0));
+        assert!(s.tape(&rounds[0].slug).unwrap().is_none());
+        assert_eq!(s.tape(&rounds[1].slug).unwrap(), Some(vec![99u8, 0, 0]));
+        // 这一天又要统计, 坏的那一轮在待拉的里面(它的盈亏还在, 排行榜照样算它)
+        assert!(!s.day_status("btc-updown-5m", &day, now).unwrap().complete);
+        assert_eq!(pending(), vec![rounds[0].slug.clone()]);
+        assert_eq!(s.wallet_rounds(b, &day, &day).unwrap().len(), 2);
+        // 后台重新拉下来存好: 不再待拉, 盘前成交额对上
+        save(&rounds[0]);
+        assert!(pending().is_empty());
+        let w = s.wallet_rounds(b, &day, &day).unwrap();
+        let (_, p, _) = w.iter().find(|(r, _, _)| r.slug == rounds[0].slug).unwrap();
+        assert_eq!((p.taker_pre, p.maker_pre), (0.0, 5.0));
+        assert!(crate::tape::decode(&s.tape(&rounds[0].slug).unwrap().unwrap(), ts).is_some());
+    }
+
+    /// 老版本的缓存(没有盘前成交额两列): 打开时只加列、记下要补算的轮次; 后台分批从存下来的逐笔成交补算,
+    /// pos 补上, 汇总好的 wday 按 pos 重算(不用重建); 补算两次不会算重, 重新统计过的轮次不再补算
+    #[test]
+    fn pre_volume_upgrade() {
+        let c = clock();
+        let dir = std::env::temp_dir().join(format!("poly-pre-volume-{}-{}", std::process::id(), Clock::now()));
+        let path = dir.join("cache.db");
+        let (a, b) = ("0x00000000000000000000000000000000000000aa", "0x00000000000000000000000000000000000000bb");
+        let ts = 1796613300;
+        let rounds = [round(ts, Some((1.0, 0.0))), round(ts + 300, Some((0.0, 1.0)))];
+        let day = c.day_of(ts);
+        let board_of = |s: &Store| format!("{:?}", s.board("btc-updown-5m", &day, &day).unwrap());
+        let pre_of_board = |s: &Store| -> Vec<(String, f64, f64)> {
+            let mut v: Vec<_> = s.board("btc-updown-5m", &day, &day).unwrap().into_iter().map(|x| (x.wallet, x.taker_pre, x.maker_pre)).collect();
+            v.sort_by(|x, y| x.0.cmp(&y.0));
+            v
+        };
+        let save = |s: &Store, r: &Round| {
+            let fills = fills_of(r, a, b);
+            let mut infos = HashMap::new();
+            infos.insert(r.condition_id.clone(), crate::pnl::RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp, start_ts: r.start_ts, end_ts: r.end_ts });
+            let pos = crate::pnl::aggregate(&fills, &infos);
+            let refs: Vec<&crate::api::Fill> = fills.iter().collect();
+            s.save_round(&r.slug, r.pay.unwrap(), &pos, fills.len(), &HashMap::new(), &crate::tape::encode(&refs, r.start_ts)).unwrap();
+        };
+        let before = {
+            let s = Store::open(&path, &c).unwrap();
+            s.upsert_rounds("btc-updown-5m", &rounds, &c).unwrap();
+            for r in &rounds {
+                save(&s, r);
+            }
+            s.mark_listed("btc-updown-5m", &day, ts, true).unwrap();
+            assert_eq!(s.build_rollup("btc-updown-5m", &day).unwrap(), 2);
+            // 新缓存没有要补算的
+            assert_eq!(s.backfill_pre_volume(10).unwrap(), (0, 0));
+            // 每一轮: 成交额 = 吃单那一边 5 + 1, 其中开盘前 5; a 赚 b 亏(Up 赢的那一轮)
+            let st = s.round_stats("btc-updown-5m", &day).unwrap();
+            let x = &st[&rounds[0].slug];
+            assert_eq!((x.taker, x.taker_pre, x.best.0.as_str(), x.worst.0.as_str()), (6.0, 5.0, a, b));
+            assert_eq!(pre_of_board(&s), vec![(a.to_string(), 10.0, 0.0), (b.to_string(), 0.0, 10.0)]);
+            let before = board_of(&s);
+            // 变回老版本的样子: 没有这两列, 也没升级过
+            s.conn
+                .execute_batch(
+                    "ALTER TABLE pos DROP COLUMN taker_pre; ALTER TABLE pos DROP COLUMN maker_pre;
+                     ALTER TABLE wday DROP COLUMN taker_pre; ALTER TABLE wday DROP COLUMN maker_pre;
+                     DROP TABLE pre_todo; DELETE FROM meta WHERE key = 'pre_volume';",
+                )
+                .unwrap();
+            before
+        };
+        let s = Store::open(&path, &c).unwrap();
+        assert!(s.meta("pre_volume").unwrap().is_some());
+        // 打开时只加了列: 还没补算, 汇总照样能用
+        assert!(s.rollups_missing(10).unwrap().is_empty());
+        assert_eq!(pre_of_board(&s), vec![(a.to_string(), 0.0, 0.0), (b.to_string(), 0.0, 0.0)]);
+        // 后台一批一轮地补
+        assert_eq!(s.backfill_pre_volume(1).unwrap(), (1, 1));
+        assert_eq!(pre_of_board(&s), vec![(a.to_string(), 5.0, 0.0), (b.to_string(), 0.0, 5.0)]);
+        assert_eq!(s.backfill_pre_volume(10).unwrap(), (1, 0));
+        assert_eq!(s.backfill_pre_volume(10).unwrap(), (0, 0));
+        assert!(s.rollups_missing(10).unwrap().is_empty());
+        assert_eq!(board_of(&s), before);
+        let w = s.wallet_rounds(b, &day, &day).unwrap();
+        assert_eq!(w.len(), 2);
+        assert!(w.iter().all(|(_, p, _)| (p.taker_pre, p.maker_pre) == (0.0, 5.0)));
+        // 再排一遍、再补一遍: 是重算不是累加, 不会算重
+        s.conn.execute("INSERT INTO pre_todo (slug) SELECT slug FROM rounds", []).unwrap();
+        assert_eq!(s.backfill_pre_volume(10).unwrap(), (2, 0));
+        assert_eq!(board_of(&s), before);
+        // 排着队的轮次被重新统计了: 出队(新算的已经对了)
+        s.conn.execute("INSERT INTO pre_todo (slug) VALUES (?1)", params![rounds[0].slug]).unwrap();
+        save(&s, &rounds[0]);
+        assert_eq!(s.backfill_pre_volume(10).unwrap(), (0, 0));
+        // 再打开一次不会再排队
+        drop(s);
+        let s = Store::open(&path, &c).unwrap();
+        assert_eq!(s.backfill_pre_volume(10).unwrap(), (0, 0));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
