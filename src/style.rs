@@ -1,7 +1,7 @@
 //! 地址的交易类型: 按一个地址在所选日期里的成交行为, 推断它像哪一类交易者(做市商、散户、尾盘扫货……)。
 //!
 //! 是从成交推断的, 不是平台给的身份。十类和门槛照着 Predict 版(Profit-and-loss 的\"地址的交易类型\"),
-//! 从上往下一条条看, 第一条对上的就是它:
+//! 只有盘前预挂改成了按盘前成交额占成交额多少来分(≥ 99%)。从上往下一条条看, 第一条对上的就是它:
 //! 盘前预挂 → 做市商 → 尾盘扫货 → 挂单押方向 → 套利 / 对冲 → 短线倒手 → 程序化押方向 → 大户 → 散户。
 //! 排行榜的\"类型\"列、对手方的类型、地址页的\"交易类型\"卡片都用这里, 同一套数, 结论一定一样。
 
@@ -14,7 +14,7 @@ use crate::store::Agg;
 
 /// 十类按判断的先后: (代号, 名字, 是什么意思)
 pub const KINDS: [(&str, &str, &str); 10] = [
-    ("pre", "盘前预挂", "只挂单、只接开盘前的单, 开盘以后基本不再买; 那时还看不出这一轮的涨跌, 均买价一般在 0.50 上下, 赚亏主要看挂的价格够不够便宜"),
+    ("pre", "盘前预挂", "几乎只在开盘前成交, 开盘以后基本不再交易; 那时还看不出这一轮的涨跌, 均买价一般在 0.50 上下, 赚亏主要看买的价格够不够便宜"),
     ("maker", "做市商", "在 Up、Down 两边挂单等人来吃, 赚差价(和返佣), 不是在押方向; 照着它买没有意义"),
     ("sniper", "尾盘扫货", "临近收盘才买已经领先的一边: 押对的多、每次赚得少, 被反转一次要亏掉很多次的利润"),
     ("limit", "挂单押方向", "用挂单等更好的价格押一边"),
@@ -28,7 +28,7 @@ pub const KINDS: [(&str, &str, &str); 10] = [
 
 /// 十类各自怎么分(地址页\"十类是怎么分的\")
 const RULES: [&str; 10] = [
-    "买入额里开盘前成交的 ≥ 90%, 而且一笔主动吃单都没有(全是挂单成交)",
+    "盘前成交占比(盘前成交额 / 成交额, 挂单、吃单都算) ≥ 99%",
     "挂单占比 ≥ 60%, 而且 Up、Down 两边都有成交的轮次 ≥ 40%",
     "买入额里最后两段(一轮按时间分 5 段, 5 分钟市场就是最后 2 分钟)的 ≥ 60%, 而且均买价 ≥ 0.80",
     "挂单占比 ≥ 60%, 但两边都有成交的轮次不到 40%",
@@ -47,8 +47,13 @@ pub fn name(kind: &str) -> &'static str {
 
 /// 门槛
 pub mod th {
-    pub const PRE: f64 = 0.9;
-    pub const PURE_NEAR: f64 = 0.03;
+    /// 盘前预挂: 盘前成交额 / 成交额; 离它半个百分点以内算接近门槛
+    pub const PRE: f64 = 0.99;
+    pub const PRE_NEAR: f64 = 0.005;
+    /// 容差(百万分之一): 全在开盘前成交的地址, 盘前成交额和成交额是分开加起来的, 比出来可能是 0.9999999999999998;
+    /// 页面上是拿接口给的金额(只留 4 位小数)再算一遍。判断盘前预挂、写占比(这里的 share 和页面上的 ui.share)都先加上它,
+    /// 两边就对得上: 写出来是 99.0% 的一定够门槛, 不够的最多写 98.9%; 全在盘前的写 100%
+    pub const EPS: f64 = 1e-6;
     pub const MAKER: f64 = 0.6;
     pub const BOTH: f64 = 0.4;
     pub const LATE: f64 = 0.6;
@@ -84,10 +89,13 @@ pub struct Metrics {
     pub open_hours: i64,
     pub all_day: Option<f64>,
     pub maker: Option<f64>,
-    /// 主动吃单额(USDC)和占成交额多少、有主动吃单的轮数
+    /// 主动吃单额(USDC)、有主动吃单的轮数
     pub taker: f64,
-    pub taker_share: Option<f64>,
     pub taker_rounds: i64,
+    /// 成交额、其中开盘前成交的(盘前成交额, USDC), 盘前成交额 / 成交额(和排行榜\"盘前成交\"那一列的占比是同一个数)
+    pub volume: f64,
+    pub pre_volume: f64,
+    pub pre: Option<f64>,
     pub both: Option<f64>,
     pub late: Option<f64>,
     pub avg: Option<f64>,
@@ -96,7 +104,6 @@ pub struct Metrics {
     pub pair: Option<f64>,
     pub sold: Option<f64>,
     pub resell: Option<f64>,
-    pub early: Option<f64>,
     /// 每轮买入(USDC)
     pub stake: Option<f64>,
 }
@@ -131,8 +138,10 @@ pub fn metrics(a: &Agg, days: &DayHours) -> Metrics {
         all_day: ratio(a.active_hours as f64, open as f64).map(|x| x.min(1.0)),
         maker: ratio(a.volume - taker, a.volume),
         taker,
-        taker_share: ratio(taker, a.volume),
         taker_rounds: a.taker_rounds,
+        volume: a.volume,
+        pre_volume: a.pre_volume(),
+        pre: ratio(a.pre_volume(), a.volume),
         both: ratio(a.both_rounds as f64, nf),
         late: ratio(a.buy_late, a.buy),
         avg: ratio(a.buy, a.buy_sh),
@@ -147,7 +156,6 @@ pub fn metrics(a: &Agg, days: &DayHours) -> Metrics {
         } else {
             None
         },
-        early: ratio(a.buy_pre, a.buy),
         stake: ratio(a.buy, nf),
     }
 }
@@ -166,28 +174,26 @@ fn meets(v: Option<f64>, edge: f64, near: f64) -> Check {
     }
 }
 
-/// 十二条检查, 顺序即 CHECKS
+/// 十一条检查, 顺序即 CHECK_KEYS
 const PRE: usize = 0;
-const PURE: usize = 1;
-const MAKER: usize = 2;
-const BOTH: usize = 3;
-const LATE: usize = 4;
-const HIGH: usize = 5;
-const PAIR: usize = 6;
-const SOLD: usize = 7;
-const RESELL: usize = 8;
-const BUSY: usize = 9;
-const ALL_DAY: usize = 10;
-const BIG: usize = 11;
-const CHECK_KEYS: [&str; 12] = ["pre", "pure", "maker", "both", "late", "high", "pair", "sold", "resell", "busy", "allDay", "big"];
+const MAKER: usize = 1;
+const BOTH: usize = 2;
+const LATE: usize = 3;
+const HIGH: usize = 4;
+const PAIR: usize = 5;
+const SOLD: usize = 6;
+const RESELL: usize = 7;
+const BUSY: usize = 8;
+const ALL_DAY: usize = 9;
+const BIG: usize = 10;
+const N: usize = 11;
+const CHECK_KEYS: [&str; N] = ["pre", "maker", "both", "late", "high", "pair", "sold", "resell", "busy", "allDay", "big"];
 
-fn checks(m: &Metrics) -> [Check; 12] {
+fn checks(m: &Metrics) -> [Check; N] {
     let bot = m.rounds >= th::BOT_ROUNDS;
     let wide = m.open_hours >= th::WIDE_HOURS;
-    let mut c = [Check::default(); 12];
-    c[PRE] = meets(m.early, th::PRE, 0.05);
-    // 一笔主动吃单都没有; 有一点(不到成交额的 3%)的算接近
-    c[PURE] = Check { pass: m.taker_rounds == 0 && m.rounds > 0, near: m.taker > 0.0 && m.taker_share.map(|x| x < th::PURE_NEAR).unwrap_or(false) };
+    let mut c = [Check::default(); N];
+    c[PRE] = meets(m.pre.map(|x| x + th::EPS), th::PRE, th::PRE_NEAR);
     c[MAKER] = meets(m.maker, th::MAKER, 0.08);
     c[BOTH] = meets(m.both, th::BOTH, 0.08);
     c[LATE] = meets(m.late, th::LATE, 0.08);
@@ -204,8 +210,8 @@ fn checks(m: &Metrics) -> [Check; 12] {
     c
 }
 
-fn kind_of(p: &[bool; 12]) -> &'static str {
-    if p[PRE] && p[PURE] {
+fn kind_of(p: &[bool; N]) -> &'static str {
+    if p[PRE] {
         "pre"
     } else if p[MAKER] && p[BOTH] {
         "maker"
@@ -233,7 +239,7 @@ fn kind_of(p: &[bool; 12]) -> &'static str {
 /// 决定它是这一类的那几条
 fn decisive(kind: &str) -> &'static [usize] {
     match kind {
-        "pre" => &[PRE, PURE],
+        "pre" => &[PRE],
         "maker" => &[MAKER, BOTH],
         "sniper" => &[LATE, HIGH],
         "limit" => &[MAKER],
@@ -251,7 +257,7 @@ pub struct Style {
     pub kind: &'static str,
     /// strong 很像 / fair 比较像 / weak 轮数太少, 仅供参考
     pub level: &'static str,
-    pub checks: [Check; 12],
+    pub checks: [Check; N],
     /// 离门槛近的检查换到另一边会是哪一类: (类, 是哪几条检查)
     pub also: Vec<(&'static str, Vec<usize>)>,
     /// 附加的标签: allDay 全天在线 / big 大资金 / early 开盘前下单
@@ -260,7 +266,7 @@ pub struct Style {
 
 pub fn classify(m: &Metrics) -> Style {
     let c = checks(m);
-    let mut pass = [false; 12];
+    let mut pass = [false; N];
     for (i, x) in c.iter().enumerate() {
         pass[i] = x.pass;
     }
@@ -295,7 +301,7 @@ pub fn classify(m: &Metrics) -> Style {
     if kind != "whale" && pass[BIG] {
         tags.push("big");
     }
-    if kind != "pre" && m.early.map(|x| x >= th::EARLY).unwrap_or(false) {
+    if kind != "pre" && m.pre.map(|x| x >= th::EARLY).unwrap_or(false) {
         tags.push("early");
     }
     Style { kind, level, checks: c, also, tags }
@@ -321,6 +327,32 @@ fn pct(x: Option<f64>) -> String {
     }
 }
 
+/// 占比, 和页面上(ui.share)写法一样: 10% 以下留一位小数; 90% 以上也留一位, 而且往下取(先加上 th::EPS 的容差),
+/// 98.96% 写 98.9%, 不写成够得上 99% 门槛的 99.0%; 99.96% 写 99.9%, 不写 100%
+fn share(x: Option<f64>) -> String {
+    let Some(v) = x else { return "–".into() };
+    let p = v * 100.0;
+    if p.is_nan() || p <= 0.0 {
+        return "0%".into();
+    }
+    if p < 0.1 {
+        return "<0.1%".into();
+    }
+    let r = if p < 10.0 {
+        (p * 10.0).round() / 10.0
+    } else if p > 90.0 {
+        // p * 10 是千分之几, 容差也换成千分之几(0.001)
+        (p * 10.0 + th::EPS * 1000.0).floor() / 10.0
+    } else {
+        p.round()
+    };
+    if r < 10.0 || (r > 90.0 && r < 100.0) {
+        format!("{r:.1}%")
+    } else {
+        format!("{r:.0}%")
+    }
+}
+
 fn money(x: f64) -> String {
     if x.abs() >= 1000.0 {
         let s = format!("{:.0}", x.abs());
@@ -338,17 +370,12 @@ fn money(x: f64) -> String {
 }
 
 /// 每条检查: (看什么, 它的数, 怎么算)
-fn check_rows(m: &Metrics) -> [(&'static str, String, String); 12] {
+fn check_rows(m: &Metrics) -> [(&'static str, String, String); N] {
     [
-        ("买入额里开盘前成交的", pct(m.early), "≥ 90% 算盘前".into()),
         (
-            "主动吃单",
-            if m.taker_rounds == 0 {
-                if m.rounds > 0 { "一笔都没有".into() } else { "–".into() }
-            } else {
-                format!("{} USDC({}), {} 轮里有", money(m.taker), pct(m.taker_share), m.taker_rounds)
-            },
-            "盘前预挂要一笔都没有".into(),
+            "盘前成交占比(盘前成交额 / 成交额)",
+            if m.volume > 0.0 { format!("{}({} / {} USDC)", share(m.pre), money(m.pre_volume), money(m.volume)) } else { "–".into() },
+            "≥ 99% 算盘前预挂".into(),
         ),
         ("挂单占比(挂单成交额 / 成交额)", pct(m.maker), "≥ 60% 算挂单为主".into()),
         ("Up、Down 两边都有成交的轮次", pct(m.both), "≥ 40% 算两边都做".into()),
@@ -379,7 +406,7 @@ fn tag_json(t: &str) -> Value {
     let (name, tip) = match t {
         "allDay" => ("全天在线", "一直在下单(参与了一半以上的轮次, 或者八成以上的钟点里有成交), 但算成了别的类"),
         "big" => ("大资金", "每轮买入 200 USDC 以上, 但不是大户"),
-        _ => ("开盘前下单", "买入额一半以上在开盘前, 但不是盘前预挂(不到 90%, 或者主动吃过单)"),
+        _ => ("开盘前下单", "成交额一半以上是开盘前成交的, 但不到 99%, 不算盘前预挂"),
     };
     json!({"key": t, "name": name, "tip": tip})
 }
@@ -419,7 +446,8 @@ pub fn detail(m: &Metrics, s: &Style) -> Value {
         "metrics": {
             "rounds": m.rounds, "days": m.days, "settled": m.settled, "hours": m.hours, "open_hours": m.open_hours,
             "maker": m.maker.map(r4), "both": m.both.map(r4), "late": m.late.map(r4), "avg": m.avg.map(r4),
-            "early": m.early.map(r4), "stake": m.stake.map(r4), "taker": r4(m.taker), "taker_rounds": m.taker_rounds,
+            "pre": m.pre.map(r4), "pre_volume": r4(m.pre_volume), "volume": r4(m.volume),
+            "stake": m.stake.map(r4), "taker": r4(m.taker), "taker_rounds": m.taker_rounds,
         },
     })
 }
@@ -465,15 +493,54 @@ mod tests {
         // 全是挂单, 两边都做一半轮次: 做市商
         let a = Agg { taker: 0.0, taker_rounds: 0, maker: 1000.0, both_rounds: 25, ..agg() };
         assert_eq!(kind(&a), "maker");
-        // 再加上买入几乎全在开盘前: 盘前预挂
-        let b = Agg { buy_pre: 950.0, ..a.clone() };
+        // 成交额全在开盘前: 盘前预挂
+        let b = Agg { maker_pre: 1000.0, ..a.clone() };
         assert_eq!(kind(&b), "pre");
-        // 吃过一轮单就不是盘前预挂了
-        let c = Agg { taker: 1.0, taker_rounds: 1, ..b.clone() };
+        assert_eq!(classify(&metrics(&b, &day())).level, "strong");
+        // 正好 99% 也算
+        assert_eq!(kind(&Agg { maker_pre: 990.0, ..a.clone() }), "pre");
+        // 98.8%: 不算, 但离门槛很近, 写"也可能是盘前预挂", 标"开盘前下单"
+        let c = Agg { maker_pre: 988.0, ..a.clone() };
         assert_eq!(kind(&c), "maker");
         let s = classify(&metrics(&c, &day()));
         assert!(s.also.iter().any(|x| x.0 == "pre"), "差一点就是盘前预挂: {:?}", s.also);
         assert!(s.tags.contains(&"early"));
+        // 开盘前吃单成交的也算(挂单、吃单都算), 吃过单也照样是盘前预挂
+        let d = Agg { taker_pre: 600.0, maker_pre: 395.0, taker: 600.0, taker_rounds: 30, maker: 400.0, ..agg() };
+        assert_eq!(kind(&d), "pre");
+        // 买入全在开盘前, 开盘以后卖掉一大半: 成交额里盘前的只有 1000 / 1600, 不是盘前预挂
+        let e = Agg { volume: 1600.0, maker: 1600.0, sell: 600.0, sold_rounds: 50, buy_pre: 1000.0, maker_pre: 1000.0, ..a.clone() };
+        assert_eq!(kind(&e), "maker");
+        let s = classify(&metrics(&e, &day()));
+        assert!(s.also.is_empty() && s.tags.contains(&"early"), "{:?} {:?}", s.also, s.tags);
+        // 盘前不到一半, 不标"开盘前下单"
+        assert!(!classify(&metrics(&Agg { maker_pre: 400.0, ..a.clone() }, &day())).tags.contains(&"early"));
+        // 依据表第一条: 写占比和金额; 98.96% 不写成 99.0%
+        let rows = check_rows(&metrics(&Agg { maker_pre: 989.6, ..a.clone() }, &day()));
+        assert_eq!(rows[0].1, "98.9%(989.60 / 1,000 USDC)");
+        assert_eq!(rows.len(), CHECK_KEYS.len());
+    }
+
+    #[test]
+    fn share_like_the_page() {
+        assert_eq!(share(None), "–");
+        assert_eq!(share(Some(0.0)), "0%");
+        assert_eq!(share(Some(0.0004)), "<0.1%");
+        assert_eq!(share(Some(0.0123)), "1.2%");
+        assert_eq!(share(Some(0.0997)), "10%");
+        assert_eq!(share(Some(0.5)), "50%");
+        assert_eq!(share(Some(0.9)), "90%");
+        assert_eq!(share(Some(0.9896)), "98.9%");
+        assert_eq!(share(Some(0.99)), "99.0%");
+        assert_eq!(share(Some(0.99999)), "99.9%");
+        assert_eq!(share(Some(1.0)), "100%");
+        // 容差: 全在盘前、分开加出来差最后一位的也写 100%; 离 99% 差一点点的, 写法和判断一致
+        assert_eq!(share(Some(0.9999999999999998)), "100%");
+        assert_eq!(share(Some(0.999998)), "99.9%");
+        for (x, shown, pass) in [(0.99 - 5e-7, "99.0%", true), (0.99 - 2e-6, "98.9%", false), (0.9999999999999998, "100%", true)] {
+            assert_eq!(share(Some(x)), shown);
+            assert_eq!(checks(&Metrics { pre: Some(x), ..Metrics::default() })[PRE].pass, pass, "{x}");
+        }
     }
 
     #[test]

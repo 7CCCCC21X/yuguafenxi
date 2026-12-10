@@ -30,7 +30,7 @@ pub struct Pos {
     pub fills: u32,
     pub first_ts: i64,
     pub last_ts: i64,
-    /// 开盘前买入的金额(USDC; 判断"盘前预挂"用)
+    /// 开盘前买入的金额(USDC)
     pub buy_pre: f64,
     /// 最后两段(一轮按时间分 5 段, 5 分钟市场就是最后 2 分钟)买入的金额(判断"尾盘扫货"用)
     pub buy_late: f64,
