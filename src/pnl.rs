@@ -34,6 +34,9 @@ pub struct Pos {
     pub buy_pre: f64,
     /// 最后两段(一轮按时间分 5 段, 5 分钟市场就是最后 2 分钟)买入的金额(判断"尾盘扫货"用)
     pub buy_late: f64,
+    /// 开盘前成交的金额(USDC, 买卖都算): 吃单的、挂单的; taker_usd / maker_usd 里已经含着这一部分
+    pub taker_pre: f64,
+    pub maker_pre: f64,
 }
 
 impl Pos {
@@ -45,6 +48,10 @@ impl Pos {
     }
     pub fn volume(&self) -> f64 {
         self.taker_usd + self.maker_usd
+    }
+    /// 盘前成交额: 开盘前成交的那部分 volume(同一个口径: 挂单 + 吃单)
+    pub fn pre_volume(&self) -> f64 {
+        self.taker_pre + self.maker_pre
     }
     /// 结算后的盈亏(含估算的手续费)
     pub fn pnl(&self, pay: (f64, f64)) -> f64 {
@@ -93,10 +100,12 @@ pub fn aggregate(fills: &[Fill], rounds: &HashMap<String, RoundInfo>) -> Vec<Pos
         });
         let i = f.outcome as usize & 1;
         let usd = f.size * f.price;
+        // 开盘前成交的(盘前): 判断"盘前预挂"、算盘前成交额都按这一条
+        let pre = f.ts < info.start_ts;
         if f.buy {
             p.buy_sh[i] += f.size;
             p.buy_usd[i] += usd;
-            if f.ts < info.start_ts {
+            if pre {
                 p.buy_pre += usd;
             } else if f.ts >= info.late_from() {
                 p.buy_late += usd;
@@ -108,8 +117,14 @@ pub fn aggregate(fills: &[Fill], rounds: &HashMap<String, RoundInfo>) -> Vec<Pos
         if f.taker {
             p.taker_usd += usd;
             p.fee += taker_fee(f.size, f.price, info.fee_rate, info.fee_exp);
+            if pre {
+                p.taker_pre += usd;
+            }
         } else {
             p.maker_usd += usd;
+            if pre {
+                p.maker_pre += usd;
+            }
         }
         p.fills += 1;
         p.first_ts = p.first_ts.min(f.ts);
@@ -177,6 +192,32 @@ mod tests {
         f[2].ts = 540;
         let pos = aggregate(&f, &rounds());
         assert_eq!((pos[0].buy_pre, pos[0].buy_late), (0.5, 0.9));
+        // 盘前成交额只算开盘前那一笔
+        assert_eq!((pos[0].taker_pre, pos[0].maker_pre, pos[0].pre_volume()), (0.5, 0.0, 0.5));
+    }
+
+    #[test]
+    fn pre_volume_counts_both_sides() {
+        // 开盘前: a 吃单买 10 份 @0.5(b 挂单卖出), 再挂单卖出 4 份 @0.6; 开盘后 a 又吃单买 2 份 @0.7
+        let mut f = vec![
+            fill("a", true, 0, 10.0, 0.5, true),
+            fill("b", false, 0, 10.0, 0.5, false),
+            fill("a", false, 0, 4.0, 0.6, false),
+            fill("a", true, 0, 2.0, 0.7, true),
+        ];
+        f[0].ts = -30;
+        f[1].ts = -30;
+        f[2].ts = -1;
+        f[3].ts = 0; // 正好开盘那一秒不算盘前
+        let pos = aggregate(&f, &rounds());
+        let a = pos.iter().find(|p| p.wallet == "a").unwrap();
+        let b = pos.iter().find(|p| p.wallet == "b").unwrap();
+        assert!((a.taker_pre - 5.0).abs() < 1e-9 && (a.maker_pre - 2.4).abs() < 1e-9);
+        assert!((a.pre_volume() - 7.4).abs() < 1e-9);
+        assert!((a.volume() - 8.8).abs() < 1e-9);
+        assert_eq!((b.taker_pre, b.maker_pre), (0.0, 5.0));
+        // 卖出不算进"开盘前买入"
+        assert!((a.buy_pre - 5.0).abs() < 1e-9);
     }
 
     #[test]

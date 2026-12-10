@@ -1502,6 +1502,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                         if let Some(last) = mine.iter().max_by_key(|(_, a)| a.last_ts) {
                             v["pnl"] = json!(report::r4(mine.iter().map(|(_, a)| a.pnl).sum::<f64>()));
                             v["volume"] = json!(report::r4(mine.iter().map(|(_, a)| a.volume).sum::<f64>()));
+                            v["pre_volume"] = json!(report::r4(mine.iter().map(|(_, a)| a.pre_volume()).sum::<f64>()));
                             v["rounds"] = json!(mine.iter().map(|(_, a)| a.rounds).sum::<i64>());
                             v["wins"] = json!(mine.iter().map(|(_, a)| a.wins).sum::<i64>());
                             v["last_ts"] = json!(last.1.last_ts);
@@ -1530,6 +1531,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                         "name": names.get(&w.wallet).cloned().unwrap_or_default(),
                         "rank": pos.map(|i| i + 1),
                         "pnl": a.map(|a| report::r4(a.pnl)), "volume": a.map(|a| report::r4(a.volume)),
+                        "pre_volume": a.map(|a| report::r4(a.pre_volume())),
                         "rounds": a.map(|a| a.rounds), "wins": a.map(|a| a.wins), "last_ts": a.map(|a| a.last_ts),
                     })
                 })
@@ -1596,12 +1598,12 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             let kinds = engine.wallet_kinds();
             let mut out = String::from("\u{feff}");
             out.push_str(&format!("# Polymarket {} 盈利排行榜 {d1} ~ {d2} (时区 {}); 手续费为按费率估算\n", m.label, engine.clock.name));
-            out.push_str("名次,地址,备注名,昵称,盈亏(USDC),成交额,轮数,赚钱的轮数,胜率,估算手续费,挂单成交额,吃单成交额,交易类型,钱包类型\n");
+            out.push_str("名次,地址,备注名,昵称,盈亏(USDC),成交额,轮数,赚钱的轮数,胜率,估算手续费,挂单成交额,吃单成交额,盘前成交额,交易类型,钱包类型\n");
             for (i, a) in bd.rows.iter().enumerate() {
                 let w = a.wallet.as_str();
                 let style = bd.styles.get(w);
                 out.push_str(&format!(
-                    "{},{},{},{},{:.4},{:.2},{},{},{:.1}%,{:.4},{:.2},{:.2},{}{},{}\n",
+                    "{},{},{},{},{:.4},{:.2},{},{},{:.1}%,{:.4},{:.2},{:.2},{:.2},{}{},{}\n",
                     i + 1,
                     csv_cell(w),
                     csv_cell(rem.get(w).map(String::as_str).unwrap_or("")),
@@ -1614,6 +1616,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                     a.fee,
                     a.maker,
                     a.taker,
+                    a.pre_volume(),
                     crate::style::name(style.map(|s| s.0).unwrap_or("")),
                     if style.map(|s| s.1) == Some("weak") { "(仅供参考)" } else { "" },
                     crate::chain::name(kinds.get(w).map(String::as_str).unwrap_or("")),
