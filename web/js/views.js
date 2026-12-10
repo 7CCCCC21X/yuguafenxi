@@ -80,16 +80,18 @@
   ui.stat = function (label, value, sub, cls) {
     return h('div.stat' + (cls ? '.' + cls : ''), h('div.statlabel', label), h('div.statvalue', value), sub ? h('div.statsub', sub) : null);
   };
-  // 盘前成交额(开盘前成交的那部分)占成交额多少: 一般只有几个百分点, 不到 10% 的带一位小数, 免得 0.4% 写成 0%
-  ui.prePct = function (pre, vol) {
-    if (!vol) return '–';
-    var p = (pre || 0) * 100 / vol;
+  // a 占 b 多少: 小的比例多(盘前占成交额、一个地址占全部), 不到 10% 的带一位小数, 免得 0.4% 写成 0%
+  ui.share = function (a, b) {
+    if (!b) return '–';
+    var p = (a || 0) * 100 / b;
     if (!(p > 0)) return '0%';
     if (p < 0.1) return '<0.1%';
     // 10% 以下留一位小数; 先舍入再看, 9.97% 写 10% 不写 10.0%
     var r = p < 10 ? Math.round(p * 10) / 10 : Math.round(p);
     return (r < 10 ? r.toFixed(1) : String(r)) + '%';
   };
+  // 盘前成交额(开盘前成交的那部分)占成交额多少
+  ui.prePct = ui.share;
   // 表格里的一格盘前成交额: 金额 + 占成交额的比例(没有盘前成交的淡一点; 手机上按它排序时这一列才显示, 只写金额, 不然表太宽)
   ui.preCell = function (pre, vol) {
     if (pre == null) return h('span.muted', '–');
@@ -488,6 +490,9 @@
       }
       // 地址榜
       var rows = main.rows || [];
+      // 地址占多少: 地址的成交额买卖两边都算(挂单 + 吃单), 分母就用所有地址成交额之和, 所有地址加起来正好 100%。
+      // 不能除以上面的"全部成交额"(只算吃单那一边): 两边都在分子里的撮合会算两次; Up、Down 互补成交时挂单方按它自己那边的价格算, 还会更多
+      var sideTotal = rows.reduce(function (a, r) { return a + r.volume; }, 0);
       if (byVol && rows.length) {
         var top10 = rows.filter(function (r) { return r.vrank <= 10; }).reduce(function (a, r) { return a + r.volume; }, 0);
         var apiVol = rows.filter(function (r) { return r.wk === 'eoa'; }).reduce(function (a, r) { return a + r.volume; }, 0);
@@ -495,8 +500,8 @@
           ui.stat('全部成交额', fmt.compact(totalVol) + ' USDC', '按吃单那一边算, ' + main.markets.filter(function (m) { return m.volume > 0; }).length + ' 个市场'),
           ui.stat('盘前成交额', fmt.compact(totalPre) + ' USDC', '占全部成交额 ' + ui.prePct(totalPre, totalVol) + ' · 开盘前成交的'),
           ui.stat('地址', fmt.int(rows.length)),
-          ui.stat('前 10 名占', fmt.pct(top10, totalVol), '前 10 名参与的成交额 / 全部成交额'),
-          ui.stat('API 用户 (私钥钱包) 占', fmt.pct(apiVol, totalVol), fmt.int(rows.filter(function (r) { return r.wk === 'eoa'; }).length) + ' 个地址 · 只算查出是私钥钱包的')));
+          ui.stat('前 10 名占', ui.share(top10, sideTotal), '前 10 名的成交额 / 所有地址成交额之和(买卖两边都算)'),
+          ui.stat('API 用户 (私钥钱包) 占', ui.share(apiVol, sideTotal), fmt.int(rows.filter(function (r) { return r.wk === 'eoa'; }).length) + ' 个地址 · 只算查出是私钥钱包的')));
       }
       var filter = ctx.params.f || '';
       var multi = ctx.params.mm === '1';
@@ -538,8 +543,8 @@
           box.appendChild(ui.table([
             rankCol, whoCol,
             { label: '成交额', key: 'vol', num: true, get: function (r) { return r.volume; }, cell: function (r) { return h('b', fmt.money(r.volume, 0)); } },
-            { label: '占全部', key: 'share', num: true, get: function (r) { return r.volume; }, cell: function (r) { return fmt.pct(r.volume, totalVol); }, cls: 'hide-s',
-              tip: '它参与的成交额 / 全部市场成交额(每笔成交买卖两边各算一次, 一个地址最多 100%)' },
+            { label: '占全部', key: 'share', num: true, get: function (r) { return r.volume; }, cell: function (r) { return ui.share(r.volume, sideTotal); }, cls: 'hide-s',
+              tip: '它的成交额 / 所有地址成交额之和(地址的成交额买卖两边都算: 挂单 + 吃单; 所有地址加起来正好 100%)' },
             { label: '挂单占比', key: 'maker', num: true, get: function (r) { return r.maker / Math.max(1e-9, r.volume); }, cell: function (r) { return fmt.pct(r.maker, r.volume); }, cls: 'hide-s',
               tip: '挂单(maker)成交额占它成交额的比例; 剩下的是吃单' },
             preCol,
@@ -1259,6 +1264,7 @@
         h('p', '成交额 = 份数 × 成交价, 买入、卖出都算。一个地址的成交额是它挂单成交的加上吃单成交的; 一个市场(或一轮)的成交额只按吃单那一边算, 每笔撮合算一次(挂单那一边是它的对手, 再算一遍就重复了)。'),
         h('p', '盘前成交额是其中开盘前成交的部分: 成交时间早于这一轮的开盘时刻。涨跌市场开盘前就能挂单、成交, 这部分就是盘前。口径和成交额一样: 地址是挂单 + 吃单, 市场是吃单那一边, 所以比例可以直接和成交额比。'),
         h('p', '列了成交额的表基本都有一列"盘前成交": 排行榜(还有"谁在赚钱")、全部市场、地址页、轮次复盘、单轮、观察列表; 导出的 CSV 里也有一列。点"盘前成交"表头按它从大到小排, 再点一下从小到大; 手机、平板上这一列收起来了, 在表格上面的"排序"里选"盘前成交 降序 / 升序", 这一列会显示出来。'),
+        h('p', '全部市场里的"前 10 名占"、"API 用户占"和每个地址的"占全部": 分子是这些地址的成交额(挂单 + 吃单), 分母是所有地址成交额之和(也是两边都算), 所有地址加起来正好 100%。不拿上面只算吃单那一边的"全部成交额"当分母, 不然一笔撮合两边都在分子里时会算两次, 比例偏高、能超过 100%。'),
         h('p.muted', '轮次复盘那一页的"成交额"是 Polymarket 自己给的数, 盘前成交额和它的比例(鼠标停上去看)按我们统计的成交算。'))));
       el.appendChild(ui.card('地址的交易类型', h('div',
         h('p', '排行榜的\"类型\"列、对手方的类型、地址页的\"交易类型\"卡片, 都是按这个地址在所选日期、这个市场里的成交推断它像哪类交易者, 不是平台给的身份。十类从上往下看, 第一条对上的就是:'),
