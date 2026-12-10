@@ -86,13 +86,15 @@
     var p = (pre || 0) * 100 / vol;
     if (!(p > 0)) return '0%';
     if (p < 0.1) return '<0.1%';
-    return (p < 10 ? p.toFixed(1) : String(Math.round(p))) + '%';
+    // 10% 以下留一位小数; 先舍入再看, 9.97% 写 10% 不写 10.0%
+    var r = p < 10 ? Math.round(p * 10) / 10 : Math.round(p);
+    return (r < 10 ? r.toFixed(1) : String(r)) + '%';
   };
-  // 表格里的一格盘前成交额: 金额 + 占成交额的比例(没有盘前成交的淡一点)
+  // 表格里的一格盘前成交额: 金额 + 占成交额的比例(没有盘前成交的淡一点; 手机上按它排序时这一列才显示, 只写金额, 不然表太宽)
   ui.preCell = function (pre, vol) {
     if (pre == null) return h('span.muted', '–');
     if (!(pre > 0)) return h('span.muted', '0');
-    return h('span.nw', fmt.money(pre, 0), h('small.muted', ' ' + ui.prePct(pre, vol)));
+    return h('span.nw', fmt.money(pre, 0), h('small.muted.hide-s', ' ' + ui.prePct(pre, vol)));
   };
   ui.preTip = '盘前成交额: 开盘前(成交时间早于这一轮开盘)成交的金额, 和成交额同一个口径; 小字是占成交额的比例';
   ui.empty = function (text) { return h('p.empty', text); };
@@ -204,9 +206,14 @@
 
   // 能排序的表: cols = [{label, key, num, get(row) 排序用, cell(row, i), cls}], opts = {id, limit, rowClick, sortKey, desc, urlSort, onSort}
   // id: 这一页里固定的表名(记排序用, 每个调用的地方都给); urlSort: sortKey 来自地址栏, 以地址栏为准, 不用记住的排序
+  // 点表头排序, 再点一下反过来。窄屏(平板、手机)上 hide-m / hide-s 的列收起来了, 点不到表头: 行多的表上面放一个"排序"下拉框,
+  // 收起的列也能降序 / 升序排; 正在按它排序的列不收起, 看得到排的是什么(名次列除外: 窄屏上名次写在地址前面)
   ui.table = function (cols, rows, opts) {
     opts = opts || {};
     var state = { key: opts.sortKey || null, desc: opts.desc !== false, limit: opts.limit || 200 };
+    var sortable = cols.filter(function (c) { return c.get; });
+    var hides = /\bhide-[ms]\b/g;
+    var menu = rows.length > 5 && sortable.some(function (c) { return /\bhide-[ms]\b/.test(c.cls || ''); });
     // 排序、显示了多少行按"这一页 + 哪张表"记住: 后台刷新、返回这一页时不会被冲掉(app.js 每次画页面前设 ctxKey)
     var memKey = (PB.ctxKey || '') + '|' + (opts.id || 't' + (PB.tableSeq = (PB.tableSeq || 0) + 1));
     var saved = PB.tableMem && PB.tableMem[memKey];
@@ -236,24 +243,46 @@
       cache = { key: state.key, desc: state.desc, out: tmp.map(function (t) { return t.r; }) };
       return cache.out;
     }
+    function setSort(key, desc) {
+      state.key = key;
+      state.desc = desc;
+      if (opts.onSort) opts.onSort(state.key, state.desc);
+      remember();
+      draw();
+    }
+    // 窄屏用的排序下拉框: 每一列降序 / 升序各一项, 选中的是现在的排序
+    function sortMenu() {
+      // 没排序(或地址栏里的排序列不认识)时先写"默认顺序", 不然看着像选了第一项
+      var known = sortable.some(function (c) { return c.key === state.key; });
+      var sel = h('select', { 'aria-label': '排序', onchange: function () { var v = sel.value.split('|'); setSort(v[0], v[1] === 'd'); } },
+        known ? null : h('option', { value: '', selected: true, disabled: true }, '默认顺序'),
+        sortable.map(function (c) {
+          return [['d', '降序 ↓'], ['a', '升序 ↑']].map(function (o) {
+            return h('option', { value: c.key + '|' + o[0], selected: c.key === state.key && state.desc === (o[0] === 'd') }, c.label + ' ' + o[1]);
+          });
+        }));
+      return h('div.sortbar', h('label', '排序', sel));
+    }
     function draw() {
       wrap.innerHTML = '';
       if (opts.note) wrap.appendChild(h('p.muted.tnote', opts.note));
+      if (menu) wrap.appendChild(sortMenu());
       var list = sorted();
-      var head = h('tr', cols.map(function (c) {
+      // 每一列的 class; 正在按它排序的列去掉 hide-m / hide-s
+      var cls = cols.map(function (c) {
+        var s = c.cls || '';
+        if (c.key === state.key && !/\brank\b/.test(s)) s = s.replace(hides, '').trim();
+        return s ? '.' + s : '';
+      });
+      var head = h('tr', cols.map(function (c, j) {
         var on = state.key === c.key;
-        return h('th' + (c.num ? '.num' : '') + (c.get ? '.sortable' : '') + (c.cls ? '.' + c.cls : ''), {
-          onclick: c.get ? function () {
-            if (state.key === c.key) state.desc = !state.desc; else { state.key = c.key; state.desc = c.num !== false; }
-            if (opts.onSort) opts.onSort(state.key, state.desc);
-            remember();
-            draw();
-          } : null, title: c.tip || null
+        return h('th' + (c.num ? '.num' : '') + (c.get ? '.sortable' : '') + cls[j], {
+          onclick: c.get ? function () { setSort(c.key, on ? !state.desc : c.num !== false); } : null, title: c.tip || null
         }, c.label, on ? (state.desc ? ' ↓' : ' ↑') : '');
       }));
       var body = h('tbody', list.slice(0, state.limit).map(function (r, i) {
-        var tr = h('tr' + (opts.rowClick ? '.click' : '') + (opts.rowClass ? opts.rowClass(r) : ''), cols.map(function (c) {
-          return h('td' + (c.num ? '.num' : '') + (c.cls ? '.' + c.cls : ''), c.cell(r, i));
+        var tr = h('tr' + (opts.rowClick ? '.click' : '') + (opts.rowClass ? opts.rowClass(r) : ''), cols.map(function (c, j) {
+          return h('td' + (c.num ? '.num' : '') + cls[j], c.cell(r, i));
         }));
         if (opts.rowClick) tr.addEventListener('click', function (e) { if (e.target.closest('a,button,input,.editable')) return; opts.rowClick(r); });
         return tr;
@@ -377,11 +406,11 @@
         if (!whoList) {
           var groups = {};
           rows.forEach(function (r) {
-            var g = groups[r.kind] || (groups[r.kind] = { kind: r.kind, n: 0, win: 0, pnl: 0, volume: 0 });
-            g.n++; g.pnl += r.pnl; g.volume += r.volume;
+            var g = groups[r.kind] || (groups[r.kind] = { kind: r.kind, n: 0, win: 0, pnl: 0, volume: 0, pre: 0 });
+            g.n++; g.pnl += r.pnl; g.volume += r.volume; g.pre += r.pre_volume || 0;
             if (r.pnl > 0) g.win++;
           });
-          whoList = ui.styles().map(function (k) { return groups[k.kind] || { kind: k.kind, n: 0, win: 0, pnl: 0, volume: 0 }; });
+          whoList = ui.styles().map(function (k) { return groups[k.kind] || { kind: k.kind, n: 0, win: 0, pnl: 0, volume: 0, pre: 0 }; });
         }
         var list = whoList;
         whoBox.appendChild(ui.table([
@@ -392,7 +421,9 @@
           { label: '盈利占比', key: 'w', num: true, get: function (g) { return g.n ? g.win / g.n : -1; }, cell: function (g) { return g.n ? fmt.pct(g.win, g.n) : '–'; }, tip: '这一类里在赚钱的地址占多少' },
           { label: '合计盈亏', key: 'p', num: true, get: function (g) { return g.pnl; }, cell: function (g) { return g.n ? ui.money(g.pnl) : h('span.muted', '–'); } },
           { label: '平均每个', key: 'a', num: true, cls: 'hide-s', get: function (g) { return g.n ? g.pnl / g.n : null; }, cell: function (g) { return g.n ? ui.money(g.pnl / g.n) : h('span.muted', '–'); } },
-          { label: '成交额', key: 'v', num: true, cls: 'hide-m', get: function (g) { return g.volume; }, cell: function (g) { return fmt.money(g.volume, 0); } }
+          { label: '成交额', key: 'v', num: true, cls: 'hide-m', get: function (g) { return g.volume; }, cell: function (g) { return fmt.money(g.volume, 0); } },
+          { label: '盘前成交', key: 'pre', num: true, cls: 'hide-m', tip: ui.preTip + '(这一类地址的挂单 + 吃单)', get: function (g) { return g.n ? g.pre : null; },
+            cell: function (g) { return g.n ? ui.preCell(g.pre, g.volume) : h('span.muted', '–'); } }
         ], list, {
           id: 'who', sortKey: whoSort.key, desc: whoSort.desc,
           onSort: function (key, desc) { whoSort = { key: key, desc: desc }; PB.store.set('whoSort', whoSort); },
@@ -501,6 +532,8 @@
         box.innerHTML = '';
         var rankCol = { label: '名次', key: 'rank', num: true, get: rk, cell: function (r) { return String(rk(r)); }, cls: 'rank hide-s' };
         var whoCol = { label: '地址', key: 'who', cell: function (r) { return h('span.nw', h('span.show-s.muted', '#' + rk(r) + ' '), ui.who(r.wallet, r.name)); } };
+        var preCol = { label: '盘前成交', key: 'pre', num: true, get: function (r) { return r.pre_volume; }, cell: function (r) { return ui.preCell(r.pre_volume, r.volume); }, cls: 'hide-m',
+          tip: ui.preTip + '(这个地址: 挂单 + 吃单)' };
         if (byVol) {
           box.appendChild(ui.table([
             rankCol, whoCol,
@@ -509,8 +542,7 @@
               tip: '它参与的成交额 / 全部市场成交额(每笔成交买卖两边各算一次, 一个地址最多 100%)' },
             { label: '挂单占比', key: 'maker', num: true, get: function (r) { return r.maker / Math.max(1e-9, r.volume); }, cell: function (r) { return fmt.pct(r.maker, r.volume); }, cls: 'hide-s',
               tip: '挂单(maker)成交额占它成交额的比例; 剩下的是吃单' },
-            { label: '盘前成交', key: 'pre', num: true, get: function (r) { return r.pre_volume; }, cell: function (r) { return ui.preCell(r.pre_volume, r.volume); }, cls: 'hide-m',
-              tip: ui.preTip + '(这个地址: 挂单 + 吃单)' },
+            preCol,
             { label: '盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
             { label: '轮数', key: 'rounds', num: true, get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); }, cls: 'hide-m' },
             marketCol
@@ -521,6 +553,7 @@
           rankCol, whoCol,
           { label: '总盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
           { label: '成交额', key: 'vol', num: true, get: function (r) { return r.volume; }, cell: function (r) { return fmt.money(r.volume, 0); }, cls: 'hide-s' },
+          preCol,
           { label: '轮数', key: 'rounds', num: true, get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); }, cls: 'hide-s' },
           { label: '胜率', key: 'win', num: true, get: function (r) { return r.wins / Math.max(1, r.rounds); }, cell: function (r) { return fmt.pct(r.wins, r.rounds); }, cls: 'hide-m' },
           marketCol
@@ -1225,7 +1258,8 @@
       el.appendChild(ui.card('成交额 / 盘前成交额', h('div.prose',
         h('p', '成交额 = 份数 × 成交价, 买入、卖出都算。一个地址的成交额是它挂单成交的加上吃单成交的; 一个市场(或一轮)的成交额只按吃单那一边算, 每笔撮合算一次(挂单那一边是它的对手, 再算一遍就重复了)。'),
         h('p', '盘前成交额是其中开盘前成交的部分: 成交时间早于这一轮的开盘时刻。涨跌市场开盘前就能挂单、成交, 这部分就是盘前。口径和成交额一样: 地址是挂单 + 吃单, 市场是吃单那一边, 所以比例可以直接和成交额比。'),
-        h('p.muted', '排行榜、全部市场(按成交额)、地址页、轮次复盘、单轮、观察列表都列了盘前成交额; 导出的 CSV 里也有一列。轮次复盘那一页的"成交额"是 Polymarket 自己给的数, 盘前成交额和它的比例(鼠标停上去看)按我们统计的成交算。'))));
+        h('p', '列了成交额的表基本都有一列"盘前成交": 排行榜(还有"谁在赚钱")、全部市场、地址页、轮次复盘、单轮、观察列表; 导出的 CSV 里也有一列。点"盘前成交"表头按它从大到小排, 再点一下从小到大; 手机、平板上这一列收起来了, 在表格上面的"排序"里选"盘前成交 降序 / 升序", 这一列会显示出来。'),
+        h('p.muted', '轮次复盘那一页的"成交额"是 Polymarket 自己给的数, 盘前成交额和它的比例(鼠标停上去看)按我们统计的成交算。'))));
       el.appendChild(ui.card('地址的交易类型', h('div',
         h('p', '排行榜的\"类型\"列、对手方的类型、地址页的\"交易类型\"卡片, 都是按这个地址在所选日期、这个市场里的成交推断它像哪类交易者, 不是平台给的身份。十类从上往下看, 第一条对上的就是:'),
         ui.table([
@@ -1241,7 +1275,8 @@
           { label: '说明', key: 'm', cell: function (k) { return h('span.muted', ui.walletKinds[k].tip); } }
         ], ['eoa', 'deposit', 'proxy', 'safe', 'contract'], { id: 'help-wallets', limit: 20 }),
         h('p.muted', '能断定的只有私钥钱包: 它肯定是 API 用户。用存款钱包 / 邮箱代理 / Safe 的, 有人在网页上点, 也有人用 API 下单(很多做市商就是), 链上看不出来, 要看它的交易类型(挂单占比、参与率等)自己判断。钱包类型查一次就存进缓存, 新地址后台会接着查, 成交额大的先查。'))));
-      el.appendChild(ui.card('快捷键', h('div.prose', h('p', '1–7 换页面 · ← → 前一天 / 后一天 · / 搜索'))));
+      el.appendChild(ui.card('快捷键', h('div.prose', h('p', '1–7 换页面 · ← → 前一天 / 后一天 · / 搜索'),
+        h('p.muted', '表格: 点表头排序, 再点一下反过来(↓ 降序 / ↑ 升序); 手机、平板上收起来的列在表格上面的"排序"里选。'))));
     }
   };
 })();
