@@ -278,6 +278,14 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
         eprintln!("同步完了(这次拉了 {n} 轮)");
     }
     let store = engine.open_store()?;
+    // 老缓存升级后盘前成交额还没补算完的(看板在后台慢慢算): 这里先算完再出结果
+    loop {
+        let (did, left) = store.backfill_pre_volume(sync::PRE_BATCH).map_err(|e| e.to_string())?;
+        if did == 0 || left == 0 {
+            break;
+        }
+        eprintln!("补算盘前成交额: 还剩 {left} 轮 ……");
+    }
     let v = report::board(&store, m, &first, &end)?;
     let prog = report::progress(&store, m, &first, &end, Clock::now())?;
     let rows = v["rows"].as_array().cloned().unwrap_or_default();
