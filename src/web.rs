@@ -1,27 +1,43 @@
-//! 网页看板: 一个小 HTTP 服务, 页面文件打在程序里; 数据接口都在 `/api/` 下面, 返回 JSON。
+//! 网页看板: 基于 tokio + hyper 1 的 HTTP 服务, 带连接与读写超时、并发限制和优雅停机; 页面文件打在程序里。
 //!
 //! 大的接口(排行榜、全部市场、对手方)按"数据指纹"缓存: 只有这个市场这段日期的数据真的变了才重算,
-//! 同一个请求同时只算一次; 返回时按浏览器支持用 gzip 压缩。
+//! 同一个请求同时只算一次; 返回时按浏览器支持用 gzip 压缩(缓存仅保存压缩字节控内存)。
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::{Body as HttpBody, Incoming};
+use hyper::header::{HeaderName, HeaderValue};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tiny_http::{Header, Method, Request, Response, Server};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Semaphore};
+use tokio::time::{timeout, Sleep};
 
 use crate::clock::Clock;
 use crate::markets::{self, Market};
 use crate::report;
 use crate::store::{Agg, Store};
 use crate::sync::{lock, Engine};
+use crate::versus::Styles;
 
 const INDEX: &str = include_str!("../web/index.html");
 const LOGIN: &str = include_str!("../web/login.html");
@@ -36,10 +52,8 @@ const JS_APP: &str = include_str!("../web/js/app.js");
 /// 严格内容安全策略(所有页面无内联脚本、无内联样式)
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
-/// 缓存最多占多少内存(原文 + 贴好钱包类型的 + 压缩的)
-const CACHE_BYTES: usize = 384 << 20;
 /// 钱包类型有新查出来的, 最多隔多久重新贴一遍
-const RETAG_SECS: i64 = 30;
+const RETAG_SECS: i64 = 90;
 /// 登录会话多久过期
 const SESSION_SECS: i64 = 30 * 86_400;
 /// 最多同时保留多少个活跃登录会话
@@ -48,14 +62,25 @@ const MAX_SESSIONS: usize = 64;
 const LOGIN_TRIES: u32 = 8;
 /// 失败计数表最大条目数
 const MAX_LOGIN_FAILS: usize = 10_000;
-/// PBKDF2-HMAC-SHA256 迭代次数
+/// PBKDF2-HMAC-SHA256 迭代次数与口令字节上限
 const PBKDF2_ITERS: u32 = 100_000;
-/// 观察列表 / 备注名最大条目数
+const MAX_PASSWORD_BYTES: usize = 512;
+/// 观察列表 / 备注名最大条目数与字符上限
 const MAX_WATCH: usize = 2000;
 const MAX_REMARKS: usize = 2000;
-/// 请求体上限
+const MAX_REMARK_CHARS: usize = 40;
+const MAX_WATCH_NOTE_CHARS: usize = 200;
+/// 请求体上限与超时
 const LOGIN_BODY_LIMIT: usize = 4096;
 const API_BODY_LIMIT: usize = 64 * 1024;
+const MAX_CONNS: usize = 256;
+const MAX_CONCURRENT_LOGINS: usize = 4;
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const BLOCKING_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const FLIGHT_READ_TIMEOUT: Duration = Duration::from_secs(90);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct WebConfig {
     pub host: String,
@@ -64,6 +89,7 @@ pub struct WebConfig {
     pub watch_path: PathBuf,
     pub remarks_path: PathBuf,
     pub threads: usize,
+    pub cache_mb: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -93,9 +119,8 @@ impl Asset {
     }
 }
 
-/// 一份缓存好的响应
+/// 一份缓存好的响应(仅保留 gzip 压缩字节, 极大降低多市场大查询内存占用)
 struct Body {
-    json: Arc<Vec<u8>>,
     gz: Arc<Vec<u8>>,
 }
 
@@ -106,22 +131,22 @@ struct Entry {
     kver: u64,
     tagged_at: i64,
     used: i64,
-    /// 没贴钱包类型的原文(钱包类型变了从这里重新贴, 不用重算)
-    plain: Arc<Vec<u8>>,
+    /// 没贴钱包类型的原文(gzip 压缩存储; 钱包类型变了解压重贴)
+    plain_gz: Arc<Vec<u8>>,
     body: Arc<Body>,
 }
 
 impl Entry {
     fn bytes(&self) -> usize {
-        self.plain.len() + self.body.json.len() + self.body.gz.len()
+        self.plain_gz.len() + self.body.gz.len()
     }
 }
 
-/// 一个市场一段日期按地址的合计(排行榜、地址页名次、观察列表、对手方、导出都用它)
+/// 一个市场一段日期按地址的合计(排行榜、地址页名次、观察列表、导出都用它)
 pub struct BoardData {
     pub rows: Vec<Agg>,
     pub days: crate::style::DayHours,
-    pub styles: crate::versus::Styles,
+    pub styles: Styles,
     /// 地址 → 在 rows 里第几个
     pub index: HashMap<String, usize>,
 }
@@ -172,6 +197,9 @@ impl AuthSecret {
     }
 
     fn verify(&self, given: &str) -> bool {
+        if given.len() > MAX_PASSWORD_BYTES {
+            return false;
+        }
         let d = pbkdf2_hmac_sha256(given.as_bytes(), &self.salt, PBKDF2_ITERS);
         ct_eq(&d, &self.derived)
     }
@@ -260,9 +288,11 @@ struct State {
     watch_path: PathBuf,
     remarks_path: PathBuf,
     sessions_path: PathBuf,
+    /// 锁顺序严格保持: files -> sessions(绝不可反序)
     files: Mutex<()>,
     assets: HashMap<&'static str, Asset>,
     cache: Mutex<HashMap<String, Entry>>,
+    cache_bytes: usize,
     /// 同一个 key 同时只算一次
     gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     boards: Mutex<Memo<BoardData>>,
@@ -281,6 +311,9 @@ struct State {
     trusted_proxies: Vec<Cidr>,
     /// 强制 Cookie 带 Secure 并下发 HSTS
     force_secure_cookie: bool,
+    /// 控制并发登录与阻塞业务工作槽位
+    blocking_sem: Arc<Semaphore>,
+    login_sem: Arc<Semaphore>,
 }
 
 fn sha(data: &[u8]) -> [u8; 32] {
@@ -290,41 +323,57 @@ fn sha(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        let h = sha(key);
-        k[..32].copy_from_slice(&h);
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
+struct HmacKey {
+    ipad: Sha256,
+    opad: Sha256,
+}
 
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer.finalize());
-    out
+impl HmacKey {
+    fn new(key: &[u8]) -> Self {
+        let mut k = [0u8; 64];
+        if key.len() > 64 {
+            k[..32].copy_from_slice(&sha(key));
+        } else {
+            k[..key.len()].copy_from_slice(key);
+        }
+        let mut ib = [0x36u8; 64];
+        let mut ob = [0x5cu8; 64];
+        for i in 0..64 {
+            ib[i] ^= k[i];
+            ob[i] ^= k[i];
+        }
+        let mut ipad = Sha256::new();
+        ipad.update(ib);
+        let mut opad = Sha256::new();
+        opad.update(ob);
+        Self { ipad, opad }
+    }
+
+    fn mac(&self, msg: &[u8]) -> [u8; 32] {
+        let mut inner = self.ipad.clone();
+        inner.update(msg);
+        let inner_hash = inner.finalize();
+        let mut outer = self.opad.clone();
+        outer.update(inner_hash);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&outer.finalize());
+        out
+    }
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    HmacKey::new(key).mac(msg)
 }
 
 fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iters: u32) -> [u8; 32] {
+    let hmac = HmacKey::new(password);
     let mut block = Vec::with_capacity(salt.len() + 4);
     block.extend_from_slice(salt);
     block.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(password, &block);
+    let mut u = hmac.mac(&block);
     let mut out = u;
     for _ in 1..iters.max(1) {
-        u = hmac_sha256(password, &u);
+        u = hmac.mac(&u);
         for (o, x) in out.iter_mut().zip(u.iter()) {
             *o ^= *x;
         }
@@ -359,10 +408,114 @@ fn bind_addr(host: &str, port: u16) -> String {
     }
 }
 
-pub fn serve(engine: Arc<Engine>, cfg: WebConfig) -> Result<(), String> {
-    let addr = bind_addr(&cfg.host, cfg.port);
-    let server = Server::http(&addr).map_err(|e| format!("在 {addr} 上启动不了网页服务: {e}"))?;
-    // 只在本机开放时检查 Host(防别的网站用 DNS 重绑定读本机看板); POLY_ALLOWED_HOSTS 可以再加, 设成 * 不查
+/// 带分级读/写超时的异步 IO 包装(空闲 15s, 请求执行中 90s, 写 15s, 彻底杜绝 Slowloris / 慢速写阻塞)
+struct IdleIo<S> {
+    inner: S,
+    in_flight: Arc<AtomicBool>,
+    read_sleep: Option<(bool, Pin<Box<Sleep>>)>,
+    write_sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> IdleIo<S> {
+    fn new(inner: S, in_flight: Arc<AtomicBool>) -> Self {
+        Self { inner, in_flight, read_sleep: None, write_sleep: None }
+    }
+
+    fn drive_write_timer(sleep_slot: &mut Option<Pin<Box<Sleep>>>, cx: &mut Context<'_>) -> Poll<()> {
+        if sleep_slot.is_none() {
+            *sleep_slot = Some(Box::pin(tokio::time::sleep(WRITE_TIMEOUT)));
+        }
+        let s = sleep_slot.as_mut().unwrap();
+        match s.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                *sleep_slot = None;
+                Poll::Ready(())
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for IdleIo<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let me = self.get_mut();
+        match Pin::new(&mut me.inner).poll_read(cx, buf) {
+            Poll::Ready(res) => {
+                me.read_sleep = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                let busy = me.in_flight.load(Ordering::Acquire);
+                let dur = if busy { FLIGHT_READ_TIMEOUT } else { IDLE_READ_TIMEOUT };
+                let reset = me.read_sleep.as_ref().map(|(b, _)| *b != busy).unwrap_or(true);
+                if reset {
+                    me.read_sleep = Some((busy, Box::pin(tokio::time::sleep(dur))));
+                }
+                let (_, sleep) = me.read_sleep.as_mut().unwrap();
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        me.read_sleep = None;
+                        Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout")))
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for IdleIo<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let me = self.get_mut();
+        match Pin::new(&mut me.inner).poll_write(cx, buf) {
+            Poll::Ready(res) => {
+                me.write_sleep = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => match Self::drive_write_timer(&mut me.write_sleep, cx) {
+                Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let me = self.get_mut();
+        match Pin::new(&mut me.inner).poll_flush(cx) {
+            Poll::Ready(res) => {
+                me.write_sleep = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => match Self::drive_write_timer(&mut me.write_sleep, cx) {
+                Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "flush timeout"))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let me = self.get_mut();
+        match Pin::new(&mut me.inner).poll_shutdown(cx) {
+            Poll::Ready(res) => {
+                me.write_sleep = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => match Self::drive_write_timer(&mut me.write_sleep, cx) {
+                Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "shutdown timeout"))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+struct InFlightGuard(Arc<AtomicBool>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn build_state(engine: Arc<Engine>, cfg: &WebConfig) -> Result<Arc<State>, String> {
     let extra = std::env::var("POLY_ALLOWED_HOSTS").unwrap_or_default();
     let allowed_hosts = if extra.trim() == "*" {
         None
@@ -398,7 +551,14 @@ pub fn serve(engine: Arc<Engine>, cfg: WebConfig) -> Result<(), String> {
     let sessions_path = cfg.watch_path.with_file_name("sessions.json");
     let now = Clock::now();
     let sessions: HashMap<String, i64> = if auth.is_some() {
-        load_json::<HashMap<String, i64>>(&sessions_path).into_iter().filter(|(_, exp)| *exp > now).collect()
+        load_json_checked::<HashMap<String, i64>>(&sessions_path)
+            .unwrap_or_else(|e| {
+                crate::log_ts("看板", &format!("读取会话文件失败, 将要求重新登录: {e}"));
+                HashMap::new()
+            })
+            .into_iter()
+            .filter(|(_, exp)| *exp > now)
+            .collect()
     } else {
         HashMap::new()
     };
@@ -412,18 +572,21 @@ pub fn serve(engine: Arc<Engine>, cfg: WebConfig) -> Result<(), String> {
     assets.insert("/js/views.js", Asset::new("text/javascript; charset=utf-8", JS_VIEWS, false));
     assets.insert("/js/versus.js", Asset::new("text/javascript; charset=utf-8", JS_VERSUS, false));
     assets.insert("/js/app.js", Asset::new("text/javascript; charset=utf-8", JS_APP, false));
-    let state = Arc::new(State {
+    let threads = cfg.threads.clamp(2, 64);
+    let cache_bytes = cfg.cache_mb.clamp(16, 512) << 20;
+    Ok(Arc::new(State {
         engine,
         auth,
-        watch_path: cfg.watch_path,
-        remarks_path: cfg.remarks_path,
+        watch_path: cfg.watch_path.clone(),
+        remarks_path: cfg.remarks_path.clone(),
         sessions_path,
         files: Mutex::new(()),
         assets,
         cache: Mutex::new(HashMap::new()),
+        cache_bytes,
         gates: Mutex::new(HashMap::new()),
-        boards: Mutex::new(Memo::new(24)),
-        overalls: Mutex::new(Memo::new(8)),
+        boards: Mutex::new(Memo::new(8)),
+        overalls: Mutex::new(Memo::new(3)),
         names: Mutex::new(None),
         sessions: Mutex::new(sessions),
         login_fails: Mutex::new(HashMap::new()),
@@ -431,52 +594,192 @@ pub fn serve(engine: Arc<Engine>, cfg: WebConfig) -> Result<(), String> {
         allowed_hosts,
         trusted_proxies,
         force_secure_cookie,
-    });
-    let shown = if cfg.host == "0.0.0.0" {
-        "127.0.0.1".to_string()
-    } else if cfg.host.contains(':') && !cfg.host.starts_with('[') {
-        format!("[{}]", cfg.host)
-    } else {
-        cfg.host.clone()
-    };
-    eprintln!("看板已启动: http://{shown}:{}/  (Ctrl+C 退出)", cfg.port);
-    let server = Arc::new(server);
-    let mut handles = Vec::new();
-    for _ in 0..cfg.threads.max(2) {
-        let server = server.clone();
-        let state = state.clone();
-        handles.push(std::thread::spawn(move || loop {
-            match server.recv() {
-                // 处理一个请求出了意外(panic)只断这一个连接, 线程接着干活
-                Ok(req) => {
-                    if let Err(p) = catch_unwind(AssertUnwindSafe(|| handle(&state, req))) {
-                        eprintln!("[看板] 处理请求时出了意外(已恢复): {}", crate::sync::panic_text(&*p));
-                    }
-                }
-                Err(_) => return,
+        blocking_sem: Arc::new(Semaphore::new(threads)),
+        login_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_LOGINS)),
+    }))
+}
+
+enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+async fn race2<A, B, FA: Future<Output = A>, FB: Future<Output = B>>(fa: FA, fb: FB) -> Either<A, B> {
+    tokio::pin!(fa);
+    tokio::pin!(fb);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = fa.as_mut().poll(cx) {
+            return Poll::Ready(Either::Left(v));
+        }
+        if let Poll::Ready(v) = fb.as_mut().poll(cx) {
+            return Poll::Ready(Either::Right(v));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let term = async {
+            if let Some(ref mut s) = sigterm {
+                let _ = s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
             }
-        }));
+        };
+        let _ = race2(tokio::signal::ctrl_c(), term).await;
     }
-    for h in handles {
-        let _ = h.join();
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
-    Ok(())
 }
 
-fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+async fn serve_listener<F: Future<Output = ()>>(listener: TcpListener, state: Arc<State>, shutdown_fut: F) {
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONNS));
+    let (tx, rx) = watch::channel(false);
+    tokio::pin!(shutdown_fut);
+    loop {
+        match race2(shutdown_fut.as_mut(), listener.accept()).await {
+            Either::Left(()) => {
+                let _ = tx.send(true);
+                break;
+            }
+            Either::Right(accepted) => {
+                let (stream, peer) = match accepted {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::log_ts("看板", &format!("accept 瞬态错误(继续监听): {e}"));
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let st = state.clone();
+                let mut rx_conn = rx.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = stream.set_nodelay(true);
+                    let in_flight = Arc::new(AtomicBool::new(false));
+                    let io = TokioIo::new(IdleIo::new(stream, in_flight.clone()));
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let st = st.clone();
+                        let inf = in_flight.clone();
+                        async move {
+                            inf.store(true, Ordering::Release);
+                            let _guard = InFlightGuard(inf);
+                            Ok::<_, std::convert::Infallible>(handle_async(&st, req, Some(peer.ip())).await)
+                        }
+                    });
+                    let conn = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HEADER_READ_TIMEOUT)
+                        .keep_alive(true)
+                        .serve_connection(io, svc);
+                    tokio::pin!(conn);
+                    if matches!(race2(conn.as_mut(), rx_conn.changed()).await, Either::Right(_)) {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = timeout(Duration::from_secs(5), conn.as_mut()).await;
+                    }
+                });
+            }
+        }
+    }
+    // 等待最多 5 秒让在途连接释放
+    let _ = timeout(Duration::from_secs(5), conn_sem.acquire_many(MAX_CONNS as u32)).await;
 }
 
-fn header_value(req: &Request, name: &'static str) -> Option<String> {
-    req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string())
+pub fn serve(engine: Arc<Engine>, cfg: WebConfig) -> Result<(), String> {
+    let addr = bind_addr(&cfg.host, cfg.port);
+    let state = build_state(engine, &cfg)?;
+    let max_blocking = cfg.threads.clamp(2, 64) + 12;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(4)
+        .max_blocking_threads(max_blocking)
+        .build()
+        .map_err(|e| format!("建不了异步运行时: {e}"))?;
+    rt.block_on(async move {
+        let listener = TcpListener::bind(&addr).await.map_err(|e| format!("在 {addr} 上启动不了网页服务: {e}"))?;
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(cfg.port);
+        let shown = if cfg.host == "0.0.0.0" {
+            "127.0.0.1".to_string()
+        } else if cfg.host.contains(':') && !cfg.host.starts_with('[') {
+            format!("[{}]", cfg.host)
+        } else {
+            cfg.host.clone()
+        };
+        crate::log_ts("看板", &format!("看板已启动: http://{shown}:{port}/  (Ctrl+C / SIGTERM 退出)"));
+        serve_listener(listener, state, wait_shutdown_signal()).await;
+        Ok(())
+    })
 }
 
-fn header_values(req: &Request, name: &'static str) -> Vec<String> {
-    req.headers().iter().filter(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string()).collect()
+#[derive(Clone)]
+struct ReqHead {
+    method: Method,
+    path: String,
+    query: HashMap<String, String>,
+    peer: Option<IpAddr>,
+    hosts: Vec<String>,
+    hosts_bad: bool,
+    xff: Vec<String>,
+    xfp: Vec<String>,
+    origin: Option<String>,
+    referer: Option<String>,
+    sec_fetch_site: Option<String>,
+    cookies: Vec<String>,
+    accept_gzip: bool,
+    if_none_match: Option<String>,
+    content_type: Option<String>,
 }
 
-fn accepts_gzip(req: &Request) -> bool {
-    header_value(req, "Accept-Encoding").map(|v| v.split(',').any(|p| p.trim().starts_with("gzip"))).unwrap_or(false)
+impl ReqHead {
+    fn from_req(req: &Request<Incoming>, peer: Option<IpAddr>) -> Self {
+        let uri_pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        let (path, raw_q) = uri_pq.split_once('?').unwrap_or((uri_pq, ""));
+        let h = req.headers();
+        let mut hosts = Vec::new();
+        let mut hosts_bad = false;
+        for v in h.get_all(hyper::header::HOST) {
+            match v.to_str() {
+                Ok(s) => hosts.push(s.to_string()),
+                Err(_) => hosts_bad = true,
+            }
+        }
+        let header_list = |name: &'static str| -> Vec<String> {
+            h.get_all(name).iter().filter_map(|v| v.to_str().ok().map(String::from)).collect()
+        };
+        let header_one = |name: HeaderName| -> Option<String> { h.get(name).and_then(|v| v.to_str().ok()).map(String::from) };
+        let accept_gzip = h
+            .get(hyper::header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.split(',').any(|p| p.trim().starts_with("gzip")))
+            .unwrap_or(false);
+        ReqHead {
+            method: req.method().clone(),
+            path: path.to_string(),
+            query: parse_query(raw_q),
+            peer,
+            hosts,
+            hosts_bad,
+            xff: header_list("x-forwarded-for"),
+            xfp: header_list("x-forwarded-proto"),
+            origin: header_one(hyper::header::ORIGIN),
+            referer: header_one(hyper::header::REFERER),
+            sec_fetch_site: h.get("sec-fetch-site").and_then(|v| v.to_str().ok()).map(String::from),
+            cookies: h.get_all(hyper::header::COOKIE).iter().filter_map(|v| v.to_str().ok().map(String::from)).collect(),
+            accept_gzip,
+            if_none_match: header_one(hyper::header::IF_NONE_MATCH),
+            content_type: header_one(hyper::header::CONTENT_TYPE),
+        }
+    }
 }
 
 fn gzip(data: &[u8], level: u32) -> Vec<u8> {
@@ -485,77 +788,73 @@ fn gzip(data: &[u8], level: u32) -> Vec<u8> {
     e.finish().unwrap_or_default()
 }
 
-/// 共享的字节(响应体不用再复制一份)
-struct Shared(Arc<Vec<u8>>);
-impl AsRef<[u8]> for Shared {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
+fn gunzip(gz: &[u8]) -> Option<Vec<u8>> {
+    let mut d = flate2::read::GzDecoder::new(gz);
+    let mut out = Vec::new();
+    d.read_to_end(&mut out).ok()?;
+    Some(out)
 }
 
-fn base_headers(secure: bool, ctype: &str, extra: &[(&str, String)]) -> Vec<Header> {
-    let mut hs = vec![
-        header("Content-Type", ctype),
-        header("X-Content-Type-Options", "nosniff"),
-        header("Referrer-Policy", "same-origin"),
-        header("X-Frame-Options", "DENY"),
-    ];
+fn build_response(secure: bool, status: u16, ctype: &str, body: Bytes, extra: &[(&str, String)]) -> Response<Full<Bytes>> {
+    let mut builder = Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+        .header(hyper::header::CONTENT_TYPE, ctype)
+        .header(hyper::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(hyper::header::REFERRER_POLICY, "same-origin")
+        .header(hyper::header::X_FRAME_OPTIONS, "DENY");
     if secure {
-        hs.push(header("Strict-Transport-Security", "max-age=31536000; includeSubDomains"));
+        builder = builder.header(hyper::header::STRICT_TRANSPORT_SECURITY, "max-age=31536000; includeSubDomains");
     }
     for (k, v) in extra {
-        hs.push(header(k, v));
+        if let (Ok(kn), Ok(kv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+            builder = builder.header(kn, kv);
+        }
     }
-    hs
+    builder.body(Full::new(body)).unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
-fn respond(secure: bool, req: Request, status: u16, ctype: &str, body: impl Into<Vec<u8>>, extra: &[(&str, String)]) {
-    let mut resp = Response::from_data(body.into()).with_status_code(status);
-    for h in base_headers(secure, ctype, extra) {
-        resp.add_header(h);
+fn send_gzip_or_plain(secure: bool, accept_gzip: bool, status: u16, ctype: &str, gz: &[u8], raw_opt: Option<&[u8]>, extra: &[(&str, String)]) -> Response<Full<Bytes>> {
+    let mut hs: Vec<(&str, String)> = extra.to_vec();
+    hs.push(("Vary", "Accept-Encoding".into()));
+    if accept_gzip {
+        hs.push(("Content-Encoding", "gzip".into()));
+        build_response(secure, status, ctype, Bytes::copy_from_slice(gz), &hs)
+    } else if let Some(raw) = raw_opt {
+        build_response(secure, status, ctype, Bytes::copy_from_slice(raw), &hs)
+    } else {
+        let raw = gunzip(gz).unwrap_or_default();
+        build_response(secure, status, ctype, Bytes::from(raw), &hs)
     }
-    let _ = req.respond(resp);
 }
 
-/// 发字节: 浏览器收 gzip 就发压缩好的
-fn send_bytes(secure: bool, req: Request, status: u16, ctype: &str, raw: Arc<Vec<u8>>, gz: Option<Arc<Vec<u8>>>, extra: &[(&str, String)]) {
-    let (data, zipped) = match gz {
-        Some(g) if accepts_gzip(&req) => (g, true),
-        _ => (raw, false),
-    };
-    let mut hs = base_headers(secure, ctype, extra);
-    hs.push(header("Vary", "Accept-Encoding"));
-    if zipped {
-        hs.push(header("Content-Encoding", "gzip"));
-    }
-    let len = data.len();
-    let resp = Response::new(tiny_http::StatusCode(status), hs, std::io::Cursor::new(Shared(data)), Some(len), None);
-    let _ = req.respond(resp);
-}
-
-fn serve_asset(secure: bool, req: Request, asset: &Asset) {
+fn serve_asset(secure: bool, head: &ReqHead, asset: &Asset) -> Response<Full<Bytes>> {
     let mut extra = vec![("Cache-Control", "no-cache".to_string()), ("ETag", asset.etag.clone())];
     if asset.csp {
         extra.push(("Content-Security-Policy", CSP.to_string()));
     }
-    if let Some(inm) = header_value(&req, "If-None-Match") {
+    if let Some(inm) = &head.if_none_match {
         if inm.split(',').any(|t| t.trim() == asset.etag || t.trim().trim_start_matches("W/") == asset.etag) {
-            respond(secure, req, 304, asset.ctype, Vec::new(), &extra);
-            return;
+            return build_response(secure, 304, asset.ctype, Bytes::new(), &extra);
         }
     }
-    send_bytes(secure, req, 200, asset.ctype, asset.raw.clone(), Some(asset.gz.clone()), &extra);
+    send_gzip_or_plain(secure, head.accept_gzip, 200, asset.ctype, &asset.gz, Some(&asset.raw), &extra)
 }
 
-fn json_resp(secure: bool, req: Request, status: u16, v: &Value) {
+fn json_resp(secure: bool, accept_gzip: bool, status: u16, v: &Value) -> Response<Full<Bytes>> {
     let raw = serde_json::to_vec(v).unwrap_or_default();
-    // 大的现压(快档); 小的不值得
-    let gz = if raw.len() > 8 * 1024 && accepts_gzip(&req) { Some(Arc::new(gzip(&raw, 1))) } else { None };
-    send_bytes(secure, req, status, "application/json; charset=utf-8", Arc::new(raw), gz, &[("Cache-Control", "no-store".into())]);
+    let extra = [("Cache-Control", "no-store".to_string()), ("Vary", "Accept-Encoding".to_string())];
+    if raw.len() > 8 * 1024 && accept_gzip {
+        let gz = gzip(&raw, 1);
+        let mut hs = extra.to_vec();
+        hs.push(("Content-Encoding", "gzip".into()));
+        build_response(secure, status, "application/json; charset=utf-8", Bytes::from(gz), &hs)
+    } else {
+        build_response(secure, status, "application/json; charset=utf-8", Bytes::from(raw), &extra)
+    }
 }
 
-fn err(secure: bool, req: Request, status: u16, msg: &str) {
-    json_resp(secure, req, status, &json!({"error": msg}));
+fn err_resp(secure: bool, accept_gzip: bool, status: u16, msg: &str) -> Response<Full<Bytes>> {
+    json_resp(secure, accept_gzip, status, &json!({"error": msg}))
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {
@@ -589,14 +888,12 @@ fn decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn cookie(req: &Request, name: &str) -> Option<String> {
-    for h in req.headers() {
-        if h.field.equiv("Cookie") {
-            for part in h.value.as_str().split(';') {
-                if let Some((k, v)) = part.trim().split_once('=') {
-                    if k == name {
-                        return Some(v.to_string());
-                    }
+fn cookie(cookies: &[String], name: &str) -> Option<String> {
+    for raw in cookies {
+        for part in raw.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                if k == name {
+                    return Some(v.to_string());
                 }
             }
         }
@@ -604,19 +901,25 @@ fn cookie(req: &Request, name: &str) -> Option<String> {
     None
 }
 
-fn read_body_limit(req: &mut Request, limit: usize) -> Result<String, (u16, String)> {
-    if req.body_length().map(|n| n > limit).unwrap_or(false) {
+async fn read_body_limit_async(body: Incoming, limit: usize, dur: Duration) -> Result<String, (u16, String)> {
+    if body.size_hint().lower() > limit as u64 {
         return Err((413, "请求体太大".into()));
     }
-    let mut buf = Vec::new();
-    req.as_reader()
-        .take((limit + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|_| bad("读取请求体失败"))?;
-    if buf.len() > limit {
+    let collected = match timeout(dur, Limited::new(body, limit).collect()).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            if e.is::<LengthLimitError>() {
+                return Err((413, "请求体太大".into()));
+            }
+            return Err(bad("读取请求体失败"));
+        }
+        Err(_) => return Err((408, "读取请求体超时".into())),
+    };
+    let bytes = collected.to_bytes();
+    if bytes.len() > limit {
         return Err((413, "请求体太大".into()));
     }
-    String::from_utf8(buf).map_err(|_| bad("请求体编码不对"))
+    String::from_utf8(bytes.to_vec()).map_err(|_| bad("请求体编码不对"))
 }
 
 /// 严格校验并提取 Host 头里的主机名(去掉合法端口, 转小写); 格式不对返回 None
@@ -681,18 +984,14 @@ fn is_trusted_proxy(state: &State, ip: IpAddr) -> bool {
     state.trusted_proxies.iter().any(|c| c.contains(ip))
 }
 
-fn peer_ip(req: &Request) -> Option<IpAddr> {
-    req.remote_addr().map(|a| canonical_ip(a.ip()))
-}
-
 /// 解析真实客户端 IP: 仅当直连对端在受信任代理网段时, 从右往左读 X-Forwarded-For 取第一个非代理 IP
-fn client_ip(state: &State, req: &Request) -> Option<IpAddr> {
-    let peer = peer_ip(req)?;
+fn client_ip(state: &State, head: &ReqHead) -> Option<IpAddr> {
+    let peer = head.peer.map(canonical_ip)?;
     if !is_trusted_proxy(state, peer) {
         return Some(rate_limit_ip(peer));
     }
     let mut hops: Vec<IpAddr> = Vec::new();
-    for h in header_values(req, "X-Forwarded-For") {
+    for h in &head.xff {
         for part in h.split(',') {
             if let Ok(ip) = part.trim().parse::<IpAddr>() {
                 hops.push(canonical_ip(ip));
@@ -704,25 +1003,52 @@ fn client_ip(state: &State, req: &Request) -> Option<IpAddr> {
             return Some(rate_limit_ip(*ip));
         }
     }
-    Some(rate_limit_ip(hops.first().copied().unwrap_or(peer)))
+    // 全私有链回退离代理最近的最后一跳, 绝不采信攻击者可控的最左端伪造值
+    Some(rate_limit_ip(hops.last().copied().unwrap_or(peer)))
 }
 
-fn is_https(state: &State, req: &Request) -> bool {
+fn is_https(state: &State, head: &ReqHead) -> bool {
     if state.force_secure_cookie {
         return true;
     }
-    let trusted = peer_ip(req)
-        .map(|ip| ip.is_loopback() || is_trusted_proxy(state, ip))
+    let trusted = head
+        .peer
+        .map(|ip| {
+            let ip = canonical_ip(ip);
+            ip.is_loopback() || is_trusted_proxy(state, ip)
+        })
         .unwrap_or(false);
     if !trusted {
         return false;
     }
-    header_value(req, "X-Forwarded-Proto")
-        .and_then(|v| v.split(',').next().map(|s| s.trim().eq_ignore_ascii_case("https")))
+    head.xfp
+        .last()
+        .and_then(|v| v.rsplit(',').next())
+        .map(|s| s.trim().eq_ignore_ascii_case("https"))
         .unwrap_or(false)
 }
 
-/// 比较 Origin / Referer 的 (scheme, authority) 与当前 Host 和协议是否同源
+fn normalize_authority(authority: &str, default_port: u16) -> String {
+    let a = authority.trim().to_ascii_lowercase();
+    let suffix = format!(":{default_port}");
+    if a.starts_with('[') {
+        if let Some(end) = a.find(']') {
+            let (base, tail) = a.split_at(end + 1);
+            if tail == suffix {
+                return base.to_string();
+            }
+        }
+        return a;
+    }
+    if let Some((host, port)) = a.split_once(':') {
+        if port.parse::<u16>().ok() == Some(default_port) {
+            return host.to_string();
+        }
+    }
+    a
+}
+
+/// 比较 Origin / Referer 的 (scheme, authority) 与当前 Host 和协议是否同源(忽略显式默认端口 :80 / :443)
 fn origin_matches(raw: &str, host: &str, expect_https: bool, allow_path: bool) -> bool {
     let s = raw.trim();
     let Some((scheme, rest)) = s.split_once("://") else { return false };
@@ -735,43 +1061,44 @@ fn origin_matches(raw: &str, host: &str, expect_https: bool, allow_path: bool) -
     } else {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     };
-    scheme_ok && authority.eq_ignore_ascii_case(host)
+    if !scheme_ok {
+        return false;
+    }
+    let def_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+    normalize_authority(authority, def_port) == normalize_authority(host, def_port)
 }
 
 /// 从别的网站发过来的写请求不收: 校验 Sec-Fetch-Site、Origin(或回退 Referer)以及协议
-fn same_origin(state: &State, req: &Request, host_raw: &str) -> bool {
-    if let Some(sfs) = header_value(req, "Sec-Fetch-Site") {
+fn same_origin(state: &State, head: &ReqHead, host_raw: &str) -> bool {
+    if let Some(sfs) = &head.sec_fetch_site {
         let v = sfs.trim().to_ascii_lowercase();
         if v != "same-origin" && v != "none" {
             return false;
         }
     }
-    let secure = is_https(state, req);
-    if let Some(origin) = header_value(req, "Origin") {
-        return origin_matches(&origin, host_raw, secure, false);
+    let secure = is_https(state, head);
+    if let Some(origin) = &head.origin {
+        return origin_matches(origin, host_raw, secure, false);
     }
-    if let Some(referer) = header_value(req, "Referer") {
-        return origin_matches(&referer, host_raw, secure, true);
+    if let Some(referer) = &head.referer {
+        return origin_matches(referer, host_raw, secure, true);
     }
     true
 }
 
-fn is_cross_site_fetch(req: &Request) -> bool {
-    header_value(req, "Sec-Fetch-Site")
-        .map(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+fn is_cross_site_fetch(head: &ReqHead) -> bool {
+    head.sec_fetch_site
+        .as_deref()
+        .map(|v| {
+            let v = v.trim();
+            !v.eq_ignore_ascii_case("same-origin") && !v.eq_ignore_ascii_case("none")
+        })
         .unwrap_or(false)
 }
 
-fn save_sessions(state: &State, map: &HashMap<String, i64>) {
-    let _g = lock(&state.files);
-    if let Err(e) = save_json(&state.sessions_path, map) {
-        eprintln!("[看板] {e}");
-    }
-}
-
-fn logged_in(state: &State, req: &Request) -> bool {
+fn logged_in(state: &State, head: &ReqHead) -> bool {
     let Some(auth) = &state.auth else { return true };
-    let Some(token) = cookie(req, "poly_session") else { return false };
+    let Some(token) = cookie(&head.cookies, "poly_session") else { return false };
     let key = auth.session_key(&token);
     let now = Clock::now();
     lock(&state.sessions).get(&key).map(|exp| *exp > now).unwrap_or(false)
@@ -785,192 +1112,291 @@ fn render_login(msg: Option<&str>) -> String {
     LOGIN.replace("<!--ERR-->", &block)
 }
 
-fn handle(state: &Arc<State>, mut req: Request) {
-    let url = req.url().to_string();
-    let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
-    let path = path.to_string();
-    let q = parse_query(query);
-    let method = req.method().clone();
-    let secure = is_https(state, &req);
+async fn handle_async(state: &Arc<State>, req: Request<Incoming>, peer: Option<IpAddr>) -> Response<Full<Bytes>> {
+    let head = ReqHead::from_req(&req, peer);
+    let secure = is_https(state, &head);
+    let (_, body) = req.into_parts();
 
-    if path == "/healthz" {
-        respond(secure, req, 200, "text/plain", "ok", &[]);
-        return;
+    if head.path == "/healthz" {
+        return build_response(secure, 200, "text/plain", Bytes::from_static(b"ok"), &[]);
     }
-    // 要求恰好一个合法 Host 头(RFC 9112)
-    let hosts = header_values(&req, "Host");
-    if hosts.len() != 1 {
-        respond(secure, req, 400, "text/plain; charset=utf-8", "缺少或重复的 Host 头", &[]);
-        return;
+    if head.hosts_bad || head.hosts.len() != 1 {
+        return build_response(secure, 400, "text/plain; charset=utf-8", Bytes::from("缺少或重复的 Host 头"), &[]);
     }
-    let host_raw = hosts[0].trim().to_string();
+    let host_raw = head.hosts[0].trim().to_string();
     let Some(host) = host_name(&host_raw) else {
-        respond(secure, req, 400, "text/plain; charset=utf-8", "Host 头格式不对", &[]);
-        return;
+        return build_response(secure, 400, "text/plain; charset=utf-8", Bytes::from("Host 头格式不对"), &[]);
     };
-    // 只认识的 Host(防 DNS 重绑定)
     if let Some(list) = &state.allowed_hosts {
         if !list.iter().any(|a| *a == host) {
-            respond(secure, req, 403, "text/plain; charset=utf-8", format!("不认识的 Host: {host}(要从别的域名访问, 设环境变量 POLY_ALLOWED_HOSTS)"), &[]);
-            return;
+            crate::log_ts("安全", &format!("拒绝未授权 Host 请求: {host}"));
+            return build_response(
+                secure,
+                403,
+                "text/plain; charset=utf-8",
+                Bytes::from(format!("不认识的 Host: {host}(要从别的域名访问, 设环境变量 POLY_ALLOWED_HOSTS)")),
+                &[],
+            );
         }
     }
-    // 写请求: 不收别的网站发来的
-    if method == Method::Post && !same_origin(state, &req, &host_raw) {
-        respond(secure, req, 403, "text/plain; charset=utf-8", "不接受从别的网站发来的请求", &[]);
-        return;
+    if head.method == Method::POST && !same_origin(state, &head, &host_raw) {
+        crate::log_ts("安全", &format!("拒绝跨站写请求 path={} origin={:?}", head.path, head.origin));
+        return build_response(secure, 403, "text/plain; charset=utf-8", Bytes::from("不接受从别的网站发来的请求"), &[]);
     }
 
     // 登录页样式(未登录时也要能读)
-    if path == "/login.css" && method == Method::Get {
+    if head.path == "/login.css" && head.method == Method::GET {
         if let Some(a) = state.assets.get("/login.css") {
-            serve_asset(secure, req, a);
-            return;
+            return serve_asset(secure, &head, a);
         }
     }
 
     // 登录
-    if path == "/login" {
+    if head.path == "/login" {
         let login_headers = [("Content-Security-Policy", CSP.to_string()), ("Cache-Control", "no-store".to_string())];
-        if method == Method::Post {
-            let Some(auth) = &state.auth else {
-                respond(secure, req, 303, "text/plain", "", &[("Location", "/".into())]);
-                return;
-            };
-            let ip = client_ip(state, &req);
+        if head.method == Method::POST {
+            if state.auth.is_none() {
+                return build_response(secure, 303, "text/plain", Bytes::new(), &[("Location", "/".into())]);
+            }
+            let ip = client_ip(state, &head);
             let now = Clock::now();
             if let Some(ip) = ip {
                 let mut f = lock(&state.login_fails);
                 f.retain(|_, (_, at)| now - *at < 600);
                 if f.get(&ip).map(|(n, _)| *n >= LOGIN_TRIES).unwrap_or(false) {
                     drop(f);
-                    respond(secure, req, 429, "text/html; charset=utf-8", render_login(Some("密码输错太多次了，请 10 分钟后再试")), &login_headers);
-                    return;
+                    return build_response(
+                        secure,
+                        429,
+                        "text/html; charset=utf-8",
+                        Bytes::from(render_login(Some("密码输错太多次了，请 10 分钟后再试"))),
+                        &login_headers,
+                    );
                 }
             }
-            let body = match read_body_limit(&mut req, LOGIN_BODY_LIMIT) {
+            let raw = match read_body_limit_async(body, LOGIN_BODY_LIMIT, BODY_READ_TIMEOUT).await {
                 Ok(b) => b,
-                Err((code, msg)) => {
-                    respond(secure, req, code, "text/plain; charset=utf-8", msg, &[]);
-                    return;
-                }
+                Err((code, msg)) => return build_response(secure, code, "text/plain; charset=utf-8", Bytes::from(msg), &[]),
             };
-            let form = parse_query(&body);
-            let given = form.get("password").cloned().unwrap_or_default();
-            if auth.verify(&given) {
-                let token = match random_token() {
-                    Ok(t) => t,
-                    Err(e) => {
-                        eprintln!("[看板] 生成登录令牌失败: {e}");
-                        respond(secure, req, 500, "text/plain; charset=utf-8", "生成登录会话失败，请稍后重试", &[]);
-                        return;
-                    }
-                };
-                if let Some(ip) = ip {
-                    lock(&state.login_fails).remove(&ip);
-                }
+            let Ok(permit) = state.login_sem.clone().try_acquire_owned() else {
+                return build_response(
+                    secure,
+                    429,
+                    "text/html; charset=utf-8",
+                    Bytes::from(render_login(Some("登录请求太频繁，请稍等几秒再试"))),
+                    &login_headers,
+                );
+            };
+            let st = state.clone();
+            let resp = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                handle_login_blocking(&st, ip, &raw, secure, &login_headers)
+            })
+            .await;
+            return match resp {
+                Ok(r) => r,
+                Err(_) => build_response(secure, 500, "text/plain; charset=utf-8", Bytes::from("登录处理出错"), &[]),
+            };
+        }
+        let msg = if head.query.get("bad").map(String::as_str) == Some("1") {
+            Some("密码不对，再试一次")
+        } else {
+            None
+        };
+        return build_response(secure, 200, "text/html; charset=utf-8", Bytes::from(render_login(msg)), &login_headers);
+    }
+
+    // 退出登录: 仅接受 POST
+    if head.path == "/logout" {
+        if head.method != Method::POST {
+            return build_response(secure, 405, "text/plain; charset=utf-8", Bytes::from("请用 POST 退出登录"), &[("Allow", "POST".into())]);
+        }
+        let st = state.clone();
+        let cookies = head.cookies.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let (Some(auth), Some(token)) = (&st.auth, cookie(&cookies, "poly_session")) {
+                let _fg = lock(&st.files);
                 let snapshot = {
-                    let mut s = lock(&state.sessions);
-                    s.retain(|_, exp| *exp > now);
-                    while s.len() >= MAX_SESSIONS {
-                        let Some(oldest) = s.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| k.clone()) else { break };
-                        s.remove(&oldest);
-                    }
-                    s.insert(auth.session_key(&token), now + SESSION_SECS);
+                    let mut s = lock(&st.sessions);
+                    s.remove(&auth.session_key(&token));
                     s.clone()
                 };
-                save_sessions(state, &snapshot);
-                let sec_flag = if secure { "; Secure" } else { "" };
-                respond(secure, req, 303, "text/plain", "", &[
-                    ("Location", "/".into()),
-                    ("Cache-Control", "no-store".into()),
-                    ("Set-Cookie", format!("poly_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECS}{sec_flag}")),
-                ]);
-            } else {
-                if let Some(ip) = ip {
-                    let mut f = lock(&state.login_fails);
-                    if f.len() >= MAX_LOGIN_FAILS && !f.contains_key(&ip) {
-                        f.retain(|_, (_, at)| now - *at < 600);
-                        while f.len() >= MAX_LOGIN_FAILS {
-                            let Some(old) = f.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) else { break };
-                            f.remove(&old);
-                        }
-                    }
-                    let e = f.entry(ip).or_insert((0, now));
-                    e.0 += 1;
-                    e.1 = now;
+                if let Err(e) = save_json(&st.sessions_path, &snapshot) {
+                    crate::log_ts("看板", &e);
                 }
-                respond(secure, req, 303, "text/plain", "", &[("Location", "/login?bad=1".into()), ("Cache-Control", "no-store".into())]);
             }
-            return;
-        }
-        let msg = match q.get("bad").map(String::as_str) {
-            Some("1") => Some("密码不对，再试一次"),
-            Some("2") => Some("密码输错太多次了，请 10 分钟后再试"),
-            _ => None,
-        };
-        respond(secure, req, 200, "text/html; charset=utf-8", render_login(msg), &login_headers);
-        return;
+        })
+        .await;
+        let sec_flag = if secure { "; Secure" } else { "" };
+        return build_response(
+            secure,
+            303,
+            "text/plain",
+            Bytes::new(),
+            &[
+                ("Location", "/login".into()),
+                ("Cache-Control", "no-store".into()),
+                ("Set-Cookie", format!("poly_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec_flag}")),
+            ],
+        );
     }
-    // 退出登录: 仅接受 POST(防跨站注销 Logout CSRF)
-    if path == "/logout" {
-        if method != Method::Post {
-            respond(secure, req, 405, "text/plain; charset=utf-8", "请用 POST 退出登录", &[("Allow", "POST".into())]);
-            return;
+
+    if state.auth.is_some() && !logged_in(state, &head) {
+        if head.path.starts_with("/api/") {
+            return err_resp(secure, head.accept_gzip, 401, "需要登录");
         }
-        if let (Some(auth), Some(token)) = (&state.auth, cookie(&req, "poly_session")) {
+        return build_response(
+            secure,
+            303,
+            "text/plain",
+            Bytes::new(),
+            &[("Location", "/login".into()), ("Cache-Control", "no-store".into())],
+        );
+    }
+
+    if head.method == Method::GET {
+        if let Some(a) = state.assets.get(head.path.as_str()) {
+            return serve_asset(secure, &head, a);
+        }
+    }
+    if !head.path.starts_with("/api/") {
+        return build_response(secure, 404, "text/plain; charset=utf-8", Bytes::from("没有这个页面"), &[]);
+    }
+    if is_cross_site_fetch(&head) {
+        crate::log_ts("安全", &format!("拒绝跨站 API 请求 path={} sfs={:?}", head.path, head.sec_fetch_site));
+        return err_resp(secure, head.accept_gzip, 403, "不接受跨站接口请求");
+    }
+
+    let req_body = if head.method == Method::POST {
+        let ctype = head.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
+        if !ctype.trim_start().starts_with("application/json") {
+            return err_resp(secure, head.accept_gzip, 415, "要用 JSON 发(Content-Type: application/json)");
+        }
+        match read_body_limit_async(body, API_BODY_LIMIT, BODY_READ_TIMEOUT).await {
+            Ok(b) => Some(b),
+            Err((code, msg)) => return err_resp(secure, head.accept_gzip, code, &msg),
+        }
+    } else {
+        None
+    };
+
+    let Ok(Ok(permit)) = timeout(BLOCKING_WAIT_TIMEOUT, state.blocking_sem.clone().acquire_owned()).await else {
+        return err_resp(secure, head.accept_gzip, 503, "服务忙，请稍后重试");
+    };
+    let st = state.clone();
+    let accept_gz = head.accept_gzip;
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match catch_unwind(AssertUnwindSafe(|| api(&st, &head.method, &head.path, &head.query, req_body.as_deref()))) {
+            Ok(Ok(Reply::Json(v))) => json_resp(secure, accept_gz, 200, &v),
+            Ok(Ok(Reply::Cached(b))) => send_gzip_or_plain(secure, accept_gz, 200, "application/json; charset=utf-8", &b.gz, None, &[("Cache-Control", "no-store".into())]),
+            Ok(Ok(Reply::Csv(name, body))) => build_response(
+                secure,
+                200,
+                "text/csv; charset=utf-8",
+                Bytes::from(body),
+                &[
+                    ("Content-Disposition", format!("attachment; filename=\"{name}\"")),
+                    ("Cache-Control", "no-store".into()),
+                ],
+            ),
+            Ok(Err((code, msg))) => err_resp(secure, accept_gz, code, &msg),
+            Err(p) => {
+                crate::log_ts("看板", &format!("处理接口 panic 已恢复: {}", crate::sync::panic_text(&*p)));
+                err_resp(secure, accept_gz, 500, "服务内部出错，请稍后重试")
+            }
+        }
+    })
+    .await;
+    match res {
+        Ok(r) => r,
+        Err(_) => err_resp(secure, accept_gz, 500, "服务内部出错，请稍后重试"),
+    }
+}
+
+fn handle_login_blocking(state: &State, ip: Option<IpAddr>, raw: &str, secure: bool, login_headers: &[(&str, String)]) -> Response<Full<Bytes>> {
+    let Some(auth) = &state.auth else {
+        return build_response(secure, 303, "text/plain", Bytes::new(), &[("Location", "/".into())]);
+    };
+    let now = Clock::now();
+    // 原子检查并预扣失败次数, 避免并发请求在 PBKDF2 完成前突破 LOGIN_TRIES 限制
+    if let Some(ip) = ip {
+        let mut f = lock(&state.login_fails);
+        f.retain(|_, (_, at)| now - *at < 600);
+        if f.get(&ip).map(|(n, _)| *n >= LOGIN_TRIES).unwrap_or(false) {
+            crate::log_ts("安全", &format!("IP {ip} 登录已锁定(429)"));
+            return build_response(
+                secure,
+                429,
+                "text/html; charset=utf-8",
+                Bytes::from(render_login(Some("密码输错太多次了，请 10 分钟后再试"))),
+                login_headers,
+            );
+        }
+        if f.len() >= MAX_LOGIN_FAILS && !f.contains_key(&ip) {
+            while f.len() >= MAX_LOGIN_FAILS {
+                let Some(old) = f.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) else { break };
+                f.remove(&old);
+            }
+        }
+        let e = f.entry(ip).or_insert((0, now));
+        e.0 += 1;
+        e.1 = now;
+    }
+
+    let form = parse_query(raw);
+    let given = form.get("password").cloned().unwrap_or_default();
+    if auth.verify(&given) {
+        let token = match random_token() {
+            Ok(t) => t,
+            Err(e) => {
+                crate::log_ts("看板", &format!("生成登录令牌失败: {e}"));
+                return build_response(secure, 500, "text/plain; charset=utf-8", Bytes::from("生成登录会话失败，请稍后重试"), &[]);
+            }
+        };
+        if let Some(ip) = ip {
+            lock(&state.login_fails).remove(&ip);
+        }
+        {
+            let _fg = lock(&state.files);
             let snapshot = {
                 let mut s = lock(&state.sessions);
-                s.remove(&auth.session_key(&token));
+                s.retain(|_, exp| *exp > now);
+                while s.len() >= MAX_SESSIONS {
+                    let Some(oldest) = s.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| k.clone()) else { break };
+                    s.remove(&oldest);
+                }
+                s.insert(auth.session_key(&token), now + SESSION_SECS);
                 s.clone()
             };
-            save_sessions(state, &snapshot);
+            if let Err(e) = save_json(&state.sessions_path, &snapshot) {
+                crate::log_ts("看板", &e);
+            }
         }
         let sec_flag = if secure { "; Secure" } else { "" };
-        respond(secure, req, 303, "text/plain", "", &[
-            ("Location", "/login".into()),
-            ("Cache-Control", "no-store".into()),
-            ("Set-Cookie", format!("poly_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec_flag}")),
-        ]);
-        return;
-    }
-    if state.auth.is_some() && !logged_in(state, &req) {
-        if path.starts_with("/api/") {
-            err(secure, req, 401, "需要登录");
-        } else {
-            respond(secure, req, 303, "text/plain", "", &[("Location", "/login".into()), ("Cache-Control", "no-store".into())]);
+        build_response(
+            secure,
+            303,
+            "text/plain",
+            Bytes::new(),
+            &[
+                ("Location", "/".into()),
+                ("Cache-Control", "no-store".into()),
+                ("Set-Cookie", format!("poly_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECS}{sec_flag}")),
+            ],
+        )
+    } else {
+        if let Some(ip) = ip {
+            let cnt = lock(&state.login_fails).get(&ip).map(|(n, _)| *n).unwrap_or(0);
+            crate::log_ts("安全", &format!("登录密码错误 ip={ip} 累计={cnt}/{LOGIN_TRIES}"));
         }
-        return;
-    }
-    if method == Method::Get {
-        if let Some(a) = state.assets.get(path.as_str()) {
-            serve_asset(secure, req, a);
-            return;
-        }
-    }
-    if !path.starts_with("/api/") {
-        return respond(secure, req, 404, "text/plain; charset=utf-8", "没有这个页面", &[]);
-    }
-    // 拒绝外部网页跨站静默调本机/带 Cookie 的 GET 接口
-    if is_cross_site_fetch(&req) {
-        return err(secure, req, 403, "不接受跨站接口请求");
-    }
-    // 写接口只收 JSON(普通网页表单发不了 JSON, 跨站伪造请求就发不进来)
-    if method == Method::Post {
-        let ctype = header_value(&req, "Content-Type").unwrap_or_default().to_ascii_lowercase();
-        if !ctype.trim_start().starts_with("application/json") {
-            return err(secure, req, 415, "要用 JSON 发(Content-Type: application/json)");
-        }
-    }
-    let result = api(state, &mut req, &method, &path, &q);
-    match result {
-        Ok(Reply::Json(v)) => json_resp(secure, req, 200, &v),
-        Ok(Reply::Cached(b)) => send_bytes(secure, req, 200, "application/json; charset=utf-8", b.json.clone(), Some(b.gz.clone()), &[("Cache-Control", "no-store".into())]),
-        Ok(Reply::Csv(name, body)) => respond(secure, req, 200, "text/csv; charset=utf-8", body, &[
-            ("Content-Disposition", format!("attachment; filename=\"{name}\"")),
-            ("Cache-Control", "no-store".into()),
-        ]),
-        Err((code, msg)) => err(secure, req, code, &msg),
+        build_response(
+            secure,
+            303,
+            "text/plain",
+            Bytes::new(),
+            &[("Location", "/login?bad=1".into()), ("Cache-Control", "no-store".into())],
+        )
     }
 }
 
@@ -986,11 +1412,11 @@ fn bad(msg: impl Into<String>) -> (u16, String) {
     (400, msg.into())
 }
 fn ise_log(ctx: &str, e: impl std::fmt::Display) -> (u16, String) {
-    eprintln!("[看板] {ctx}: {e}");
+    crate::log_ts("看板", &format!("{ctx}: {e}"));
     (500, "服务内部出错，请稍后重试".into())
 }
 fn dbe(e: rusqlite::Error) -> (u16, String) {
-    eprintln!("[看板] 读缓存出错: {e}");
+    crate::log_ts("看板", &format!("读缓存出错: {e}"));
     (500, "读缓存出错，请稍后重试".into())
 }
 
@@ -1034,19 +1460,19 @@ fn gate(state: &State, key: &str) -> Arc<Mutex<()>> {
     g.entry(key.to_string()).or_default().clone()
 }
 
-/// 贴上钱包类型, 序列化、压缩
+/// 贴上钱包类型, 序列化、压缩(gzip 1 档降低重贴延迟与内存)
 fn finish(state: &State, mut v: Value) -> (u64, Arc<Body>) {
     let kver = state.engine.kinds_ver.load(Ordering::Relaxed);
     tag_kinds(&mut v, &state.engine.wallet_kinds());
     let json = serde_json::to_vec(&v).unwrap_or_default();
-    let gz = gzip(&json, 6);
-    (kver, Arc::new(Body { json: Arc::new(json), gz: Arc::new(gz) }))
+    let gz = gzip(&json, 1);
+    (kver, Arc::new(Body { gz: Arc::new(gz) }))
 }
 
 fn cache_hit(state: &State, key: &str, fp: &str) -> Option<Arc<Body>> {
     let now = Clock::now();
     let kver = state.engine.kinds_ver.load(Ordering::Relaxed);
-    let plain = {
+    let plain_gz = {
         let mut c = lock(&state.cache);
         let e = c.get_mut(key)?;
         if e.fp != fp {
@@ -1058,9 +1484,10 @@ fn cache_hit(state: &State, key: &str, fp: &str) -> Option<Arc<Body>> {
         }
         // 钱包类型有新的: 这一个线程去重新贴, 别的先用旧的
         e.tagged_at = now;
-        e.plain.clone()
+        e.plain_gz.clone()
     };
-    let v: Value = serde_json::from_slice(&plain).ok()?;
+    let raw = gunzip(&plain_gz)?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
     let (kv, body) = finish(state, v);
     let mut c = lock(&state.cache);
     if let Some(e) = c.get_mut(key) {
@@ -1072,7 +1499,7 @@ fn cache_hit(state: &State, key: &str, fp: &str) -> Option<Arc<Body>> {
     Some(body)
 }
 
-/// 大接口的缓存: fp(数据指纹)没变就直接用上次的结果; 同一个 key 同时只算一次; 钱包类型返回前再贴
+/// 大接口的缓存: fp(数据指纹)没变就直接用上次的结果; 同一个 key 同时只算一次; 内存仅存压缩字节
 fn cached(state: &State, key: String, fp: String, compute: impl FnOnce() -> Result<Value, (u16, String)>) -> ApiResult {
     if let Some(b) = cache_hit(state, &key, &fp) {
         return Ok(Reply::Cached(b));
@@ -1083,25 +1510,36 @@ fn cached(state: &State, key: String, fp: String, compute: impl FnOnce() -> Resu
         return Ok(Reply::Cached(b));
     }
     let v = compute()?;
-    let plain = Arc::new(serde_json::to_vec(&v).unwrap_or_default());
+    let plain = serde_json::to_vec(&v).unwrap_or_default();
+    let plain_gz = Arc::new(gzip(&plain, 1));
+    drop(plain);
     let (kver, body) = finish(state, v);
-    let now = Clock::now();
-    let mut c = lock(&state.cache);
-    c.insert(key, Entry { fp, kver, tagged_at: now, used: now, plain, body: body.clone() });
-    // 超了按最久没用的丢
-    let mut total: usize = c.values().map(Entry::bytes).sum();
-    while total > CACHE_BYTES && c.len() > 1 {
-        let Some(oldest) = c.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) else { break };
-        if let Some(e) = c.remove(&oldest) {
-            total -= e.bytes();
+    let entry = Entry { fp, kver, tagged_at: Clock::now(), used: Clock::now(), plain_gz, body: body.clone() };
+    if entry.bytes() <= state.cache_bytes {
+        let mut c = lock(&state.cache);
+        c.insert(key, entry);
+        let mut total: usize = c.values().map(Entry::bytes).sum();
+        while total > state.cache_bytes && !c.is_empty() {
+            let Some(oldest) = c.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) else { break };
+            if let Some(e) = c.remove(&oldest) {
+                total -= e.bytes();
+            }
         }
     }
     Ok(Reply::Cached(body))
 }
 
-/// 全部昵称(改了才重读, 最多 30 秒一次)
+/// 全部昵称(改了才重读, 最多 30 秒一次, 加 gate 防并发惊群)
 fn all_names(state: &State, st: &Store) -> Result<Arc<HashMap<String, String>>, (u16, String)> {
     let ver = state.engine.names_ver.load(Ordering::Relaxed);
+    let now = Clock::now();
+    if let Some((v, at, m)) = lock(&state.names).as_ref() {
+        if *v == ver || now - at < 30 {
+            return Ok(m.clone());
+        }
+    }
+    let g = gate(state, "all-names");
+    let _g = lock(&g);
     let now = Clock::now();
     if let Some((v, at, m)) = lock(&state.names).as_ref() {
         if *v == ver || now - at < 30 {
@@ -1149,11 +1587,27 @@ fn overall_rows(state: &State, st: &Store, d1: &str, d2: &str, stamp: &str) -> R
     Ok(rows)
 }
 
-fn load_json<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
-    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+/// 校验读取 JSON 文件: 仅 NotFound 返回默认值, 解析失败或磁盘 I/O 出错返回 Err 防止覆盖原数据
+fn load_json_checked<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> Result<T, String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("解析 {} 失败: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(format!("读不了 {}: {e}", path.display())),
+    }
 }
 
-/// 原子写 JSON 文件: 随机临时文件名 + create_new + Unix 0600 权限, 避免符号链接覆盖和全局可读
+/// 读取备注名或观察列表(损坏时仅记日志返回空, 写路径务必用 load_json_checked)
+fn load_json_lenient<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
+    match load_json_checked(path) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log_ts("看板", &e);
+            T::default()
+        }
+    }
+}
+
+/// 原子写 JSON 文件: 随机临时文件名 + create_new + Unix 0600 权限 + sync_all 落盘, 避免符号链接覆盖和崩溃半截损坏
 fn save_json<T: Serialize>(path: &PathBuf, v: &T) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
@@ -1173,7 +1627,7 @@ fn save_json<T: Serialize>(path: &PathBuf, v: &T) -> Result<(), String> {
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp).map_err(|e| format!("建不了临时文件 {}: {e}", tmp.display()))?;
-    if let Err(e) = f.write_all(data.as_bytes()).and_then(|_| f.flush()) {
+    if let Err(e) = f.write_all(data.as_bytes()).and_then(|_| f.flush()).and_then(|_| f.sync_all()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("写不了 {}: {e}", tmp.display()));
     }
@@ -1182,14 +1636,21 @@ fn save_json<T: Serialize>(path: &PathBuf, v: &T) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("替换不了 {}: {e}", path.display()));
     }
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+    }
     Ok(())
 }
 
 fn remarks(state: &State) -> HashMap<String, String> {
-    load_json(&state.remarks_path)
+    load_json_lenient(&state.remarks_path)
 }
 fn watchlist(state: &State) -> Vec<WatchItem> {
-    load_json(&state.watch_path)
+    load_json_lenient(&state.watch_path)
 }
 
 /// 给 JSON 里每个带 "wallet" 的对象加上钱包类型 "wk"(查过的才有; 见 chain.rs)
@@ -1241,32 +1702,34 @@ fn stamp_of(p: &Value) -> String {
     p["stamp"].as_str().unwrap_or("").to_string()
 }
 
-/// 严格解析轮次 slug 末尾的开盘时间戳: 不能前导零、不能溢出、必须对齐市场周期
+/// 严格解析轮次 slug 末尾的开盘时间戳: 不能前导零、不能溢出、对齐市场周期(4h/1d 因美东夏冬令时按 3600 对齐)
 fn parse_round_start(slug: &str, m: &Market) -> Option<i64> {
     let (_, ts_s) = slug.rsplit_once('-')?;
     if ts_s.len() < 9 || ts_s.len() > 12 || ts_s.starts_with('0') || !ts_s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let start: i64 = ts_s.parse().ok()?;
-    if start < 1_700_000_000 || start % m.secs != 0 {
+    let align = m.secs.min(3600);
+    if start < 1_700_000_000 || start % align != 0 {
         return None;
     }
     Some(start)
 }
 
-fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &HashMap<String, String>) -> ApiResult {
+fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, String>, req_body: Option<&str>) -> ApiResult {
     let engine = &state.engine;
     match (method, path) {
-        (Method::Get, "/api/meta") => Ok(Reply::Json(json!({
+        (&Method::GET, "/api/meta") => Ok(Reply::Json(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "tz": engine.clock.name,
             "today": engine.clock.today(),
             "now": Clock::now(),
+            "offline": engine.offline,
             "markets": engine.markets.iter().map(|m| json!({"key": m.key, "label": m.label, "asset": m.asset, "secs": m.secs, "group": m.group, "per_day": m.per_day()})).collect::<Vec<_>>(),
             "auth": state.auth.is_some(),
             "styles": crate::style::kinds_json(),
         }))),
-        (Method::Get, "/api/status") => {
+        (&Method::GET, "/api/status") => {
             let m = market_of(state, q)?;
             let (d1, d2) = span(state, q)?;
             let st = store(state)?;
@@ -1274,12 +1737,11 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             let all = report::stamp_all(&st, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
             Ok(Reply::Json(json!({"engine": engine.status(), "progress": p, "stamp_all": all, "data_version": engine.version.load(Ordering::Relaxed)})))
         }
-        (Method::Get, "/api/board") => {
+        (&Method::GET, "/api/board") => {
             let m = market_of(state, q)?;
             let (d1, d2) = span(state, q)?;
             engine.want(&d1, &d2);
             let st = store(state)?;
-            // 指纹用整个进度(含"已收盘"数): 这个市场这几天的数据变了才重算
             let p = progress(&st, m, &d1, &d2)?;
             let fp = p.to_string();
             cached(state, format!("board|{}|{d1}|{d2}", m.key), fp, || {
@@ -1290,7 +1752,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                 Ok(v)
             })
         }
-        (Method::Get, "/api/overall") => {
+        (&Method::GET, "/api/overall") => {
             let (d1, d2) = span(state, q)?;
             engine.want(&d1, &d2);
             let st = store(state)?;
@@ -1308,7 +1770,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                 Ok(v)
             })
         }
-        (Method::Get, "/api/address") => {
+        (&Method::GET, "/api/address") => {
             let m = market_of(state, q)?;
             let (d1, d2) = span(state, q)?;
             engine.want(&d1, &d2);
@@ -1317,12 +1779,10 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             let wallet = resolve_wallet(state, &st, &text).ok_or_else(|| bad(format!("找不到这个地址或名字: {text}")))?;
             let mut v = report::address(&st, &engine.clock, &wallet, m, &d1, &d2).map_err(|e| ise_log("算地址页失败", e))?;
             let p = progress(&st, m, &d1, &d2)?;
-            // 在这个市场所选日期里排第几(和排行榜用同一份合计)
             let bd = board_data(state, &st, m, &d1, &d2, &stamp_of(&p))?;
             let in_board = bd.index.contains_key(&wallet);
             if let Some(&i) = bd.index.get(&wallet) {
                 v["rank"] = json!(i + 1);
-                // 交易类型: 和排行榜的"类型"列同一套数
                 let mt = crate::style::metrics(&bd.rows[i], &bd.days);
                 v["style"] = crate::style::detail(&mt, &crate::style::classify(&mt));
             }
@@ -1330,8 +1790,10 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             v["remark"] = json!(remarks(state).get(&wallet).cloned().unwrap_or_default());
             v["watched"] = json!(watchlist(state).iter().any(|w| w.wallet == wallet));
             v["progress"] = p;
-            // 钱包类型: 仅对本地库里存在成交记录的地址现查(防任意随机地址打爆 RPC 和污染缓存)
-            let kinds = if in_board || st.has_wallet(&wallet).unwrap_or(false) {
+            let has_w = in_board || st.has_wallet(&wallet).unwrap_or(false);
+            // 释放 SQLite 连接后再发起外部 RPC 请求
+            drop(st);
+            let kinds = if has_w {
                 engine.kinds_now(&[wallet.as_str()])
             } else {
                 engine.wallet_kinds()
@@ -1340,9 +1802,14 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             v["rpc"] = json!(engine.rpc.is_some());
             Ok(Reply::Json(v))
         }
-        (Method::Get, "/api/rounds") => {
+        (&Method::GET, "/api/rounds") => {
             let m = market_of(state, q)?;
-            let day = q.get("day").cloned().unwrap_or_else(|| engine.clock.today());
+            let day = q
+                .get("day")
+                .or_else(|| q.get("end"))
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| engine.clock.today());
             if !Clock::valid_day(&day) {
                 return Err(bad("日期写得不对"));
             }
@@ -1352,13 +1819,12 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             v["progress"] = progress(&st, m, &day, &day)?;
             Ok(Reply::Json(v))
         }
-        (Method::Get, "/api/round") => {
+        (&Method::GET, "/api/round") => {
             let slug = q.get("slug").cloned().unwrap_or_default();
             let mk = markets::of_slug(&slug).ok_or_else(|| bad("轮次链接写得不对"))?;
             if !engine.markets.iter().any(|m| m.key == mk.key) {
                 return Err(bad(format!("看板没管这个市场: {}", mk.key)));
             }
-            // 严格校验时间戳(不能溢出、不能前导零、必须对齐市场周期、不能太靠后)
             let start = parse_round_start(&slug, mk).ok_or_else(|| bad("轮次链接写得不对"))?;
             if start > Clock::now() + 86_400 * 3 {
                 return Err(bad("这一轮还早"));
@@ -1375,32 +1841,45 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                             return Err((404, "Polymarket 上没有这一轮".to_string()));
                         }
                     }
-                    // 缓存里没有: 问一下 Gamma
-                    let found = engine.client.round_by_slug(&slug).map_err(|e| ise_log("问 Gamma 轮次失败", e))?;
-                    let Some(r) = found else {
-                        let mut miss = lock(&state.no_round);
-                        if miss.len() >= 1000 {
-                            miss.retain(|_, at| now - *at < 600);
-                            while miss.len() >= 900 {
-                                let Some(old) = miss.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) else { break };
-                                miss.remove(&old);
+                    drop(st);
+                    let g_arc = gate(state, &format!("gamma-round|{slug}"));
+                    let _g = lock(&g_arc);
+                    let st2 = store(state)?;
+                    if let Some(r) = st2.round(&slug).map_err(dbe)? {
+                        r
+                    } else {
+                        drop(st2);
+                        let found = engine.client.round_by_slug(&slug).map_err(|e| ise_log("问 Gamma 轮次失败", e))?;
+                        let Some(r) = found else {
+                            let mut miss = lock(&state.no_round);
+                            if miss.len() >= 1000 {
+                                miss.retain(|_, at| now - *at < 600);
+                                while miss.len() >= 900 {
+                                    let Some(old) = miss.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) else { break };
+                                    miss.remove(&old);
+                                }
                             }
-                        }
-                        miss.insert(slug.clone(), now);
-                        return Err((404, "Polymarket 上没有这一轮".to_string()));
-                    };
-                    st.upsert_rounds(mk.key, &[r], &engine.clock).map_err(dbe)?;
-                    st.round(&slug).map_err(dbe)?.ok_or_else(|| ise_log("存轮次", "存不进缓存"))?
+                            miss.insert(slug.clone(), now);
+                            return Err((404, "Polymarket 上没有这一轮".to_string()));
+                        };
+                        let st3 = store(state)?;
+                        st3.upsert_rounds(mk.key, &[r], &engine.clock).map_err(dbe)?;
+                        st3.round(&slug).map_err(dbe)?.ok_or_else(|| ise_log("存轮次", "存不进缓存"))?
+                    }
                 }
             };
-            // 统计过的轮次用存下来的逐笔成交; 还没统计的(正在进行、刚收盘)现拉
+            let st = store(state)?;
             let saved = if row.fetched { st.tape(&row.slug).map_err(dbe)? } else { None };
             let fills = match saved.as_deref().and_then(|b| crate::tape::decode(b, row.start_ts)) {
                 Some(t) => Arc::new(t.to_fills(&row.slug, &row.condition_id)),
-                None => engine.round_fills(&row.condition_id, row.pay().is_some()).map_err(|e| ise_log("拉单轮成交失败", e))?,
+                None => {
+                    drop(st);
+                    engine.round_fills(&row.condition_id, row.pay().is_some()).map_err(|e| ise_log("拉单轮成交失败", e))?
+                }
             };
+            let st = store(state)?;
             let mut v = report::round_detail(&st, &row, &fills).map_err(|e| ise_log("算单轮明细失败", e))?;
-            // 只返回这一轮涉及的地址备注(避免每次发整张大备注表)
+            drop(st);
             let mut involved: HashSet<String> = HashSet::new();
             let ws: Vec<String> = v["participants"]
                 .as_array()
@@ -1425,12 +1904,11 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             }
             let sub_rem: HashMap<String, String> = remarks(state).into_iter().filter(|(k, _)| involved.contains(k)).collect();
             v["remarks"] = json!(sub_rem);
-            // 参与的地址里没查过钱包类型的现查一批(成交额大的在前面)
             let ws_ref: Vec<&str> = ws.iter().map(String::as_str).collect();
             tag_kinds(&mut v, &engine.kinds_now(&ws_ref));
             Ok(Reply::Json(v))
         }
-        (Method::Get, "/api/versus") => {
+        (&Method::GET, "/api/versus") => {
             let st = store(state)?;
             let text = q.get("wallet").cloned().unwrap_or_default();
             let wallet = resolve_wallet(state, &st, &text).ok_or_else(|| bad(format!("找不到这个地址或名字: {text}")))?;
@@ -1458,9 +1936,14 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                     .into_iter()
                     .filter(|(r, _, _)| r.market == m.key && slug.as_ref().map(|s| *s == r.slug).unwrap_or(true))
                     .collect();
-                let bd = board_data(state, &st, m, &d1, &d2, &stamp_of(&p))?;
-                let mut v = crate::versus::analyze(&st, &wallet, &rounds, &bd.rows, &bd.styles, if lite { 0 } else { 3000 })
-                    .map_err(|e| ise_log("算对手方失败", e))?;
+                let mut v = if lite {
+                    let empty_styles = Styles::new();
+                    crate::versus::analyze(&st, &wallet, &rounds, &[], &empty_styles, 0)
+                } else {
+                    let bd = board_data(state, &st, m, &d1, &d2, &stamp_of(&p))?;
+                    crate::versus::analyze(&st, &wallet, &rounds, &bd.rows, &bd.styles, 3000)
+                }
+                .map_err(|e| ise_log("算对手方失败", e))?;
                 v["market"] = json!(m.key);
                 v["from"] = json!(d1);
                 v["to"] = json!(d2);
@@ -1472,19 +1955,34 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                 Ok(v)
             })
         }
-        (Method::Get, "/api/watch") => {
+        (&Method::GET, "/api/watch") => {
+            if q.get("brief").map(|s| s == "1").unwrap_or(false) {
+                let list: Vec<WatchItem> = load_json_checked(&state.watch_path).map_err(|e| ise_log("读观察列表失败", e))?;
+                return Ok(Reply::Json(json!({"wallets": list.into_iter().map(|w| w.wallet).collect::<Vec<_>>()})));
+            }
             let (d1, d2) = span(state, q)?;
             let all_markets = q.get("market").map(|s| s == "all").unwrap_or(false);
             engine.want(&d1, &d2);
+            let list: Vec<WatchItem> = load_json_checked(&state.watch_path).map_err(|e| ise_log("读观察列表失败", e))?;
+            let rem: HashMap<String, String> = load_json_checked(&state.remarks_path).map_err(|e| ise_log("读备注名失败", e))?;
             let st = store(state)?;
-            let list = watchlist(state);
-            let rem = remarks(state);
             let wallets: Vec<&str> = list.iter().map(|w| w.wallet.as_str()).collect();
             let names = st.names(&wallets).map_err(dbe)?;
-            let kinds = engine.kinds_now(&wallets);
+            let check_ws: Vec<String> = list
+                .iter()
+                .filter(|w| st.has_wallet(&w.wallet).unwrap_or(false))
+                .map(|w| w.wallet.clone())
+                .collect();
             if all_markets {
-                // 全部市场: 每个地址各市场合计, 再列出盈亏最大的几个市场
                 let per = st.wallets_by_market(&wallets, &d1, &d2).map_err(dbe)?;
+                let stamp = report::stamp_all(&st, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
+                drop(st);
+                let kinds = if check_ws.is_empty() {
+                    engine.wallet_kinds()
+                } else {
+                    let refs: Vec<&str> = check_ws.iter().map(String::as_str).collect();
+                    engine.kinds_now(&refs)
+                };
                 let mut by_wallet: HashMap<&str, Vec<&(String, Agg)>> = HashMap::new();
                 for x in &per {
                     by_wallet.entry(x.1.wallet.as_str()).or_default().push(x);
@@ -1512,7 +2010,6 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                         v
                     })
                     .collect();
-                let stamp = report::stamp_all(&st, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
                 let mut v = json!({"rows": rows, "market": "all", "from": d1, "to": d2, "stamp_all": stamp});
                 tag_kinds(&mut v, &kinds);
                 return Ok(Reply::Json(v));
@@ -1520,6 +2017,13 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             let m = market_of(state, q)?;
             let p = progress(&st, m, &d1, &d2)?;
             let bd = board_data(state, &st, m, &d1, &d2, &stamp_of(&p))?;
+            drop(st);
+            let kinds = if check_ws.is_empty() {
+                engine.wallet_kinds()
+            } else {
+                let refs: Vec<&str> = check_ws.iter().map(String::as_str).collect();
+                engine.kinds_now(&refs)
+            };
             let rows: Vec<Value> = list
                 .iter()
                 .map(|w| {
@@ -1540,16 +2044,76 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             tag_kinds(&mut v, &kinds);
             Ok(Reply::Json(v))
         }
-        (Method::Post, "/api/watch") => {
-            let raw = read_body_limit(req, API_BODY_LIMIT)?;
-            let body: Value = serde_json::from_str(&raw).map_err(|_| bad("要 JSON"))?;
+        (&Method::POST, "/api/watch") => {
+            let raw = req_body.ok_or_else(|| bad("缺请求体"))?;
+            let body: Value = serde_json::from_str(raw).map_err(|_| bad("要 JSON"))?;
+            if let Some(items) = body.get("items").and_then(Value::as_array) {
+                if items.is_empty() {
+                    return Err(bad("至少提供一个地址"));
+                }
+                if items.len() > MAX_WATCH {
+                    return Err(bad(format!("一次最多导入 {MAX_WATCH} 个地址")));
+                }
+                let st = store(state)?;
+                let mut resolved: Vec<(String, Option<String>)> = Vec::with_capacity(items.len());
+                let mut skipped = 0usize;
+                for it in items {
+                    let text = it.as_str().or_else(|| it.get("wallet").and_then(Value::as_str)).unwrap_or("");
+                    let Some(wallet) = resolve_wallet(state, &st, text) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    let note = match it.get("note").and_then(Value::as_str) {
+                        Some(s) => {
+                            if s.chars().count() > MAX_WATCH_NOTE_CHARS {
+                                return Err(bad(format!("观察备注最多 {MAX_WATCH_NOTE_CHARS} 个字")));
+                            }
+                            Some(s.to_string())
+                        }
+                        None => None,
+                    };
+                    resolved.push((wallet, note));
+                }
+                drop(st);
+                if resolved.is_empty() {
+                    return Err(bad("没有识别出合法的 0x 地址或昵称"));
+                }
+                let _g = lock(&state.files);
+                let mut list: Vec<WatchItem> = load_json_checked(&state.watch_path).map_err(|e| ise_log("读观察列表失败(已拒绝覆盖)", e))?;
+                let mut added = 0usize;
+                let mut updated = 0usize;
+                let now = Clock::now();
+                for (wallet, note) in resolved {
+                    if let Some(w) = list.iter_mut().find(|w| w.wallet == wallet) {
+                        if let Some(n) = note {
+                            if !n.is_empty() && w.note != n {
+                                w.note = n;
+                                updated += 1;
+                            }
+                        }
+                    } else {
+                        if list.len() >= MAX_WATCH {
+                            return Err(bad(format!("观察列表最多 {MAX_WATCH} 个地址")));
+                        }
+                        list.push(WatchItem { wallet, note: note.unwrap_or_default(), added: now });
+                        added += 1;
+                    }
+                }
+                save_json(&state.watch_path, &list).map_err(|e| ise_log("保存观察列表失败", e))?;
+                return Ok(Reply::Json(json!({"ok": true, "added": added, "updated": updated, "skipped": skipped, "count": list.len()})));
+            }
             let st = store(state)?;
             let text = body.get("wallet").and_then(Value::as_str).unwrap_or("");
             let wallet = resolve_wallet(state, &st, text).ok_or_else(|| bad("地址写得不对(0x 开头 42 位)"))?;
-            let note = body.get("note").and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>();
+            drop(st);
+            let note_raw = body.get("note").and_then(Value::as_str).unwrap_or("");
+            if note_raw.chars().count() > MAX_WATCH_NOTE_CHARS {
+                return Err(bad(format!("观察备注最多 {MAX_WATCH_NOTE_CHARS} 个字")));
+            }
+            let note = note_raw.to_string();
             let remove = body.get("remove").and_then(Value::as_bool).unwrap_or(false);
             let _g = lock(&state.files);
-            let mut list = watchlist(state);
+            let mut list: Vec<WatchItem> = load_json_checked(&state.watch_path).map_err(|e| ise_log("读观察列表失败(已拒绝覆盖)", e))?;
             if remove {
                 list.retain(|w| w.wallet != wallet);
             } else if let Some(w) = list.iter_mut().find(|w| w.wallet == wallet) {
@@ -1565,17 +2129,23 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             save_json(&state.watch_path, &list).map_err(|e| ise_log("保存观察列表失败", e))?;
             Ok(Reply::Json(json!({"ok": true, "wallet": wallet, "count": list.len()})))
         }
-        (Method::Get, "/api/remarks") => Ok(Reply::Json(json!(remarks(state)))),
-        (Method::Post, "/api/remark") => {
-            let raw = read_body_limit(req, API_BODY_LIMIT)?;
-            let body: Value = serde_json::from_str(&raw).map_err(|_| bad("要 JSON"))?;
+        (&Method::GET, "/api/remarks") => {
+            let map: HashMap<String, String> = load_json_checked(&state.remarks_path).map_err(|e| ise_log("读备注失败", e))?;
+            Ok(Reply::Json(json!(map)))
+        }
+        (&Method::POST, "/api/remark") => {
+            let raw = req_body.ok_or_else(|| bad("缺请求体"))?;
+            let body: Value = serde_json::from_str(raw).map_err(|_| bad("要 JSON"))?;
             let wallet = body.get("wallet").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
             if !is_address(&wallet) {
                 return Err(bad("地址写得不对(0x 开头 42 位)"));
             }
-            let name: String = body.get("name").and_then(Value::as_str).unwrap_or("").trim().chars().take(40).collect();
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if name.chars().count() > MAX_REMARK_CHARS {
+                return Err(bad(format!("备注名最多 {MAX_REMARK_CHARS} 个字")));
+            }
             let _g = lock(&state.files);
-            let mut map = remarks(state);
+            let mut map: HashMap<String, String> = load_json_checked(&state.remarks_path).map_err(|e| ise_log("读备注失败(已拒绝覆盖)", e))?;
             if name.is_empty() {
                 map.remove(&wallet);
             } else {
@@ -1587,7 +2157,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             save_json(&state.remarks_path, &map).map_err(|e| ise_log("保存备注失败", e))?;
             Ok(Reply::Json(json!({"ok": true})))
         }
-        (Method::Get, "/api/export.csv") => {
+        (&Method::GET, "/api/export.csv") => {
             let m = market_of(state, q)?;
             let (d1, d2) = span(state, q)?;
             let st = store(state)?;
@@ -1625,7 +2195,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             let name = if d1 == d2 { format!("poly-rank-{}-{d2}.csv", m.key) } else { format!("poly-rank-{}-{d1}_{d2}.csv", m.key) };
             Ok(Reply::Csv(name, out))
         }
-        (Method::Post, "/api/poke") => {
+        (&Method::POST, "/api/poke") => {
             engine.poke();
             Ok(Reply::Json(json!({"ok": true})))
         }
@@ -1633,9 +2203,9 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
     }
 }
 
-/// CSV 一格: 开头是 = + - @ TAB CR LF 或前导空白后跟公式符号的, 前面加 ' (防表格软件当成公式); 有逗号、引号、换行、分号、制表符的加引号
+/// CSV 一格: 开头是 = + - @ | TAB CR LF 或前导空白后跟公式符号的, 前面加 ' (防表格软件当成公式); 有逗号、引号、换行、分号、制表符的加引号
 pub fn csv_cell(s: &str) -> String {
-    let formula = s.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) || s.trim_start().starts_with(['=', '+', '-', '@', '|']);
+    let formula = s.starts_with(['=', '+', '-', '@', '|', '\t', '\r', '\n']) || s.trim_start().starts_with(['=', '+', '-', '@', '|']);
     let s = if formula { format!("'{s}") } else { s.to_string() };
     if s.contains([',', '"', '\n', '\r', '\t', ';']) {
         format!("\"{}\"", s.replace('"', "\"\""))
@@ -1669,6 +2239,7 @@ mod tests {
     fn csv_injection_is_neutralised() {
         assert_eq!(csv_cell("=cmd()"), "'=cmd()");
         assert_eq!(csv_cell(" =cmd()"), "' =cmd()");
+        assert_eq!(csv_cell("|calc"), "'|calc");
         assert_eq!(csv_cell("\n=1+1"), "\"'\n=1+1\"");
         assert_eq!(csv_cell("-PNL"), "'-PNL");
         assert_eq!(csv_cell("\tx"), "\"'\tx\"");
@@ -1691,6 +2262,9 @@ mod tests {
     #[test]
     fn origin_checks_scheme_and_host() {
         assert!(origin_matches("https://app.example.com", "app.example.com", true, false));
+        assert!(origin_matches("https://app.example.com:443", "app.example.com", true, false));
+        assert!(origin_matches("https://app.example.com", "app.example.com:443", true, false));
+        assert!(!origin_matches("https://app.example.com:8443", "app.example.com", true, false));
         assert!(!origin_matches("http://app.example.com", "app.example.com", true, false));
         assert!(!origin_matches("https://evil.com", "app.example.com", true, false));
         assert!(origin_matches("https://app.example.com/board?a=1", "app.example.com", true, true));
@@ -1710,11 +2284,14 @@ mod tests {
 
     #[test]
     fn pbkdf2_matches_rfc_vector() {
-        // RFC 6070 / NIST vector: password="password", salt="salt", c=1
         let got = pbkdf2_hmac_sha256(b"password", b"salt", 1);
         assert_eq!(hex::encode(got), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
         let got2 = pbkdf2_hmac_sha256(b"password", b"salt", 2);
         assert_eq!(hex::encode(got2), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+        // 长密钥(> 64B)等价性
+        let long_pw = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_extra";
+        let prehashed = sha(long_pw);
+        assert_eq!(pbkdf2_hmac_sha256(long_pw, b"salt", 5), pbkdf2_hmac_sha256(&prehashed, b"salt", 5));
     }
 
     #[test]
@@ -1729,11 +2306,16 @@ mod tests {
 
     #[test]
     fn strict_round_start_check() {
-        let m = markets::find("btc-updown-5m").unwrap();
-        assert_eq!(parse_round_start("btc-updown-5m-1796613300", m), Some(1796613300));
-        assert_eq!(parse_round_start("btc-updown-5m-999999999999999999999999", m), None);
-        assert_eq!(parse_round_start("btc-updown-5m-01796613300", m), None);
-        assert_eq!(parse_round_start("btc-updown-5m-1796613301", m), None);
+        let m5 = markets::find("btc-updown-5m").unwrap();
+        assert_eq!(parse_round_start("btc-updown-5m-1796613300", m5), Some(1796613300));
+        assert_eq!(parse_round_start("btc-updown-5m-999999999999999999999999", m5), None);
+        assert_eq!(parse_round_start("btc-updown-5m-01796613300", m5), None);
+        assert_eq!(parse_round_start("btc-updown-5m-1796613301", m5), None);
+        let m4h = markets::find("btc-updown-4h").unwrap();
+        assert_eq!(parse_round_start("btc-updown-4h-1796619600", m4h), Some(1796619600));
+        let m1d = markets::find("sol-updown-1d").unwrap();
+        assert_eq!(parse_round_start("sol-updown-1d-1796490000", m1d), Some(1796490000));
+        assert_eq!(parse_round_start("sol-updown-1d-1796490001", m1d), None);
     }
 
     #[test]
@@ -1741,10 +2323,7 @@ mod tests {
         let data = b"{\"rows\":[1,2,3,4,5,6,7,8,9]}".repeat(100);
         let z = gzip(&data, 6);
         assert!(z.len() < data.len() / 5);
-        let mut d = flate2::read::GzDecoder::new(&z[..]);
-        let mut back = Vec::new();
-        d.read_to_end(&mut back).unwrap();
-        assert_eq!(back, data);
+        assert_eq!(gunzip(&z).unwrap(), data);
     }
 
     #[test]
@@ -1752,5 +2331,298 @@ mod tests {
         let a = random_token().unwrap();
         assert_eq!(a.len(), 64);
         assert_ne!(a, random_token().unwrap());
+    }
+
+    fn dummy_head(peer: Option<IpAddr>) -> ReqHead {
+        ReqHead {
+            method: Method::GET,
+            path: "/".into(),
+            query: HashMap::new(),
+            peer,
+            hosts: vec!["127.0.0.1:8787".into()],
+            hosts_bad: false,
+            xff: Vec::new(),
+            xfp: Vec::new(),
+            origin: None,
+            referer: None,
+            sec_fetch_site: None,
+            cookies: Vec::new(),
+            accept_gzip: false,
+            if_none_match: None,
+            content_type: None,
+        }
+    }
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_test_state(dir: &std::path::Path, password: Option<&str>, trusted: &str) -> Arc<State> {
+        let db = dir.join("poly.db");
+        let client = Arc::new(crate::api::Client::with_bases("http://127.0.0.1:9", "http://127.0.0.1:9"));
+        let clock = Clock::new("Asia/Shanghai").unwrap();
+        let mut engine = Engine::new(client, db, clock, markets::ALL.iter().collect(), 1, 1);
+        engine.offline = true;
+        let engine = Arc::new(engine);
+        let cfg = WebConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            password: password.map(String::from),
+            watch_path: dir.join("watchlist.json"),
+            remarks_path: dir.join("remarks.json"),
+            threads: 4,
+            cache_mb: 32,
+        };
+        let mut st = build_state(engine, &cfg).unwrap();
+        if !trusted.is_empty() {
+            Arc::get_mut(&mut st).unwrap().trusted_proxies = parse_trusted_proxies(trusted);
+        }
+        st
+    }
+
+    #[test]
+    fn client_ip_rightmost_non_proxy_and_private_fallback() {
+        let dir = TempDir(std::env::temp_dir().join(format!("poly_web_ip_{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let st = make_test_state(&dir.0, None, "private");
+        let mut h = dummy_head(Some("10.0.0.1".parse().unwrap()));
+        // 含伪造最左 IP 时取最右非代理跳
+        h.xff = vec!["1.2.3.4, 203.0.113.9, 10.0.0.2".into()];
+        assert_eq!(client_ip(&st, &h), Some("203.0.113.9".parse().unwrap()));
+        // 全私有链回退最右私网跳(不信最左)
+        h.xff = vec!["10.0.0.2, 100.64.0.5".into()];
+        assert_eq!(client_ip(&st, &h), Some("100.64.0.5".parse().unwrap()));
+        // 非受信任对端直接用对端 IP
+        let h2 = ReqHead { peer: Some("203.0.113.7".parse().unwrap()), xff: vec!["8.8.8.8".into()], ..dummy_head(None) };
+        assert_eq!(client_ip(&st, &h2), Some("203.0.113.7".parse().unwrap()));
+    }
+
+    #[test]
+    fn is_https_rightmost_xfp_token() {
+        let dir = TempDir(std::env::temp_dir().join(format!("poly_web_xfp_{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let st = make_test_state(&dir.0, None, "private");
+        let mut h = dummy_head(Some("10.0.0.1".parse().unwrap()));
+        h.xfp = vec!["http, https".into()];
+        assert!(is_https(&st, &h));
+        h.xfp = vec!["https, http".into()];
+        assert!(!is_https(&st, &h));
+        let h2 = ReqHead { peer: Some("203.0.113.7".parse().unwrap()), xfp: vec!["https".into()], ..dummy_head(None) };
+        assert!(!is_https(&st, &h2));
+    }
+
+    #[test]
+    fn pbkdf2_4kb_equivalence() {
+        let long_pw = vec![b'a'; 4096];
+        let pre = sha(&long_pw);
+        assert_eq!(pbkdf2_hmac_sha256(&long_pw, b"salt", 5), pbkdf2_hmac_sha256(&pre, b"salt", 5));
+    }
+
+    async fn http_raw(addr: std::net::SocketAddr, req: &str) -> (u16, String, Vec<u8>) {
+        let req_bytes = req.as_bytes().to_vec();
+        let raw = tokio::task::spawn_blocking(move || {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.write_all(&req_bytes).unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            buf
+        })
+        .await
+        .unwrap();
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or_else(|| panic!("empty or non-HTTP response ({} bytes): {:?}", raw.len(), String::from_utf8_lossy(&raw)));
+        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+        let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        let body = raw[split + 4..].to_vec();
+        (status, head, body)
+    }
+
+    #[test]
+    fn e2e_http_auth_rate_limit_corruption_validation_and_rounds() {
+        let dir = TempDir(std::env::temp_dir().join(format!("poly_web_e2e_{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let st = make_test_state(&dir.0, Some("correct-horse-battery"), "");
+        // 写入 4h 与 1d 轮次验证 parse_round_start 与 /api/round
+        {
+            let store = st.engine.open_store().unwrap();
+            let c = &st.engine.clock;
+            let r4h = crate::api::Round {
+                slug: "btc-updown-4h-1796619600".into(),
+                event_id: "e4".into(),
+                condition_id: "0x4h".into(),
+                title: "BTC 4h".into(),
+                start_ts: 1796619600,
+                end_ts: 1796619600 + 14400,
+                pay: Some((1.0, 0.0)),
+                closed: true,
+                fee_rate: 0.01,
+                fee_exp: 1.0,
+                volume: 100.0,
+                token_up: "1".into(),
+                token_down: "2".into(),
+            };
+            let r1d = crate::api::Round {
+                slug: "sol-updown-1d-1796490000".into(),
+                event_id: "e1".into(),
+                condition_id: "0x1d".into(),
+                title: "SOL 1d".into(),
+                start_ts: 1796490000,
+                end_ts: 1796490000 + 86400,
+                pay: Some((0.0, 1.0)),
+                closed: true,
+                fee_rate: 0.01,
+                fee_exp: 1.0,
+                volume: 200.0,
+                token_up: "3".into(),
+                token_down: "4".into(),
+            };
+            store.upsert_rounds("btc-updown-4h", &[r4h], c).unwrap();
+            store.upsert_rounds("sol-updown-1d", &[r1d], c).unwrap();
+            store.save_rounds(&[crate::store::RoundSave { slug: "btc-updown-4h-1796619600", pay: (1.0, 0.0), pos: Vec::new(), fills: 0, tape: crate::tape::encode(&[], 1796619600) }], &HashMap::new()).unwrap();
+            store.save_rounds(&[crate::store::RoundSave { slug: "sol-updown-1d-1796490000", pay: (0.0, 1.0), pos: Vec::new(), fills: 0, tape: crate::tape::encode(&[], 1796490000) }], &HashMap::new()).unwrap();
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();
+            let srv = tokio::spawn(serve_listener(listener, st.clone(), async move {
+                let _ = rx_stop.await;
+            }));
+
+            // 1. /healthz 无需登录
+            let (code, _, body) = http_raw(addr, &format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
+            assert_eq!(code, 200);
+            assert_eq!(body, b"ok");
+
+            // 2. 未登录访问 /api/meta 返回 401
+            let (code, _, _) = http_raw(addr, &format!("GET /api/meta HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
+            assert_eq!(code, 401);
+
+            // 3. 正确密码登录获取 cookie
+            let login_body = "password=correct-horse-battery";
+            let (code, head, _) = http_raw(
+                addr,
+                &format!(
+                    "POST /login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
+                    login_body.len()
+                ),
+            )
+            .await;
+            assert_eq!(code, 303);
+            let set_cookie = head.lines().find(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).unwrap();
+            let cookie_val = set_cookie.split(':').nth(1).unwrap().split(';').next().unwrap().trim().to_string();
+
+            // 4. 登录态接口、40 字符备注校验、watch?brief=1、批量导入与 4h/1d round 接口
+            let (code, _, meta_body) = http_raw(addr, &format!("GET /api/meta HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
+            assert_eq!(code, 200);
+            let meta_json: Value = serde_json::from_slice(&meta_body).unwrap();
+            assert_eq!(meta_json["offline"], json!(true));
+
+            let w = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
+            let w2 = "0x1111111111111111111111111111111111111111";
+            let bad_rem = json!({"wallet": w, "name": "a".repeat(41)}).to_string();
+            let (code, _, _) = http_raw(
+                addr,
+                &format!(
+                    "POST /api/remark HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie_val}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_rem}",
+                    bad_rem.len()
+                ),
+            )
+            .await;
+            assert_eq!(code, 400);
+
+            let ok_rem = json!({"wallet": w, "name": "a".repeat(40)}).to_string();
+            let (code, _, _) = http_raw(
+                addr,
+                &format!(
+                    "POST /api/remark HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie_val}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_rem}",
+                    ok_rem.len()
+                ),
+            )
+            .await;
+            assert_eq!(code, 200);
+
+            let add_watch = json!({"wallet": w, "note": "n"}).to_string();
+            let (code, _, _) = http_raw(
+                addr,
+                &format!(
+                    "POST /api/watch HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie_val}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{add_watch}",
+                    add_watch.len()
+                ),
+            )
+            .await;
+            assert_eq!(code, 200);
+
+            let batch_watch = json!({"items": [{"wallet": w, "note": "n2"}, {"wallet": w2, "note": "batch"}, {"wallet": "not-an-addr"}]}).to_string();
+            let (code, _, batch_body) = http_raw(
+                addr,
+                &format!(
+                    "POST /api/watch HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie_val}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{batch_watch}",
+                    batch_watch.len()
+                ),
+            )
+            .await;
+            assert_eq!(code, 200);
+            let batch_json: Value = serde_json::from_slice(&batch_body).unwrap();
+            assert_eq!(batch_json["added"], json!(1));
+            assert_eq!(batch_json["updated"], json!(1));
+            assert_eq!(batch_json["skipped"], json!(1));
+            assert_eq!(batch_json["count"], json!(2));
+
+            let (code, _, brief_body) = http_raw(
+                addr,
+                &format!("GET /api/watch?brief=1 HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(code, 200);
+            let brief_json: Value = serde_json::from_slice(&brief_body).unwrap();
+            assert_eq!(brief_json["wallets"], json!([w, w2]));
+
+            for slug in ["btc-updown-4h-1796619600", "sol-updown-1d-1796490000"] {
+                let (code, _, _) = http_raw(
+                    addr,
+                    &format!("GET /api/round?slug={slug} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n"),
+                )
+                .await;
+                assert_eq!(code, 200, "slug={slug}");
+            }
+
+            // 5. 损坏 JSON 返回 500 且不覆盖原文件
+            std::fs::write(&st.remarks_path, "{broken").unwrap();
+            let (code, _, _) = http_raw(
+                addr,
+                &format!("GET /api/remarks HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(code, 500);
+            assert_eq!(std::fs::read_to_string(&st.remarks_path).unwrap(), "{broken");
+
+            // 6. 并发 16 个错密码请求, 原子预自增应严格在 8 次后拦截为 429
+            let mut futs = Vec::new();
+            for _ in 0..16 {
+                let wrong = "password=wrong-guess".to_string();
+                let req = format!(
+                    "POST /login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wrong}",
+                    wrong.len()
+                );
+                futs.push(tokio::spawn(async move { http_raw(addr, &req).await.0 }));
+            }
+            let mut locked = 0;
+            for f in futs {
+                if f.await.unwrap() == 429 {
+                    locked += 1;
+                }
+            }
+            assert!(locked >= 8, "expected at least 8 429 responses under 16 concurrent wrong logins, got {locked}");
+
+            let _ = tx_stop.send(());
+            srv.await.unwrap();
+        });
     }
 }

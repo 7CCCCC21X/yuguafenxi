@@ -36,7 +36,9 @@ const KIND_SCAN: usize = 500;
 /// 页面上看过的别的日期, 多久没人看就不再跟着
 const EXTRA_TTL: i64 = 1800;
 /// 连接池里最多留几个连接
-const POOL_MAX: usize = 16;
+const POOL_MAX: usize = 8;
+/// 每圈最多向 Gamma 列举几个历史天(保证今天 5 分钟实时轮次不被历史 30 天补拉饿死)
+const HIST_LISTS_PER_CYCLE: usize = 20;
 /// 老缓存升级后补算盘前成交额: 一个事务补几轮(一轮几千条逐笔成交, 一批零点几秒)
 pub const PRE_BATCH: usize = 300;
 
@@ -106,13 +108,16 @@ pub struct Engine {
     pub backfill: u32,
     /// 只留最近几天的数据(0 = 都留着)
     pub keep_days: u32,
+    /// 只看缓存(离线模式禁止自动改写共享缓存时区)
+    pub offline: bool,
     /// 页面上要看的别的日期 → 最后一次有人看的时间
     extra_days: Mutex<BTreeMap<String, i64>>,
     status: Mutex<EngineStatus>,
     workers: usize,
     stop: AtomicBool,
     wake: (Mutex<bool>, std::sync::Condvar),
-    live_cache: Mutex<VecDeque<(String, i64, Arc<Vec<Fill>>)>>,
+    stop_wake: (Mutex<bool>, std::sync::Condvar),
+    live_cache: Mutex<VecDeque<(String, i64, bool, Arc<Vec<Fill>>)>>,
     /// 查钱包类型用的 Polygon RPC(None = 不查)
     pub rpc: Option<Rpc>,
     /// 查过的钱包类型(地址 → 类型), 第一次用时从缓存读
@@ -146,11 +151,13 @@ impl Engine {
             names_ver: AtomicU64::new(1),
             backfill: backfill.max(1),
             keep_days: 0,
+            offline: false,
             extra_days: Mutex::new(BTreeMap::new()),
             status: Mutex::new(EngineStatus::default()),
             workers: workers.clamp(1, 16),
             stop: AtomicBool::new(false),
             wake: (Mutex::new(false), std::sync::Condvar::new()),
+            stop_wake: (Mutex::<bool>::new(false), std::sync::Condvar::new()),
             live_cache: Mutex::new(VecDeque::new()),
             rpc: None,
             kinds: RwLock::new(None),
@@ -169,7 +176,7 @@ impl Engine {
         let s = if self.ready.load(Ordering::Acquire) {
             Store::open_fast(&self.db_path)
         } else {
-            let s = Store::open(&self.db_path, &self.clock);
+            let s = Store::open_opts(&self.db_path, &self.clock, !self.offline);
             if s.is_ok() {
                 self.ready.store(true, Ordering::Release);
             }
@@ -240,40 +247,54 @@ impl Engine {
         cv.notify_all();
     }
 
-    #[allow(dead_code)]
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         self.poke();
+        let (lk, cv) = &self.stop_wake;
+        *lock(lk) = true;
+        cv.notify_all();
+    }
+
+    pub fn checkpoint(&self) {
+        if let Ok(st) = self.open_store() {
+            let _ = st.checkpoint();
+        }
+    }
+
+    pub fn pending_fail_count(&self) -> usize {
+        lock(&self.round_fails).len()
     }
 
     fn sleep(&self, secs: u64) {
         let (lk, cv) = &self.wake;
         let mut woke = lock(lk);
-        if !*woke {
+        if !*woke && !self.stop.load(Ordering::Acquire) {
             woke = cv.wait_timeout(woke, Duration::from_secs(secs)).unwrap_or_else(|e| e.into_inner()).0;
         }
         *woke = false;
     }
 
     fn pause(&self, secs: u64) -> bool {
-        for _ in 0..secs {
-            if self.stop.load(Ordering::Relaxed) {
-                return false;
-            }
-            std::thread::sleep(Duration::from_secs(1));
+        if self.stop.load(Ordering::Acquire) {
+            return false;
         }
-        !self.stop.load(Ordering::Relaxed)
+        let (lk, cv) = &self.stop_wake;
+        let mut stopped = lock(lk);
+        if !*stopped && !self.stop.load(Ordering::Acquire) {
+            stopped = cv.wait_timeout(stopped, Duration::from_secs(secs)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        !self.stop.load(Ordering::Acquire) && !*stopped
     }
 
     /// 后台一直跑
     pub fn run_forever(self: Arc<Self>) {
-        if self.rpc.is_some() {
+        let kinds_handle = self.rpc.as_ref().map(|_| {
             let me = self.clone();
-            std::thread::spawn(move || me.kinds_forever());
-        }
+            std::thread::spawn(move || me.kinds_forever())
+        });
         loop {
-            if self.stop.load(Ordering::Relaxed) {
-                return;
+            if self.stop.load(Ordering::Acquire) {
+                break;
             }
             // 出了意外(panic)也不能让后台同步就此停掉
             let worked = match catch_unwind(AssertUnwindSafe(|| self.cycle(None))) {
@@ -294,13 +315,16 @@ impl Engine {
                 s.task.clear();
                 s.last_cycle_at = Clock::now();
             }
-            if self.stop.load(Ordering::Relaxed) {
-                return;
+            if self.stop.load(Ordering::Acquire) {
+                break;
             }
             // 有活就马上接着干, 没活隔几秒看一次(新的一轮收盘后半分钟内能看到结果)
             if worked == 0 {
                 self.sleep(8);
             }
+        }
+        if let Some(h) = kinds_handle {
+            let _ = h.join();
         }
     }
 
@@ -309,11 +333,17 @@ impl Engine {
         let mut last_hourly = 0i64;
         let mut last_ckpt = 0i64;
         loop {
+            if self.stop.load(Ordering::Acquire) {
+                return;
+            }
             let r = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
                 let st = self.open_store()?;
                 let now = Clock::now();
                 let mut built = 0;
                 for (m, d) in st.rollups_missing(4).map_err(|e| e.to_string())? {
+                    if self.stop.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
                     st.build_rollup(&m, &d).map_err(|e| format!("汇总 {m} {d} 失败: {e}"))?;
                     built += 1;
                 }
@@ -327,6 +357,9 @@ impl Engine {
                 if idle && now - last_ckpt >= 60 {
                     last_ckpt = now;
                     let _ = st.checkpoint();
+                } else if !idle && now - last_ckpt >= 120 {
+                    last_ckpt = now;
+                    let _ = st.checkpoint_passive();
                 }
                 if now - last_hourly >= 3600 {
                     last_hourly = now;
@@ -366,9 +399,12 @@ impl Engine {
         if let Some(m) = self.kinds.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return m.clone();
         }
-        // 读不出来先给个空的, 但不记下来(下次再读)
-        let Some(m) = self.open_store().ok().and_then(|st| st.wallet_kinds().ok()) else { return Arc::default() };
+        // 双重检查写锁读库, 消除与 remember_kinds() 的并发丢失竞态
         let mut w = self.kinds.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = w.as_ref() {
+            return m.clone();
+        }
+        let Some(m) = self.open_store().ok().and_then(|st| st.wallet_kinds().ok()) else { return Arc::default() };
         w.get_or_insert(Arc::new(m)).clone()
     }
 
@@ -379,7 +415,6 @@ impl Engine {
         }
         store.save_wallet_kinds(found, Clock::now()).map_err(|e| e.to_string())?;
         {
-            // 在写锁里原地改(先复制再整个换掉会丢掉别的线程同时写进去的)
             let mut w = self.kinds.write().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = w.as_mut() {
                 let m = Arc::make_mut(m);
@@ -402,7 +437,7 @@ impl Engine {
         let mut queue: VecDeque<String> = VecDeque::new();
         let mut listed_at = 0i64;
         loop {
-            if self.stop.load(Ordering::Relaxed) {
+            if self.stop.load(Ordering::Acquire) {
                 return;
             }
             let r = catch_unwind(AssertUnwindSafe(|| self.check_kinds(rpc, &mut queue, &mut listed_at)));
@@ -474,29 +509,38 @@ impl Engine {
         self.remember_kinds(&store, &all)
     }
 
-    /// 页面上要显示的地址里还没查过的, 马上查(最多 50 个; 超时短、不重试; 查不了的 10 分钟内不再现查, 页面显示"没查")
+    /// 页面上要显示的地址里还没查过的, 马上查(最多 50 个, 保留输入顺序优先; 超时短、不重试; 查不了的 10 分钟内不再现查)
     pub fn kinds_now(&self, wallets: &[&str]) -> Arc<HashMap<String, String>> {
         let known = self.wallet_kinds();
         let Some(rpc) = self.rpc.as_ref() else { return known };
         let now = Clock::now();
-        let mut todo: Vec<String> = {
+        let todo: Vec<String> = {
             let mut miss = lock(&self.kind_misses);
             if miss.len() >= 5000 {
                 miss.retain(|_, at| now - *at < 600);
             }
-            wallets
-                .iter()
-                .filter(|w| crate::web::is_address(w))
-                .map(|w| w.to_ascii_lowercase())
-                .filter(|w| !known.contains_key(w) && miss.get(w).map(|at| now - *at >= 600).unwrap_or(true))
-                .collect()
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for w in wallets {
+                if !crate::web::is_address(w) {
+                    continue;
+                }
+                let wl = w.to_ascii_lowercase();
+                if known.contains_key(&wl) || miss.get(&wl).map(|at| now - *at < 600).unwrap_or(false) || !seen.insert(wl.clone()) {
+                    continue;
+                }
+                out.push(wl);
+                if out.len() >= crate::chain::BATCH {
+                    break;
+                }
+            }
+            out
         };
-        todo.sort();
-        todo.dedup();
-        todo.truncate(crate::chain::BATCH);
         if todo.is_empty() {
             return known;
         }
+        // 在调用 remember_kinds() 前释放 known 的 Arc 引用, 保证 Arc::strong_count 为 1 不触发全表深拷贝
+        drop(known);
         let (found, err) = rpc.kinds(&todo, true);
         if let Some(e) = err {
             eprintln!("[钱包类型] 现查失败: {e}");
@@ -516,15 +560,12 @@ impl Engine {
             }
         }
         if found.is_empty() {
-            return known;
+            return self.wallet_kinds();
         }
-        match self.open_store().and_then(|st| self.remember_kinds(&st, &found)) {
-            Ok(()) => self.wallet_kinds(),
-            Err(e) => {
-                eprintln!("[钱包类型] {e}");
-                known
-            }
+        if let Err(e) = self.open_store().and_then(|st| self.remember_kinds(&st, &found)) {
+            eprintln!("[钱包类型] {e}");
         }
+        self.wallet_kinds()
     }
 
     /// 只同步某些天、某些市场, 做完为止(命令行用); 返回拉了多少轮
@@ -560,14 +601,16 @@ impl Engine {
             Some(d) => d.to_vec(),
             None => self.days(),
         };
+        let mut hist_lists = 0usize;
         let mut batches: Vec<Batch> = Vec::new();
         for day in &days {
             let Some((ds, de)) = self.clock.bounds(day) else { continue };
             if ds > now {
                 continue;
             }
+            let is_today = *day == today;
             for m in &self.markets {
-                if self.stop.load(Ordering::Relaxed) {
+                if self.stop.load(Ordering::Acquire) {
                     return Ok(0);
                 }
                 let st = store.day_status(m.key, day, now).map_err(|e| e.to_string())?;
@@ -577,20 +620,30 @@ impl Engine {
                 // 该列一下: 没列过 / 有已收盘还没结算的 / 今天隔一会儿列一次(新开的轮次)
                 let unresolved_ended = st.ended > st.resolved;
                 let age = now - st.listed_at;
-                let need = st.listed_at == 0 || (unresolved_ended && age >= 10) || (de + m.secs > now && age >= 60);
+                let want_list = st.listed_at == 0 || (unresolved_ended && age >= 10) || (de + m.secs > now && age >= 60);
+                let allow_list = is_today || only_days.is_some() || hist_lists < HIST_LISTS_PER_CYCLE;
+                let need = want_list && allow_list;
                 if need {
+                    if !is_today {
+                        hist_lists += 1;
+                    }
                     lock(&self.status).busy = true;
                     self.set_task(&format!("列出 {} {} 的轮次", m.label, day), m.key, day);
-                    match self.client.rounds_ending(m.series_id, &m.slug_prefix(), ds + m.secs - 1, de + m.secs - 1) {
+                    match self.client.rounds_ending(m.series_id, &m.slug_prefix(), ds + m.secs - 7201, de + m.secs + 7200) {
                         Ok(rounds) => {
                             let rounds: Vec<_> = rounds.into_iter().filter(|r| r.start_ts >= ds && r.start_ts < de).collect();
                             store.upsert_rounds(m.key, &rounds, &self.clock).map_err(|e| e.to_string())?;
                             let st2 = store.day_status(m.key, day, now).map_err(|e| e.to_string())?;
                             let day_over = now > de + m.secs + 600;
-                            // 一直没结算的轮次(极少见)等 6 小时后不再等
+                            // 一直没结算的轮次(极少见)等 6 小时后不再等未结算部分, 但决不跳过缺成交 / 缺 tape / 待补抓
                             let stale = now > de + m.secs + 6 * 3600;
                             let refetch_left = !store.refetch_due(m.key, day, now).map_err(|e| e.to_string())?.is_empty();
-                            let complete = day_over && (st2.fetched == st2.total || (stale && st2.fetched == st2.resolved)) && (stale || !refetch_left);
+                            let pending_left = !store.pending(m.key, day).map_err(|e| e.to_string())?.is_empty();
+                            let complete = day_over
+                                && st2.total > 0
+                                && !refetch_left
+                                && !pending_left
+                                && (st2.fetched == st2.total || (stale && st2.fetched == st2.resolved));
                             store.mark_listed(m.key, day, now, complete).map_err(|e| e.to_string())?;
                         }
                         Err(e) => {
@@ -600,9 +653,11 @@ impl Engine {
                     }
                 }
                 let all_pending = store.pending(m.key, day).map_err(|e| e.to_string())?;
-                let refetch: Vec<RoundRow> = store.refetch_due(m.key, day, now).map_err(|e| e.to_string())?.into_iter().filter(|r| self.may_try(&r.slug, now)).collect();
-                if all_pending.is_empty() && refetch.is_empty() && !need && now > de + m.secs + 600 {
-                    // 老缓存补完了逐笔成交: 这一天又完整了
+                let raw_refetch = store.refetch_due(m.key, day, now).map_err(|e| e.to_string())?;
+                let refetch_left = !raw_refetch.is_empty();
+                let refetch: Vec<RoundRow> = raw_refetch.into_iter().filter(|r| self.may_try(&r.slug, now)).collect();
+                if all_pending.is_empty() && !refetch_left && !want_list && now > de + m.secs + 600 {
+                    // 老缓存补完了逐笔成交且没有待补抓: 这一天完整了
                     let s = store.day_status(m.key, day, now).map_err(|e| e.to_string())?;
                     if s.total > 0 && s.fetched == s.total {
                         store.mark_complete(m.key, day).map_err(|e| e.to_string())?;
@@ -615,18 +670,18 @@ impl Engine {
                     let mut vol = 0.0;
                     for r in list {
                         if self.failed_before(&r.slug) {
-                            batches.push(Batch { market: m, today: *day == today, refetch, rounds: vec![r] });
+                            batches.push(Batch { market: m, today: is_today, refetch, rounds: vec![r] });
                             continue;
                         }
                         if !cur.is_empty() && (cur.len() >= BATCH_ROUNDS || vol + r.volume > BATCH_VOLUME) {
-                            batches.push(Batch { market: m, today: *day == today, refetch, rounds: std::mem::take(&mut cur) });
+                            batches.push(Batch { market: m, today: is_today, refetch, rounds: std::mem::take(&mut cur) });
                             vol = 0.0;
                         }
                         vol += r.volume;
                         cur.push(r);
                     }
                     if !cur.is_empty() {
-                        batches.push(Batch { market: m, today: *day == today, refetch, rounds: cur });
+                        batches.push(Batch { market: m, today: is_today, refetch, rounds: cur });
                     }
                 }
             }
@@ -661,7 +716,7 @@ impl Engine {
                         }
                     };
                     loop {
-                        if self.stop.load(Ordering::Relaxed) {
+                        if self.stop.load(Ordering::Acquire) {
                             return;
                         }
                         let Some(batch) = lock(&queue).pop_front() else { return };
@@ -684,6 +739,9 @@ impl Engine {
                                 // 退避: 30 秒、1 分钟、2 分钟 …… 最多 1 小时
                                 let now = Clock::now();
                                 let mut f = lock(&self.round_fails);
+                                if f.len() >= 2000 {
+                                    f.retain(|_, (_, next)| *next >= now - 86_400);
+                                }
                                 for r in &batch.rounds {
                                     let e = f.entry(r.slug.clone()).or_insert((0, 0));
                                     e.0 += 1;
@@ -729,15 +787,26 @@ impl Engine {
         for r in &batch.rounds {
             let Some(pay) = r.pay() else { continue };
             let these = by_cond.remove(r.condition_id.as_str()).unwrap_or_default();
+            let mut tape_opt = None;
             if batch.refetch {
-                // 补抓: 成交没多出来就只记一下时间
-                if these.len() as i64 <= r.fills {
+                let new_n = these.len() as i64;
+                if new_n < r.fills {
                     same.push(r.slug.as_str());
                     continue;
                 }
-                eprintln!("[同步] 补抓 {}: 成交从 {} 笔变成 {} 笔, 重新统计", r.slug, r.fills, these.len());
+                if new_n == r.fills {
+                    let tape = crate::tape::encode(&these, r.start_ts);
+                    if store.tape(&r.slug).ok().flatten().as_deref() == Some(tape.as_slice()) {
+                        same.push(r.slug.as_str());
+                        continue;
+                    }
+                    eprintln!("[同步] 补抓 {}: 成交笔数未变但内容/吃挂单标记更新, 重新统计", r.slug);
+                    tape_opt = Some(tape);
+                } else {
+                    eprintln!("[同步] 补抓 {}: 成交从 {} 笔变成 {} 笔, 重新统计", r.slug, r.fills, these.len());
+                }
             }
-            let tape = crate::tape::encode(&these, r.start_ts);
+            let tape = tape_opt.unwrap_or_else(|| crate::tape::encode(&these, r.start_ts));
             saves.push(RoundSave { slug: &r.slug, pay, pos: by_slug.remove(r.slug.as_str()).unwrap_or_default(), fills: these.len(), tape });
         }
         if !saves.is_empty() {
@@ -755,9 +824,9 @@ impl Engine {
         let now = Clock::now();
         {
             let cache = lock(&self.live_cache);
-            if let Some((_, at, fills)) = cache.iter().find(|(c, _, _)| c == condition_id) {
-                // 结算了的不会再变; 还在交易的 15 秒内复用
-                if settled || now - at < 15 {
+            if let Some((_, at, was_settled, fills)) = cache.iter().find(|(c, _, _, _)| c == condition_id) {
+                // 只有写入缓存时就已经结算的条目才永久复用; 盘中抓的条目在轮次结算后会强制重拉完整成交
+                if *was_settled || (!settled && now - at < 15) {
                     return Ok(fills.clone());
                 }
             }
@@ -766,9 +835,93 @@ impl Engine {
         fills.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.tx.cmp(&b.tx)));
         let fills = Arc::new(fills);
         let mut cache = lock(&self.live_cache);
-        cache.retain(|(c, _, _)| c != condition_id);
-        cache.push_front((condition_id.to_string(), now, fills.clone()));
+        cache.retain(|(c, _, _, _)| c != condition_id);
+        cache.push_front((condition_id.to_string(), now, settled, fills.clone()));
         cache.truncate(30);
         Ok(fills)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+
+    fn test_engine(data_base: &str, db_name: &str) -> (Engine, PathBuf) {
+        let path = std::env::temp_dir().join(format!("poly_sync_{}_{}.db", std::process::id(), db_name));
+        let _ = std::fs::remove_file(&path);
+        let client = Arc::new(Client::with_bases("http://127.0.0.1:9", data_base));
+        let clock = Clock::new("Asia/Shanghai").unwrap();
+        let e = Engine::new(client, path.clone(), clock, Vec::new(), 1, 1);
+        (e, path)
+    }
+
+    fn rm_db(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn live_cache_respects_was_settled_flag() {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = ln.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let body = r#"{"data":[{"proxy_wallet":"0x06bb7ab6b096f703af44ddfd2213bc847689e63b","side":"BUY","condition_id":"0xabc","outcome_index":0,"size":10.0,"price":0.5,"timestamp":1796613310,"transaction_hash":"0xt1","slug":"btc-updown-5m-1796613300"}],"pagination":null}"#;
+            for _ in 0..2 {
+                let (mut s, _) = ln.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let (e, db) = test_engine(&format!("http://127.0.0.1:{port}"), "live_cache");
+        // 先放一条未结算时的空缓存
+        {
+            let mut cache = lock(&e.live_cache);
+            cache.push_front(("0xabc".to_string(), Clock::now(), false, Arc::new(Vec::new())));
+        }
+        // 未结算请求命中缓存(0 笔)
+        assert_eq!(e.round_fills("0xabc", false).unwrap().len(), 0);
+        // 结算后请求强制穿透缓存向 mock server 拉取并升级 was_settled = true
+        assert_eq!(e.round_fills("0xabc", true).unwrap().len(), 1);
+        srv.join().unwrap();
+        // mock server 已关闭, 再次请求 settled=true 仍应命中已结算缓存而不联网
+        assert_eq!(e.round_fills("0xabc", true).unwrap().len(), 1);
+        rm_db(&db);
+    }
+
+    #[test]
+    fn kinds_now_returns_known_and_ignores_invalid() {
+        let (e, db) = test_engine("http://127.0.0.1:9", "kinds");
+        let w1 = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
+        let w2 = "0x1111111111111111111111111111111111111111";
+        {
+            let st = e.open_store().unwrap();
+            e.remember_kinds(&st, &[(w1.to_string(), "eoa"), (w2.to_string(), "safe")]).unwrap();
+        }
+        let got = e.kinds_now(&["not-addr", w1, w1, w2]);
+        assert_eq!(got.get(w1).map(String::as_str), Some("eoa"));
+        assert_eq!(got.get(w2).map(String::as_str), Some("safe"));
+        assert!(!got.contains_key("not-addr"));
+        rm_db(&db);
+    }
+
+    #[test]
+    fn round_fails_tracks_backoff_and_pending_count() {
+        let (e, db) = test_engine("http://127.0.0.1:9", "fails");
+        let now = 1_800_000_000;
+        {
+            let mut f = lock(&e.round_fails);
+            f.insert("s1".into(), (1, now + 60));
+        }
+        assert!(e.failed_before("s1"));
+        assert!(!e.may_try("s1", now + 10));
+        assert!(e.may_try("s1", now + 60));
+        assert_eq!(e.pending_fail_count(), 1);
+        rm_db(&db);
     }
 }

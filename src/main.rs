@@ -58,6 +58,15 @@ enum Cmd {
     Rank(RankArgs),
     /// 单个(或几个)地址每天的盈亏
     Pnl(PnlArgs),
+    /// 健康检查(容器用, 请求本地 /healthz)
+    Healthcheck(HealthArgs),
+}
+
+#[derive(Args)]
+struct HealthArgs {
+    /// 看板监听端口
+    #[arg(long, env = "PORT", default_value_t = 8787)]
+    port: u16,
 }
 
 #[derive(Args)]
@@ -101,6 +110,9 @@ struct WebArgs {
     /// 网页服务处理线程数
     #[arg(long, env = "POLY_WEB_THREADS", default_value_t = 16)]
     web_threads: usize,
+    /// 网页大查询响应缓存内存上限(MB, 16-512)
+    #[arg(long, env = "POLY_CACHE_MB", default_value_t = 96)]
+    cache_mb: usize,
 }
 
 #[derive(Args)]
@@ -138,7 +150,23 @@ struct PnlArgs {
     end: Option<String>,
 }
 
-/// 读当前目录下的 `.env`(环境变量里已经有值的不覆盖); `POLY_` 开头但是空的变量当作没设
+pub fn log_ts(tag: &str, msg: &str) {
+    let ts = jiff::Timestamp::from_second(Clock::now())
+        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_default();
+    eprintln!("[{ts}] [{tag}] {msg}");
+}
+
+fn strip_matching_quotes(v: &str) -> &str {
+    let v = v.trim();
+    if v.len() >= 2 && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) {
+        &v[1..v.len() - 1]
+    } else {
+        v
+    }
+}
+
+/// 读当前目录下的 `.env`(环境变量里已经有值的不覆盖); 仅接受 `POLY_*` 与 `PORT`
 fn load_env() {
     if let Ok(text) = std::fs::read_to_string(".env") {
         for line in text.lines() {
@@ -149,8 +177,11 @@ fn load_env() {
             let line = line.strip_prefix("export ").unwrap_or(line);
             if let Some((k, v)) = line.split_once('=') {
                 let k = k.trim();
-                let v = v.trim().trim_matches('"').trim_matches('\'');
-                if !k.is_empty() && std::env::var_os(k).map(|x| x.is_empty()).unwrap_or(true) && !v.is_empty() {
+                if !(k.starts_with("POLY_") || k == "PORT") {
+                    continue;
+                }
+                let v = strip_matching_quotes(v);
+                if std::env::var_os(k).map(|x| x.is_empty()).unwrap_or(true) && !v.is_empty() {
                     std::env::set_var(k, v);
                 }
             }
@@ -172,17 +203,39 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if let Cmd::Healthcheck(h) = cli.cmd {
+        return cmd_healthcheck(h.port);
+    }
     let clock = Clock::new(&cli.common.tz)?;
     let list = markets::parse_list(&cli.common.series)?;
-    if list.len() > 40 {
-        return Err("--series 最多 40 个".into());
-    }
     let db = cli.common.cache_dir.join("poly.sqlite3");
     let client = Arc::new(Client::new());
     match cli.cmd {
         Cmd::Web(a) => cmd_web(a, client, db, clock, list),
         Cmd::Rank(a) => cmd_rank(a, client, db, clock, list[0]),
         Cmd::Pnl(a) => cmd_pnl(a, client, db, clock, list),
+        Cmd::Healthcheck(_) => unreachable!(),
+    }
+}
+
+fn cmd_healthcheck(port: u16) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| format!("连不上 127.0.0.1:{port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    stream
+        .write_all(b"GET /healthz HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        .map_err(|e| format!("发送 /healthz 失败: {e}"))?;
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).map_err(|e| format!("读取 /healthz 失败: {e}"))?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+    if head.starts_with("HTTP/1.0 200") || head.starts_with("HTTP/1.1 200") {
+        Ok(())
+    } else {
+        Err(format!("健康检查未通过: {}", head.lines().next().unwrap_or("")))
     }
 }
 
@@ -211,31 +264,38 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
     let remarks = a.remarks.unwrap_or_else(|| a.watchlist.with_file_name("remarks.json"));
     let mut engine = Engine::new(client, db.clone(), clock, list.clone(), a.backfill, a.workers);
     engine.keep_days = a.keep_days;
+    engine.offline = a.offline;
     let rpc = a.rpc.trim();
     if !a.offline && !rpc.is_empty() && rpc != "off" {
         engine.rpc = Some(chain::Rpc::new(rpc));
     }
     let engine = Arc::new(engine);
     engine.open_store()?;
-    eprintln!(
-        "缓存: {}  时区: {}  市场: {} 个({} 等)  自动补拉最近 {} 天",
-        db.display(),
-        engine.clock.name,
-        list.len(),
-        list[0].label,
-        a.backfill
+    log_ts(
+        "启动",
+        &format!(
+            "缓存={} 时区={} 市场={} 个({} 等) 自动补拉={} 天 cache_mb={}",
+            db.display(),
+            engine.clock.name,
+            list.len(),
+            list[0].label,
+            a.backfill,
+            a.cache_mb.clamp(16, 512)
+        ),
     );
-    {
+    let maint_handle = {
         // 按天汇总、写回 WAL、清理老数据(只看缓存时也要)
         let e = engine.clone();
-        std::thread::spawn(move || e.maintain_forever());
-    }
-    if !a.offline {
+        std::thread::spawn(move || e.maintain_forever())
+    };
+    let sync_handle = if !a.offline {
         let e = engine.clone();
-        std::thread::spawn(move || e.run_forever());
-    }
-    web::serve(
-        engine,
+        Some(std::thread::spawn(move || e.run_forever()))
+    } else {
+        None
+    };
+    let res = web::serve(
+        engine.clone(),
         web::WebConfig {
             host: a.host,
             port: a.port,
@@ -243,8 +303,18 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             watch_path: a.watchlist,
             remarks_path: remarks,
             threads: a.web_threads.clamp(2, 64),
+            cache_mb: a.cache_mb.clamp(16, 512),
         },
-    )
+    );
+    log_ts("停机", "正在停止后台任务并回写 WAL ……");
+    engine.shutdown();
+    if let Some(h) = sync_handle {
+        let _ = h.join();
+    }
+    let _ = maint_handle.join();
+    engine.checkpoint();
+    log_ts("停机", "优雅退出完成");
+    res
 }
 
 fn money(x: f64) -> String {
@@ -271,11 +341,16 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
     }
     let first = Clock::first_day(&end, a.days.clamp(1, 60)).ok_or("日期写得不对")?;
     let days = Clock::days_between(&first, &end);
-    let engine = Engine::new(client, db, clock, vec![m], 1, 4);
+    let mut engine = Engine::new(client, db, clock, vec![m], 1, 4);
+    engine.offline = a.offline;
     if !a.offline {
         eprintln!("同步 {} {first} ~ {end} ……", m.label);
         let n = engine.sync_until_done(&days, true)?;
         eprintln!("同步完了(这次拉了 {n} 轮)");
+        let fails = engine.pending_fail_count();
+        if fails > 0 {
+            eprintln!("警告: 仍有 {fails} 轮因接口失败处于退避中, 下表数据可能不完整");
+        }
     }
     let store = engine.open_store()?;
     // 老缓存升级后盘前成交额还没补算完的(看板在后台慢慢算): 这里先算完再出结果
@@ -371,10 +446,13 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             return Err(format!("地址写得不对: {addr}"));
         }
         eprintln!("拉 {addr} 在 {first} ~ {end} 的成交 ……");
-        // 开盘前就能下单, 往前多拉一天; 收盘后才结算的往后多拉一天
-        let fills = client.fills(&format!("user={addr}&start={}&end={}", s - 86_400, e + 86_400)).map_err(|e| e.to_string())?;
+        // 1d / 4h 等市场常提前超过 24 小时开盘, 往前多拉两天; 收盘后才结算的往后多拉一天
+        let fills = client.fills(&format!("user={addr}&start={}&end={}", s - 2 * 86_400, e + 86_400)).map_err(|e| e.to_string())?;
         let mut by_slug: BTreeMap<String, Vec<api::Fill>> = BTreeMap::new();
         for f in fills {
+            if f.wallet != addr {
+                continue;
+            }
             if let Some(m) = markets::of_slug(&f.slug) {
                 if wanted.contains_key(m.key) {
                     by_slug.entry(f.slug.clone()).or_default().push(f);
@@ -426,6 +504,9 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             let mut infos = HashMap::new();
             infos.insert(r.condition_id.clone(), pnl::RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp, start_ts: r.start_ts, end_ts: r.end_ts });
             let pos = pnl::aggregate(&fills, &infos);
+            if pos.is_empty() {
+                continue;
+            }
             let p: f64 = pos.iter().map(|x| x.pnl(pay)).sum();
             let v: f64 = pos.iter().map(|x| x.volume()).sum();
             let fee: f64 = pos.iter().map(|x| x.fee).sum();

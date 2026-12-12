@@ -207,8 +207,9 @@ poly --series btc-updown-5m,btc-updown-15m web   # 只管这两个市场
 | `--rpc` | `POLY_RPC` | `https://polygon-bor-rpc.publicnode.com` | 查钱包类型用的 Polygon RPC(要支持批量请求); `off` 不查 |
 | `--keep-days` | `POLY_KEEP_DAYS` | `0` | 缓存只留最近几天(页面正在看的不删); `0` 一直留着 |
 | `--web-threads` | `POLY_WEB_THREADS` | `16` | 网页服务处理线程数(2–64) |
+| | `POLY_CACHE_MB` | `96` | 网页大查询响应缓存内存上限(MB, 16–512) |
 | | `POLY_ALLOWED_HOSTS` | 无 | 只监听本机时, 默认只接受 Host 是 `127.0.0.1` / `localhost` 的请求(防 DNS 重绑定); 对外开放或从反向代理访问时建议把域名填在这里, 逗号分隔, `*` 不检查 |
-| | `POLY_TRUST_PROXY_CIDRS` | 无(Docker 内默认 `private`) | 受信任反向代理的网段(用于识别真实客户端 IP 和 HTTPS): `private` 表示常见内网 / Railway 私有网段, 或填逗号分隔 CIDR |
+| | `POLY_TRUST_PROXY_CIDRS` | 无 | 受信任反向代理的网段(用于识别真实客户端 IP 和 HTTPS): 仅在确认前面有反代时填写(如 Railway 可填 `100.64.0.0/10` 或 `private`), 或逗号分隔 CIDR |
 | | `POLY_COOKIE_SECURE` | 否 | 强制给登录 Cookie 加 `Secure` 标志并下发 HSTS(HTTPS 反代下推荐) |
 | `--series` | `POLY_SERIES` | 全部 | 全局参数, 管哪些市场 |
 | `--cache-dir` | `POLY_CACHE_DIR` | `cache` | 全局参数 |
@@ -218,7 +219,7 @@ poly --series btc-updown-5m,btc-updown-15m web   # 只管这两个市场
 
 ### 部署到服务器
 
-仓库里带了 [Dockerfile](Dockerfile)。镜像里只有 `poly` 一个程序, 以非 root 用户 `poly` 运行, 缓存、观察列表、备注名、会话都放在 `/data`(并默认设了 `POLY_TRUST_PROXY_CIDRS=private` 适配反向代理):
+仓库里带了 [Dockerfile](Dockerfile)。镜像里只有 `poly` 一个程序, 以非 root 用户 `poly` 运行, 缓存、观察列表、备注名、会话都放在 `/data`(直接 `docker run` 默认不信任代理伪造头; 若挂在反向代理后请按需设 `POLY_TRUST_PROXY_CIDRS`):
 
 ```bash
 docker build -t poly .
@@ -226,7 +227,7 @@ docker run -d --name poly -p 8787:8787 -v poly-data:/data \
   -e POLY_WEB_PASSWORD='换成你自己的长密码' poly
 ```
 
-**Railway**: 新建项目选这个仓库, 它会自动用 Dockerfile 构建(启动命令留空); 在 Variables 里加 `POLY_WEB_PASSWORD`(可选加 `POLY_ALLOWED_HOSTS=你的域名`、`POLY_COOKIE_SECURE=true`),
+**Railway**: 新建项目选这个仓库, 它会自动用 Dockerfile 构建(启动命令留空); 在 Variables 里加 `POLY_WEB_PASSWORD`(建议加 `POLY_TRUST_PROXY_CIDRS=100.64.0.0/10`、`POLY_COOKIE_SECURE=true`, 可选加 `POLY_ALLOWED_HOSTS=你的域名`),
 再加一个 Volume 挂到 `/data`(不挂的话每次重新部署都要从头拉数据, 观察列表也会丢)。
 健康检查用 `/healthz`。想多补几天就加 `POLY_BACKFILL=7`。
 
@@ -253,11 +254,11 @@ docker run -d --name poly -p 8787:8787 -v poly-data:/data \
 | `GET /api/board?market=&end=&days=` | 排行榜 |
 | `GET /api/overall?end=&days=[&address=地址]` | 全部市场合计(每一行的 `rank` 是盈亏名次, `vrank` 是成交额名次) |
 | `GET /api/address?wallet=&market=&end=&days=` | 地址画像(`wallet_kind` 是钱包类型) |
-| `GET /api/rounds?market=&end=` | 一天的轮次 |
+| `GET /api/rounds?market=&day=` | 一天的轮次(兼容 `end=`) |
 | `GET /api/round?slug=` | 一轮的明细 |
 | `GET /api/versus?wallet=&market=&end=&days=[&slug=][&lite=1]` | 对手方和按价位的盈亏(给 `slug` 只看那一轮; `lite=1` 只要价位) |
-| `GET/POST /api/watch`, `GET /api/remarks`, `POST /api/remark` | 观察列表与备注名(`GET /api/watch?market=all` 是全部市场合计) |
-| `GET /api/export.csv?market=&end=&days=` | 排行榜导出(以 `= + - @` 开头的名字前面加 `'`, 防表格软件当成公式) |
+| `GET/POST /api/watch`, `GET /api/remarks`, `POST /api/remark` | 观察列表与备注名(`GET /api/watch?market=all` 是全部市场合计, `?brief=1` 只返回地址列表) |
+| `GET /api/export.csv?market=&end=&days=` | 排行榜导出(以 `= + - @ |` 开头的名字前面加 `'`, 防表格软件当成公式) |
 
 带 `wallet` 字段的对象(排行榜每一行、对手、参与者、观察列表……)查过钱包类型的会多一个 `wk`: `eoa` / `deposit` / `proxy` / `safe` / `contract` / `none`。
 

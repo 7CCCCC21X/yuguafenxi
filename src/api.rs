@@ -347,7 +347,14 @@ fn nullable_outcome<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
 impl RawTrade {
     fn into_fill(self) -> Option<Fill> {
         let wallet = self.proxy_wallet.trim().to_ascii_lowercase();
-        if !crate::web::is_address(&wallet) || !(0..=1).contains(&self.outcome_index) || !self.size.is_finite() || self.size <= 0.0 || !self.price.is_finite() {
+        if !crate::web::is_address(&wallet)
+            || !(0..=1).contains(&self.outcome_index)
+            || !self.size.is_finite()
+            || self.size <= 0.0
+            || !self.price.is_finite()
+            || !(0.0..=1.0).contains(&self.price)
+            || self.timestamp <= 0
+        {
             return None;
         }
         let buy = match self.side.as_str() {
@@ -374,10 +381,20 @@ impl RawTrade {
     }
 }
 
-/// 全部成交里哪些是 taker 那一边: 和 `taker_only=true` 拉到的一行一行对上(同一笔交易、同一个地址、同一边、同样的份数和价格)
+/// 全部成交里哪些是 taker 那一边: 和 `taker_only=true` 拉到的一行一行对上(同一市场、同一笔交易、同一个地址、同一边、同样的份数和价格)
 pub fn mark_takers(mut all: Vec<Fill>, takers: Vec<Fill>) -> Vec<Fill> {
     use std::collections::HashMap;
-    let key = |f: &Fill| (f.tx.clone(), f.wallet.clone(), f.outcome, f.buy, f.size.to_bits(), f.price.to_bits());
+    let key = |f: &Fill| {
+        (
+            f.condition_id.clone(),
+            f.tx.clone(),
+            f.wallet.clone(),
+            f.outcome,
+            f.buy,
+            (f.size * 1e6).round() as i64,
+            (f.price * 1e9).round() as i64,
+        )
+    };
     let mut want: HashMap<_, u32> = HashMap::new();
     for t in &takers {
         *want.entry(key(t)).or_default() += 1;
@@ -416,10 +433,15 @@ fn parse_json_list(v: Option<&Value>) -> Vec<String> {
 
 fn num(v: Option<&Value>) -> Option<f64> {
     match v? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
         _ => None,
     }
+}
+
+fn parse_ts(v: Option<&Value>) -> Option<i64> {
+    let s = v?.as_str()?.trim();
+    s.parse::<jiff::Timestamp>().ok().map(|t| t.as_second())
 }
 
 /// Gamma 的事件 → 一轮; 不是 `Up / Down` 两个结果的不要
@@ -435,12 +457,17 @@ pub fn parse_event(ev: &Value) -> Option<Round> {
     let prices = parse_json_list(m.get("outcomePrices"));
     let tokens = parse_json_list(m.get("clobTokenIds"));
     let closed = m.get("closed").and_then(Value::as_bool).unwrap_or(false);
-    let status = m.get("resolutionStatus").and_then(Value::as_str).unwrap_or("");
-    let p: Vec<f64> = prices.iter().filter_map(|s| s.trim().parse().ok()).collect();
+    let status = m.get("resolutionStatus").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+    let p: Vec<f64> = prices.iter().filter_map(|s| s.trim().parse::<f64>().ok().filter(|x| x.is_finite())).collect();
     let exact = p.len() == 2 && p.iter().all(|x| *x == 0.0 || *x == 1.0 || *x == 0.5) && (p[0] + p[1] - 1.0).abs() < 1e-9;
-    // 只是 closed(还没正式 resolved)时价格停在 0.5/0.5 不一定是平局, 可能只是还没结算: 那时只认 0/1
+    // 只是 closed(还没正式 resolved)时价格停在 0.5/0.5 不一定是平局, 可能只是还没结算: 那时只认 0/1; 处于争议/提案中不提前锁定
     let tie = exact && p[0] == 0.5;
-    let pay = if exact && (status == "resolved" || (closed && !tie)) { Some((p[0], p[1])) } else { None };
+    let pending_dispute = matches!(status.as_str(), "disputed" | "proposed" | "pending");
+    let pay = if exact && (status == "resolved" || (closed && !tie && !pending_dispute)) {
+        Some((p[0], p[1]))
+    } else {
+        None
+    };
     let fees_enabled = m.get("feesEnabled").and_then(Value::as_bool).unwrap_or(false);
     let sched = m.get("feeSchedule");
     let (fee_rate, fee_exp) = if fees_enabled {
@@ -451,12 +478,16 @@ pub fn parse_event(ev: &Value) -> Option<Round> {
     } else {
         (0.0, 1.0)
     };
+    let end_ts = parse_ts(m.get("endDate"))
+        .or_else(|| parse_ts(ev.get("endDate")))
+        .filter(|&t| t > start_ts)
+        .unwrap_or(start_ts + market.secs);
     Some(Round {
         event_id: ev.get("id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
         condition_id: m.get("conditionId").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase(),
         title: ev.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
         start_ts,
-        end_ts: start_ts + market.secs,
+        end_ts,
         pay,
         closed,
         fee_rate,
@@ -570,5 +601,67 @@ mod tests {
         let marked = mark_takers(all, vec![f("a", true)]);
         assert_eq!(marked.iter().filter(|x| x.taker).count(), 1);
         assert!(!marked[2].taker);
+    }
+
+    #[test]
+    fn parse_event_uses_end_date_and_rejects_disputed() {
+        let mut ev = event("[\"1\", \"0\"]", "resolved");
+        let want_end = 1796613300 + 1200;
+        ev["markets"][0]["endDate"] = json!(iso(want_end));
+        let r = parse_event(&ev).unwrap();
+        assert_eq!(r.end_ts, want_end);
+        for st in ["disputed", "proposed", "pending"] {
+            let d = event("[\"1\", \"0\"]", st);
+            assert_eq!(parse_event(&d).unwrap().pay, None, "status={st}");
+        }
+    }
+
+    #[test]
+    fn num_rejects_non_finite() {
+        assert_eq!(num(Some(&json!("NaN"))), None);
+        assert_eq!(num(Some(&json!("inf"))), None);
+        assert_eq!(num(Some(&json!("-Infinity"))), None);
+        assert_eq!(num(Some(&json!("12.5"))), Some(12.5));
+    }
+
+    #[test]
+    fn into_fill_rejects_out_of_range_price_and_ts() {
+        let w = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
+        for (price, ts) in [(-0.01, 10), (1.01, 10), (f64::NAN, 10), (0.5, 0), (0.5, -5)] {
+            let raw = RawTrade {
+                proxy_wallet: w.into(),
+                side: "BUY".into(),
+                condition_id: "0xc".into(),
+                outcome_index: 0,
+                size: 1.0,
+                price,
+                timestamp: ts,
+                transaction_hash: "0xt".into(),
+                slug: "s".into(),
+                name: String::new(),
+                pseudonym: String::new(),
+            };
+            assert!(raw.into_fill().is_none(), "price={price} ts={ts}");
+        }
+    }
+
+    #[test]
+    fn mark_takers_separates_condition_ids() {
+        let f = |cond: &str| Fill {
+            condition_id: cond.into(),
+            slug: "s".into(),
+            wallet: "0x06bb7ab6b096f703af44ddfd2213bc847689e63b".into(),
+            buy: true,
+            outcome: 0,
+            size: 5.0,
+            price: 0.5,
+            ts: 1,
+            tx: "0xt".into(),
+            taker: false,
+            name: String::new(),
+        };
+        let marked = mark_takers(vec![f("0xa"), f("0xb")], vec![f("0xb")]);
+        assert!(!marked[0].taker);
+        assert!(marked[1].taker);
     }
 }

@@ -30,9 +30,16 @@
   var lastInteract = 0;
   var AUTO = ['board', 'all', 'address', 'versus', 'rounds', 'watch'];
   // 换页时取消上一页还没回来的请求(按住方向键连换几天时, 不用等前面几天的大请求); loading: 有一页正在取
-  var pageCtrl = null, loading = false;
+  var pageCtrl = null, navCtrl = null, navKey = null, loading = false, cleanups = [];
+  PB.onCleanup = function (fn) { if (typeof fn === 'function') cleanups.push(fn); };
+  function runCleanups() {
+    var list = cleanups; cleanups = [];
+    list.forEach(function (fn) { try { fn(); } catch (e) { /* ignore */ } });
+  }
   var polling = 0, metaAt = 0;   // polling: 上一次问状态的时间(还没回来), 0 = 没有在问
+  var lastSync = { text: '', cls: 'sync', title: '' };
   PB.tableMem = {};
+  PB.roundNav = null;
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   var theme = PB.store.get('theme', 'auto');
 
@@ -43,6 +50,44 @@
 
   PB.hasMarket = function (key) { return PB.meta.markets.some(function (m) { return m.key === key; }); };
   PB.dayOf = function (ts) { var z = PB.zoned(ts); return z.y + '-' + PB.pad(z.mo) + '-' + PB.pad(z.d); };
+
+  // 最近查看过的地址(最多 8 个, 用于空地址页/空对手方页快速进入)
+  PB.recentWallets = function () {
+    var list = PB.store.get('recentWallets', []);
+    return Array.isArray(list) ? list.filter(function (x) { return x && typeof x.wallet === 'string'; }) : [];
+  };
+  PB.rememberWallet = function (wallet, name) {
+    if (!wallet || !/^0x[0-9a-f]{40}$/i.test(wallet)) return;
+    var w = wallet.toLowerCase();
+    var list = PB.recentWallets().filter(function (x) { return x.wallet !== w; });
+    list.unshift({ wallet: w, name: name || '' });
+    if (list.length > 8) list.length = 8;
+    PB.store.set('recentWallets', list);
+  };
+  PB.clearRecentWallets = function () { PB.store.set('recentWallets', []); };
+
+  // 测量顶栏高度给吸顶表头用; 检查每个表格是否需要横向滚动(不溢出时启用吸顶表头)
+  function syncTopHeight() {
+    if (!nodes.top) return;
+    var hPx = window.innerWidth <= 640 ? 0 : Math.ceil(nodes.top.offsetHeight || 0);
+    document.documentElement.style.setProperty('--top-h', hPx + 'px');
+  }
+  PB.syncTableFits = function () {
+    if (!nodes.main) return;
+    var wraps = nodes.main.querySelectorAll('.tablewrap');
+    var wide = window.innerWidth > 640;
+    for (var i = 0; i < wraps.length; i++) {
+      var w = wraps[i];
+      w.classList.remove('fits');
+      if (wide && w.clientWidth > 0 && w.scrollWidth <= w.clientWidth + 1) w.classList.add('fits');
+    }
+  };
+  function syncTopBtn() {
+    if (!nodes.topBtn) return;
+    var show = window.scrollY > 500;
+    nodes.topBtn.classList.toggle('on', show);
+    nodes.topBtn.classList.toggle('above', !!(nodes.stale && nodes.stale.classList.contains('on')));
+  }
 
   // ---------- 地址栏 ----------
   function parseHash() {
@@ -95,6 +140,14 @@
     } catch (e) { /* 限频 */ }
   }
 
+  // 在「地址」和「对手方」之间切顶部导航时自动带入当前地址
+  function navTargetArg(view) {
+    if (route.arg && (route.view === 'address' || route.view === 'versus') && (view === 'address' || view === 'versus')) {
+      return route.arg;
+    }
+    return '';
+  }
+
   PB.go = function (view, arg, params) {
     scrollMemo[window.location.hash] = window.scrollY;
     if (route.view !== view && PB.views[route.view] && PB.views[route.view].keepsParams) lastParams[route.view] = route.params;
@@ -103,14 +156,14 @@
     render();
     window.scrollTo(0, 0);
   };
-  // 页面自己的参数(筛选之类): 只改地址栏, 不重画; redraw=true 时重画
-  PB.setParams = function (patch, redraw) {
+  // 页面自己的参数(筛选之类): 只改地址栏, 不重画; redraw=true 时重画(keepCache 时优先复用缓存、保持滚动)
+  PB.setParams = function (patch, redraw, keepCache) {
     Object.keys(patch).forEach(function (k) { route.params[k] = patch[k]; });
     writeHash(true);
-    if (redraw) render(true);
+    if (redraw) render(!keepCache, keepCache === 'top' ? 0 : (keepCache ? window.scrollY : null));
   };
   // 页面画的时候把地址栏改成规范的样子(地址转小写、名字换成地址): 表格记忆的 key 跟着改
-  PB.replaceArg = function (arg) { route.arg = arg; writeHash(true); PB.ctxKey = ctxKeyOf(ctx()); };
+  PB.replaceArg = function (arg) { route.arg = arg; writeHash(true); PB.ctxKey = ctxKeyOf(ctx()); drawHeaderNav(); };
   PB.setSpan = function (end, days) {
     span.end = end && end !== PB.meta.today ? end : null;
     span.days = days || 1;
@@ -131,10 +184,10 @@
   PB.reloadLists = function () {
     // 观察、备注改过了: 缓存的页面数据作废
     dataCache = {}; cacheOrder = [];
-    return Promise.all([PB.api('/api/remarks'), PB.api('/api/watch?days=1')]).then(function (x) {
+    return Promise.all([PB.api('/api/remarks'), PB.api('/api/watch?brief=1')]).then(function (x) {
       PB.remarks = Object.assign(Object.create(null), x[0] || {});
       PB.watched = Object.create(null);
-      (x[1].rows || []).forEach(function (r) { PB.watched[r.wallet] = true; });
+      (x[1].wallets || []).forEach(function (w) { PB.watched[w] = true; });
     }).catch(function () { /* 不影响看数据 */ });
   };
 
@@ -144,21 +197,35 @@
     if (el && el.scrollIntoView) el.scrollIntoView({ inline: 'nearest', block: 'nearest' });
   }
 
+  function applySyncNode() {
+    if (!nodes.sync) return;
+    nodes.sync.textContent = lastSync.text;
+    nodes.sync.className = lastSync.cls;
+    nodes.sync.title = lastSync.title;
+  }
+
   // ---------- 顶栏 ----------
   function drawHeader() {
     var top = nodes.top;
     top.innerHTML = '';
     var groups = {};
     PB.meta.markets.forEach(function (m) { (groups[m.group] = groups[m.group] || []).push(m); });
-    var sel = h('select.market', { 'aria-label': '市场', onchange: function () {
-      market = sel.value;
-      PB.store.set('market', market);
-      // 单轮页换市场: 去那一天的轮次
-      if (route.view === 'round') route = { view: 'rounds', arg: '', params: {} };
-      writeHash(false); drawHeader(); render();
-    } }, Object.keys(groups).map(function (g) {
+    var isAll = route.view === 'all';
+    var sel = h('select.market', {
+      'aria-label': '市场',
+      disabled: isAll,
+      title: isAll ? '全部市场视图下无需选择单个市场' : '切换市场',
+      onchange: function () {
+        market = sel.value;
+        PB.store.set('market', market);
+        // 单轮页换市场: 去那一天的轮次
+        if (route.view === 'round') route = { view: 'rounds', arg: '', params: {} };
+        writeHash(false); drawHeader(); render();
+      }
+    }, Object.keys(groups).map(function (g) {
       return h('optgroup', { label: g }, groups[g].map(function (m) { return h('option', { value: m.key, selected: m.key === market }, m.label); }));
     }));
+    nodes.marketSel = sel;
     var endVal = span.end || PB.meta.today;
     var date = h('input.date', { type: 'date', value: endVal, max: PB.meta.today, onchange: function () { if (PB.dates.valid(date.value)) PB.setSpan(date.value, span.days); } });
     var spans = h('div.seg.spans', SPANS.map(function (n) {
@@ -171,6 +238,8 @@
       var dark = theme === 'dark' || (theme === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
       theme = dark ? 'light' : 'dark'; PB.store.set('theme', theme); applyTheme();
     } }, '◐');
+    nodes.sync = h('span.sync', '');
+    applySyncNode();
     top.appendChild(h('div.topbar',
       // 点 Logo 回排行榜, 留在当前市场
       h('a.brand', { href: hashFor('board', '', {}), onclick: function (e) { e.preventDefault(); PB.go('board'); } }, h('b', 'Poly'), ' 盈亏看板'),
@@ -178,16 +247,18 @@
       h('div.datebox', prev, date, next, today),
       spans,
       h('span.grow'),
-      nodes.sync = h('span.sync', ''),
+      nodes.sync,
       themeBtn,
       PB.meta.auth ? h('form.logout', { method: 'post', action: '/logout' }, h('button.small', { type: 'submit' }, '退出')) : null));
     var nav = h('nav.nav', NAV.map(function (n, i) {
+      var targ = navTargetArg(n.view);
       return h('a' + (route.view === n.view || (route.view === 'round' && n.view === 'rounds') ? '.on' : ''), {
-        href: hashFor(n.view, '', {}), title: '快捷键 ' + (i + 1), onclick: function (e) { e.preventDefault(); PB.go(n.view); }
+        href: hashFor(n.view, targ, {}), title: '快捷键 ' + (i + 1), onclick: function (e) { e.preventDefault(); PB.go(n.view, navTargetArg(n.view)); }
       }, n.label);
     }));
     top.appendChild(nav);
     scrollActiveNav();
+    syncTopHeight();
   }
 
   function ctx() {
@@ -197,7 +268,8 @@
 
   // ---------- 画页面 ----------
   function cacheKey(c) {
-    return JSON.stringify([route.view, route.arg, c.market, c.end, c.days, route.params.a || '', route.params.r || '', route.params.m || '']);
+    var m = route.view === 'watch' && PB.watchScope ? PB.watchScope(route.params) : (route.params.m || '');
+    return JSON.stringify([route.view, route.arg, c.market, c.end, c.days, route.params.a || '', route.params.r || '', m]);
   }
   // 表格的排序、显示行数按"这一页"记住(views.js 的 ui.table 用)
   function ctxKeyOf(c) { return JSON.stringify([c.view, c.arg, c.market, c.end, c.days]); }
@@ -213,19 +285,26 @@
   function render(quiet, scrollTo) {
     var my = ++token;
     dayPending = false;   // 画的就是当前的"今天"
-    // 上一页还没回来的请求不要了
-    if (pageCtrl) pageCtrl.abort();
-    pageCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     var v = PB.views[route.view];
     var c = ctx();
+    var key = cacheKey(c);
+    // 上一页还没回来的请求不要了; 同页只重画时保留 subSignal(避免中止子卡片查询)
+    if (pageCtrl) pageCtrl.abort();
+    pageCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (key !== navKey || !navCtrl) {
+      if (navCtrl) navCtrl.abort();
+      navCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      navKey = key;
+    }
     c.signal = pageCtrl ? pageCtrl.signal : undefined;
+    c.subSignal = navCtrl ? navCtrl.signal : undefined;
     drawHeaderNav();
     document.title = v.title + ' · Poly 盈亏看板';
     var main = nodes.main;
-    var key = cacheKey(c);
     var hit = !quiet && dataCache[key] && Date.now() - dataCache[key].at < 60000 ? dataCache[key] : null;
     if (!quiet && !hit) {
       PB.charts.hideTip();
+      runCleanups();
       main.innerHTML = '';
       main.appendChild(h('div.skel',
         h('div.skel-bar.w40'),
@@ -248,16 +327,21 @@
       PB.tableSeq = 0;
       PB.dataAt = at;
       var box = h('div.view');
+      var oldCleanups = cleanups;
+      cleanups = [];
       try { v.render(c, data, box); } catch (e) { console.error(e); box.appendChild(PB.ui.error(e)); }
       var y = window.scrollY;
       // 旧页面里的图被换掉时收不到 mouseleave, 悬浮的数值框会一直挂着
       PB.charts.hideTip();
+      oldCleanups.forEach(function (fn) { try { fn(); } catch (e) { /* ignore */ } });
       main.innerHTML = '';
       main.appendChild(box);
+      requestAnimationFrame(function () { syncTopHeight(); PB.syncTableFits(); });
       if (scrollTo != null) window.scrollTo(0, scrollTo);
       else if (quiet) window.scrollTo(0, y);
       // 页面画的时候可能改了地址栏(地址转小写、名字换成地址、单轮换市场): 按改过之后的算, 同步缓存键方便返回时命中
       var newKey = cacheKey(ctx());
+      navKey = newKey;
       if (!hit && data && !data.error && newKey !== key) {
         dataCache[newKey] = dataCache[key];
         cacheOrder = cacheOrder.filter(function (k) { return k !== newKey; }).concat([newKey]);
@@ -269,26 +353,36 @@
       if (my !== token) return;
       loading = false;
       if (PB.aborted(e)) return;
+      runCleanups();
       main.innerHTML = '';
       main.appendChild(PB.ui.error(e));
     });
   }
   function drawHeaderNav() {
     if (!nodes.top) return;
+    if (nodes.marketSel) {
+      var isAll = route.view === 'all';
+      nodes.marketSel.disabled = isAll;
+      nodes.marketSel.title = isAll ? '全部市场视图下无需选择单个市场' : '切换市场';
+    }
     var links = nodes.top.querySelectorAll('nav.nav a');
     NAV.forEach(function (n, i) {
       if (!links[i]) return;
       links[i].classList.toggle('on', route.view === n.view || (route.view === 'round' && n.view === 'rounds'));
+      links[i].setAttribute('href', hashFor(n.view, navTargetArg(n.view), {}));
     });
     scrollActiveNav();
   }
 
   // ---------- 后台状态 / 自动刷新 ----------
-  // 用户正在操作(输入、刚点过、选中了文字、开了弹窗)时不重画, 先亮"有新数据"按钮
+  // 用户正在操作(文本输入、刚点过、选中了文字、开了弹窗)时不重画, 先亮"有新数据"按钮; 下拉/勾选框失焦后不永久锁死自动刷新
   function userBusy() {
     if (document.querySelector('.modal-bg')) return true;
     var ae = document.activeElement;
-    if (ae && nodes.main.contains(ae) && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) return true;
+    if (ae && (nodes.main.contains(ae) || (nodes.top && nodes.top.contains(ae)))) {
+      if (ae.tagName === 'TEXTAREA') return true;
+      if (ae.tagName === 'INPUT' && !/^(checkbox|radio|button|submit|reset)$/i.test(ae.type || '')) return true;
+    }
     if (Date.now() - lastInteract < 20000) return true;
     return !!(window.getSelection && String(window.getSelection()));
   }
@@ -299,6 +393,7 @@
       document.body.appendChild(nodes.stale);
     }
     nodes.stale.classList.toggle('on', !!on);
+    syncTopBtn();
   }
   // 跨过零点: 今天变了。看的是"今天"(没指定日期)的页面要跟着换到新的一天, 不然顶栏是今天、下面还是昨天, 自动刷新也对不上停了
   var dayPending = false;
@@ -333,14 +428,20 @@
       // 请求期间换页了: 这是上一页的状态, 不用
       if (k !== cacheKey(ctx())) return;
       var e = s.engine, p = s.progress;
-      if (nodes.sync) {
+      if (PB.meta.offline) {
+        lastSync = { text: '只看缓存 (离线)', cls: 'sync', title: '当前以 --offline 模式运行，仅展示本地缓存数据' };
+      } else {
         var cross = route.view === 'all' || (route.view === 'watch' && PB.watchScope && PB.watchScope(route.params) === 'all');
         var mine = e.task_market && (cross || e.task_market === c.market) && e.task_day >= c.d1 && e.task_day <= c.d2;
-        nodes.sync.textContent = e.busy ? (mine ? '同步中 · ' + (e.task || '') : '后台在补别的数据, 不影响当前页 · ' + (e.task || ''))
-          : (p.fetched < p.resolved ? '等待同步' : '已是最新');
-        nodes.sync.className = 'sync' + (e.busy && mine ? ' busy' : '') + (e.last_error && Date.now() / 1000 - e.last_error_at < 120 ? ' bad' : '');
-        nodes.sync.title = e.last_error ? '最近一次出错: ' + e.last_error : (e.task || '');
+        var unlisted = (p.days || []).some(function (d) { return !d.listed; });
+        lastSync = {
+          text: e.busy ? (mine ? '同步中 · ' + (e.task || '') : '后台在补别的数据, 不影响当前页 · ' + (e.task || ''))
+            : (p.fetched < p.resolved ? '等待同步' : (unlisted ? '等待列出轮次' : '已是最新')),
+          cls: 'sync' + (e.busy && mine ? ' busy' : '') + (e.last_error && Date.now() / 1000 - e.last_error_at < 120 ? ' bad' : ''),
+          title: e.last_error ? '最近一次出错: ' + e.last_error : (e.task || '')
+        };
       }
+      applySyncNode();
       if (loading || !current || !current.stamp || current.key !== k || AUTO.indexOf(route.view) < 0) return;
       var now = current.stamp.scope === 'all' ? s.stamp_all : (p && p.stamp);
       if (!now || now === current.stamp.v) return;
@@ -349,7 +450,8 @@
       if (Date.now() - current.at > Math.max(12000, current.took * 4)) render(true);
     }, function () {
       polling = 0;
-      if (nodes.sync) { nodes.sync.textContent = '连不上看板服务'; nodes.sync.className = 'sync bad'; }
+      lastSync = { text: '连不上看板服务', cls: 'sync bad', title: '' };
+      applySyncNode();
     });
   }
 
@@ -357,7 +459,15 @@
     if (document.querySelector('.modal-bg')) return;
     if (e.target.closest('input,select,textarea') || e.metaKey || e.ctrlKey || e.altKey) return;
     var n = +e.key;
-    if (n >= 1 && n <= NAV.length) { PB.go(NAV[n - 1].view); return; }
+    if (n >= 1 && n <= NAV.length) {
+      var targetView = NAV[n - 1].view;
+      PB.go(targetView, navTargetArg(targetView));
+      return;
+    }
+    if (route.view === 'round' && PB.roundNav) {
+      if (e.key === 'ArrowLeft' && PB.roundNav.prev) { e.preventDefault(); PB.go('round', PB.roundNav.prev); return; }
+      if (e.key === 'ArrowRight' && PB.roundNav.next) { e.preventDefault(); PB.go('round', PB.roundNav.next); return; }
+    }
     var end = span.end || PB.meta.today;
     if (e.key === 'ArrowLeft') PB.setSpan(PB.dates.add(end, -1), span.days);
     else if (e.key === 'ArrowRight' && end < PB.meta.today) PB.setSpan(PB.dates.add(end, 1), span.days);
@@ -368,9 +478,20 @@
     applyTheme();
     nodes.top = document.getElementById('top');
     nodes.main = document.getElementById('main');
+    nodes.topBtn = h('button.topbtn', { type: 'button', title: '回到顶部', onclick: function () { window.scrollTo({ top: 0, behavior: 'smooth' }); } }, '↑ 顶部');
+    document.body.appendChild(nodes.topBtn);
+    window.addEventListener('scroll', syncTopBtn, { passive: true });
+    var resizeRaf = 0;
+    window.addEventListener('resize', function () {
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(function () { resizeRaf = 0; syncTopHeight(); PB.syncTableFits(); });
+    });
     PB.api('/api/meta').then(function (meta) {
       PB.meta = meta;
       metaAt = Date.now();
+      if (meta.offline) {
+        lastSync = { text: '只看缓存 (离线)', cls: 'sync', title: '当前以 --offline 模式运行，仅展示本地缓存数据' };
+      }
       PB.setZone(meta.tz);
       var parsed = parseHash();
       // 链接里带了页面但没带市场(旧版链接省掉了第一个市场): 就是第一个市场; 只有空地址才接着用上次的市场

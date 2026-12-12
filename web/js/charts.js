@@ -42,7 +42,14 @@
 
   function tipBox() {
     var t = document.getElementById('charttip');
-    if (!t) { t = h('div.charttip'); t.id = 'charttip'; document.body.appendChild(t); }
+    if (!t) {
+      t = h('div.charttip');
+      t.id = 'charttip';
+      document.body.appendChild(t);
+      document.addEventListener('pointerdown', function (e) {
+        if (!e.target || !e.target.closest || !e.target.closest('svg.chart')) hideTip();
+      });
+    }
     return t;
   }
   function showTip(evt, lines) {
@@ -54,6 +61,8 @@
     var w = t.offsetWidth, hh = t.offsetHeight;
     if (x + w > window.innerWidth - 8) x = evt.clientX - w - 14;
     if (y + hh > window.innerHeight - 8) y = evt.clientY - hh - 14;
+    if (x < 8) x = 8;
+    if (y < 8) y = 8;
     t.style.left = x + 'px'; t.style.top = y + 'px';
   }
   function hideTip() { var t = document.getElementById('charttip'); if (t) t.style.display = 'none'; }
@@ -86,6 +95,7 @@
       box.appendChild(build(W));
     });
     ro.observe(box);
+    if (PB.onCleanup) PB.onCleanup(function () { ro.disconnect(); });
     return box;
   }
 
@@ -110,20 +120,38 @@
     });
     // 窄图少标几个日期 / 钟点, 免得字挤在一起
     var every = Math.ceil(n / Math.max(4, Math.floor((opts.maxLabels || 12) * Math.min(1, W / 720))));
+    var lastTapIdx = -1, lastTapAt = 0, lastTouch = false;
     items.forEach(function (d, i) {
       var v = d.value || 0, x = padL + i * bw + bw * 0.14, w = Math.max(1, bw * 0.72);
       var y0 = y(Math.max(0, v)), y1 = y(Math.min(0, v));
       var bh = Math.max(v === 0 ? 0 : 1, y1 - y0);
       var cls = opts.kind === 'vol' ? 'bar vol' : (v >= 0 ? 'bar gain' : 'bar loss');
-      var rectAttrs = { x: x, y: y0, width: w, height: bh, class: cls + (d.onclick ? ' click' : '') + (d.dim ? ' dim' : '') };
+      var rectAttrs = { x: x, y: y0, width: w, height: bh, class: cls + (d.onclick ? ' click' : '') + (d.dim ? ' dim' : '') + (d.active ? ' active' : '') };
       if (w >= 5 && bh >= 4) { rectAttrs.rx = 2.5; rectAttrs.ry = 2.5; }
       var r = s('rect', rectAttrs);
-      var hit = s('rect', { x: padL + i * bw, y: padT, width: bw, height: H - padT - padB, class: 'hit' });
+      var hit = s('rect', { x: padL + i * bw, y: padT, width: bw, height: H - padT - padB, class: 'hit' + (d.onclick ? ' click' : '') });
       var tip = d.tip || [d.label, fmt.signed(v)];
       [r, hit].forEach(function (el) {
+        el.addEventListener('pointerdown', function (e) { lastTouch = e.pointerType === 'touch'; });
         el.addEventListener('mousemove', function (e) { showTip(e, tip); });
         el.addEventListener('mouseleave', hideTip);
-        if (d.onclick) el.addEventListener('click', function () { hideTip(); d.onclick(); });
+        if (d.onclick || opts.touchTipFirst) {
+          el.addEventListener('click', function (e) {
+            var wasTouch = lastTouch;
+            lastTouch = false;
+            if (opts.touchTipFirst && wasTouch) {
+              var now = Date.now();
+              if (!d.onclick || lastTapIdx !== i || now - lastTapAt > 5000) {
+                lastTapIdx = i;
+                lastTapAt = now;
+                showTip(e, tip);
+                return;
+              }
+              lastTapIdx = -1;
+            }
+            if (d.onclick) { hideTip(); d.onclick(); }
+          });
+        }
       });
       svg.appendChild(r); svg.appendChild(hit);
       if (i % every === 0) svg.appendChild(s('text', { x: padL + i * bw + bw / 2, y: H - 8, class: 'tick', 'text-anchor': 'middle' }, [d.short || d.label]));
@@ -131,7 +159,7 @@
     return svg;
   }
 
-  // 折线: points = [{x(数字), y, label}], opts = {height, area: true, xticks, xfmt, x0, x1}
+  // 折线: points = [{x(数字), y, label, tip, onclick}], opts = {height, area: true, xticks, xfmt, x0, x1, dots, touchTipFirst}
   function line(points, opts) {
     opts = opts || {};
     return responsive(function (W) { return lineSvg(points, opts, W); });
@@ -202,36 +230,68 @@
       svg.appendChild(s('path', { d: areaD, fill: 'url(#' + gradId + ')', class: 'area ' + cls }));
     }
     svg.appendChild(s('path', { d: d, class: 'line ' + cls }));
-    (opts.dots || []).forEach(function (p) {
-      var c = s('circle', { cx: X(p.x), cy: Y(p.y), r: p.r || 2.5, class: 'dot ' + (p.cls || '') });
-      if (p.tip) {
-        c.addEventListener('mousemove', function (e) { showTip(e, p.tip); });
-        c.addEventListener('mouseleave', hideTip);
-      }
-      svg.appendChild(c);
-    });
-    // 鼠标沿着线看数值
-    var hit = s('rect', { x: padL, y: padT, width: W - padL - padR, height: H - padT - padB, class: 'hit' });
+    // 鼠标/触屏沿着线看数值: hit 垫在 dots 下面, 这样悬停散点优先看该笔成交, 空白处与移动端轻点都能就近吸附
+    var hasClick = points.some(function (p) { return typeof p.onclick === 'function'; });
+    var hit = s('rect', { x: padL, y: padT, width: W - padL - padR, height: H - padT - padB, class: 'hit' + (hasClick ? ' click' : '') });
     var guide = s('line', { y1: padT, y2: H - padB, class: 'guide', visibility: 'hidden' });
     var guideDot = s('circle', { r: 4, class: 'guidedot ' + cls, visibility: 'hidden' });
-    hit.addEventListener('mousemove', function (e) {
+    function nearest(e) {
       var box = svg.getBoundingClientRect();
+      if (!box.width) return points[0];
       var vx = x0 + ((e.clientX - box.left) * W / box.width - padL) * (x1 - x0) / (W - padL - padR);
-      var best = points[0];
-      points.forEach(function (p) { if (Math.abs(p.x - vx) < Math.abs(best.x - vx)) best = p; });
+      var best = points[0], bestDist = Math.abs(best.x - vx);
+      for (var i = 1; i < points.length; i++) {
+        var dist = Math.abs(points[i].x - vx);
+        if (dist < bestDist) { best = points[i]; bestDist = dist; }
+      }
+      return best;
+    }
+    function focusPoint(e, best) {
       var bx = X(best.x), by = Y(best.y);
       guide.setAttribute('x1', bx); guide.setAttribute('x2', bx); guide.setAttribute('visibility', 'visible');
       guideDot.setAttribute('cx', bx); guideDot.setAttribute('cy', by); guideDot.setAttribute('visibility', 'visible');
-      showTip(e, best.tip || [best.label || '', fmt.signed(best.y)]);
+      showTip(e, best.tip || [best.label || '', opts.yfmt ? opts.yfmt(best.y) : fmt.signed(best.y)]);
+    }
+    var lineTouch = false, lastTapX = null, lastTapAt = 0;
+    hit.addEventListener('pointerdown', function (e) { lineTouch = e.pointerType === 'touch'; });
+    hit.addEventListener('mousemove', function (e) { focusPoint(e, nearest(e)); });
+    hit.addEventListener('click', function (e) {
+      var best = nearest(e);
+      var wasTouch = lineTouch;
+      lineTouch = false;
+      if (wasTouch || !best.onclick) {
+        var now = Date.now();
+        if (!best.onclick || (opts.touchTipFirst && (lastTapX !== best.x || now - lastTapAt > 5000))) {
+          lastTapX = best.x;
+          lastTapAt = now;
+          focusPoint(e, best);
+          return;
+        }
+        lastTapX = null;
+      }
+      if (best.onclick) { hideTip(); best.onclick(); }
     });
     hit.addEventListener('mouseleave', function () {
       guide.setAttribute('visibility', 'hidden');
       guideDot.setAttribute('visibility', 'hidden');
       hideTip();
     });
+    svg.appendChild(hit);
+    (opts.dots || []).forEach(function (p) {
+      var c = s('circle', { cx: X(p.x), cy: Y(p.y), r: p.r || 2.5, class: 'dot ' + (p.cls || '') });
+      if (p.tip) {
+        c.addEventListener('mousemove', function (e) {
+          guide.setAttribute('visibility', 'hidden');
+          guideDot.setAttribute('visibility', 'hidden');
+          showTip(e, p.tip);
+        });
+        c.addEventListener('click', function (e) { e.stopPropagation(); showTip(e, p.tip); });
+        c.addEventListener('mouseleave', hideTip);
+      }
+      svg.appendChild(c);
+    });
     svg.appendChild(guide);
     svg.appendChild(guideDot);
-    if (!opts.dots || !opts.dots.length) svg.appendChild(hit);
     return svg;
   }
 

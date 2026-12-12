@@ -56,7 +56,7 @@ fn agg_json(a: &Agg, names: &HashMap<String, String>, style: Option<&(&str, &str
 pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Result<Value> {
     let mut days = Vec::new();
     let (mut total, mut resolved, mut fetched, mut ended) = (0, 0, 0, 0);
-    let (mut last_fetched, mut last_resolved, mut fetch_at) = (0, 0, 0);
+    let (mut last_fetched, mut last_resolved, mut fetch_at, mut fills_sum) = (0, 0, 0, 0);
     for d in Clock::days_between(d1, d2) {
         let s = store.day_status(m.key, &d, now).map_err(e)?;
         total += s.total;
@@ -66,20 +66,21 @@ pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Resu
         last_fetched = last_fetched.max(s.last_fetched);
         last_resolved = last_resolved.max(s.last_resolved);
         fetch_at = fetch_at.max(s.fetch_at);
+        fills_sum += s.fills_sum;
         days.push(json!({"day": d, "total": s.total, "resolved": s.resolved, "fetched": s.fetched, "ended": s.ended, "listed": s.listed_at > 0, "complete": s.complete}));
     }
     // stamp: 这个市场这段日期的数据"指纹", 变了页面才需要重画(别的市场、别的日期在同步不算)
     Ok(json!({
         "total": total, "resolved": resolved, "fetched": fetched, "ended": ended, "days": days,
         "last_fetched": last_fetched, "last_resolved": last_resolved,
-        "stamp": format!("{total}.{resolved}.{fetched}.{last_fetched}.{fetch_at}"),
+        "stamp": format!("{total}.{resolved}.{fetched}.{last_fetched}.{fetch_at}.{fills_sum}"),
     }))
 }
 
 /// 所有市场这段日期的数据指纹(全部市场、观察列表"全部市场"用)
 pub fn stamp_all(store: &Store, d1: &str, d2: &str) -> Result<String> {
-    let (a, b, c, d, f) = store.span_stamp(d1, d2).map_err(e)?;
-    Ok(format!("{a}.{b}.{c}.{d}.{f}"))
+    let (a, b, c, d, f, fs) = store.span_stamp(d1, d2).map_err(e)?;
+    Ok(format!("{a}.{b}.{c}.{d}.{f}.{fs}"))
 }
 
 /// 排行榜(命令行用; 看板那边会复用算好的合计, 见 board_json)
@@ -202,14 +203,18 @@ pub fn overall(store: &Store, list: &[&'static Market], d1: &str, d2: &str, addr
     }
     let summary = store.market_summary(d1, d2).map_err(e)?;
     let sm: HashMap<String, (i64, i64, i64, f64)> = summary.into_iter().map(|(m, a, b, c, v)| (m, (a, b, c, v))).collect();
+    let listed = store.listed_days_by_market(d1, d2).map_err(e)?;
+    let total_days = Clock::days_between(d1, d2).len() as i64;
     let markets_json: Vec<Value> = list
         .iter()
         .map(|m| {
             let t = market_tot.get(m.key).cloned().unwrap_or_default();
             let (total, resolved, fetched, gvol) = sm.get(m.key).cloned().unwrap_or_default();
+            let listed_days = listed.get(m.key).copied().unwrap_or(0);
             json!({
                 "market": m.key, "label": m.label, "addresses": t.addrs, "volume": r4(t.volume), "pre_volume": r4(t.pre), "fees": r4(t.fee),
-                "rounds": total, "resolved": resolved, "fetched": fetched, "gamma_volume": r4(gvol)
+                "rounds": total, "resolved": resolved, "fetched": fetched, "gamma_volume": r4(gvol),
+                "listed_days": listed_days, "total_days": total_days
             })
         })
         .collect();
@@ -377,13 +382,14 @@ pub fn rounds_day(store: &Store, m: &Market, day: &str) -> Result<Value> {
     }
     let names = store.names(&wallets).map_err(e)?;
     let named = |w: &str| json!([w, names.get(w).cloned().unwrap_or_default()]);
-    let (mut up, mut down) = (0, 0);
+    let (mut up, mut down, mut ties) = (0, 0, 0);
     let list: Vec<Value> = rounds
         .iter()
         .map(|r| {
             match r.pay() {
                 Some((u, d)) if u > d => up += 1,
                 Some((u, d)) if d > u => down += 1,
+                Some(_) => ties += 1,
                 _ => {}
             }
             // 成交额和盘前成交额都按吃单那一边算(每笔撮合算一次); 成交没拉下来的轮次没有
@@ -399,7 +405,7 @@ pub fn rounds_day(store: &Store, m: &Market, day: &str) -> Result<Value> {
             })
         })
         .collect();
-    Ok(json!({"market": m.key, "day": day, "up": up, "down": down, "rounds": list}))
+    Ok(json!({"market": m.key, "day": day, "up": up, "down": down, "ties": ties, "rounds": list}))
 }
 
 /// 单轮: 每个地址的盈亏 + 逐笔成交(成交是现拉的)
@@ -456,7 +462,13 @@ pub fn round_detail(store: &Store, r: &RoundRow, fills: &[Fill]) -> Result<Value
         .map(|f| {
             let cps: Vec<Value> = makers
                 .get(f.tx.as_str())
-                .map(|v| v.iter().filter(|m| m.wallet != f.wallet).take(12).map(|m| json!([m.wallet, m.buy, m.outcome, r4(m.size), r4(m.price)])).collect())
+                .map(|v| {
+                    v.iter()
+                        .filter(|m| m.wallet != f.wallet && (m.outcome == f.outcome) != (m.buy == f.buy))
+                        .take(12)
+                        .map(|m| json!([m.wallet, m.buy, m.outcome, r4(m.size), r4(m.price)]))
+                        .collect()
+                })
                 .unwrap_or_default();
             json!([f.ts, f.wallet, f.buy, f.outcome, r4(f.size), r4(f.price), cps])
         })

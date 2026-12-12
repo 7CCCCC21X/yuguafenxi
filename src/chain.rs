@@ -25,8 +25,9 @@ pub const BATCH: usize = 50;
 const DEPOSIT_FACTORY: &str = "0fb5c9adea0298d729a0cb3823cc07";
 /// 邮箱 / Magic 代理钱包克隆的那份实现合约
 const MAGIC_IMPL: &str = "44e999d5c2f66ef0861317f9a4805ac2e90aeb4f";
-/// GnosisSafeProxy 代码里的 masterCopy() 选择子
+/// GnosisSafeProxy 代码里的 masterCopy() 选择子(0.8.x 为 530ca43760e11b, 早期 0.7.x 为 a619486e)
 const SAFE_PROXY: &str = "530ca43760e11b";
+const SAFE_PROXY_LEGACY: &str = "a619486e";
 
 /// 按链上代码判断钱包类型; `nonce` 是这个地址自己发过几笔交易。
 /// 返回 eoa / deposit / proxy / safe / contract / none(没有代码也没发过交易: 多半是还没部署的平台钱包, 看不出来)
@@ -45,7 +46,7 @@ pub fn classify(code: &str, nonce: u64) -> &'static str {
     if c.contains(MAGIC_IMPL) {
         return "proxy";
     }
-    if c.contains(SAFE_PROXY) {
+    if c.contains(SAFE_PROXY) || (c.len() <= 512 && c.contains(SAFE_PROXY_LEGACY)) {
         return "safe";
     }
     "contract"
@@ -136,14 +137,22 @@ impl Rpc {
             }
             let v: Value = serde_json::from_str(&text).map_err(|e| format!("RPC 返回的不是 JSON ({e})"))?;
             let Some(arr) = v.as_array() else {
-                // 有的节点不支持批量, 整个请求只回一个错误
-                return Err(format!("RPC 不支持批量请求: {}", text.chars().take(200).collect::<String>()));
+                // 有的节点限流时也会返回 HTTP 200 JSON-RPC error 对象, 允许重试一次
+                last = format!("RPC 返回错误或不支持批量: {}", text.chars().take(200).collect::<String>());
+                if v.get("error").is_some() && attempt + 1 < tries {
+                    continue;
+                }
+                return Err(last);
             };
             let mut out = HashMap::new();
             for o in arr {
                 if let (Some(id), Some(res)) = (o.get("id").and_then(Value::as_str), o.get("result").and_then(Value::as_str)) {
                     out.insert(id.to_ascii_lowercase(), res.to_string());
                 }
+            }
+            if !wallets.is_empty() && out.is_empty() && attempt + 1 < tries {
+                last = format!("RPC 批量返回全错({} 条)", arr.len());
+                continue;
             }
             return Ok(out);
         }
@@ -164,25 +173,24 @@ impl Rpc {
     }
 
     fn kinds_chunk(&self, chunk: &[String], quick: bool, out: &mut Vec<(String, &'static str)>) -> Result<(), String> {
-        {
-            let ws: Vec<&str> = chunk.iter().map(String::as_str).collect();
-            let codes = self.batch("eth_getCode", &ws, quick)?;
-            // 没有代码的再看发没发过交易(没部署的平台钱包也没有代码, 但它自己从不发交易)
-            let empty: Vec<&str> = ws.iter().copied().filter(|w| codes.get(*w).map(|c| c.trim_start_matches("0x").is_empty()).unwrap_or(false)).collect();
-            let nonces = if empty.is_empty() { HashMap::new() } else { self.batch("eth_getTransactionCount", &empty, quick)? };
-            for w in ws {
-                let Some(code) = codes.get(w) else { continue };
-                let bare = code.trim_start_matches("0x");
-                let nonce = if bare.is_empty() {
-                    match nonces.get(w).and_then(|n| u64::from_str_radix(n.trim_start_matches("0x"), 16).ok()) {
-                        Some(n) => n,
-                        None => continue,
-                    }
-                } else {
-                    0
-                };
-                out.push((w.to_string(), classify(code, nonce)));
-            }
+        let lower: Vec<String> = chunk.iter().map(|w| w.to_ascii_lowercase()).collect();
+        let ws: Vec<&str> = lower.iter().map(String::as_str).collect();
+        let codes = self.batch("eth_getCode", &ws, quick)?;
+        // 没有代码的再看发没发过交易(没部署的平台钱包也没有代码, 但它自己从不发交易)
+        let empty: Vec<&str> = ws.iter().copied().filter(|w| codes.get(*w).map(|c| c.trim_start_matches("0x").is_empty()).unwrap_or(false)).collect();
+        let nonces = if empty.is_empty() { HashMap::new() } else { self.batch("eth_getTransactionCount", &empty, quick)? };
+        for w in ws {
+            let Some(code) = codes.get(w) else { continue };
+            let bare = code.trim_start_matches("0x");
+            let nonce = if bare.is_empty() {
+                match nonces.get(w).and_then(|n| u64::from_str_radix(n.trim_start_matches("0x"), 16).ok()) {
+                    Some(n) => n,
+                    None => continue,
+                }
+            } else {
+                0
+            };
+            out.push((w.to_string(), classify(code, nonce)));
         }
         Ok(())
     }
@@ -230,5 +238,15 @@ mod tests {
         assert_eq!(redact_url("https://polygon-mainnet.g.alchemy.com/v2/secret-key-123"), "https://polygon-mainnet.g.alchemy.com");
         assert_eq!(redact_url("https://user:pass@rpc.example.com:8545/?apiKey=xyz"), "https://rpc.example.com:8545");
         assert_eq!(redact_url("not-a-url"), "<rpc>");
+    }
+
+    #[test]
+    fn legacy_safe_proxy_and_size_bound() {
+        // 含 legacy masterCopy() 选择器 a619486e 且长度 <= 512B 时识别为 safe
+        let small = format!("0x{}a619486e{}", "00".repeat(32), "00".repeat(32));
+        assert_eq!(classify(&small, 0), "safe");
+        // > 512B (超过 1024 hex chars) 不按小代理合约误判
+        let large = format!("0x6080604052{}a619486e{}", "00".repeat(300), "00".repeat(300));
+        assert_eq!(classify(&large, 0), "contract");
     }
 }

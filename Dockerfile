@@ -8,6 +8,9 @@ WORKDIR /build
 # aws-lc-rs(HTTPS)编译要 cmake 和 C 编译器
 RUN apt-get update && apt-get install -y --no-install-recommends cmake build-essential && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked \
+    && rm -rf src target/release/poly* target/release/deps/poly*
 COPY src ./src
 COPY web ./web
 RUN cargo build --release --locked
@@ -22,10 +25,12 @@ WORKDIR /app
 
 # 缓存、观察列表、备注名、会话都放在 /data: 把持久化的盘挂到这里, 重新部署后数据还在
 ENV POLY_CACHE_DIR=/data/cache
-# Railway / Docker 反代通常通过内网 / 私有网段把流量转给容器: 信任私有网段代理的 X-Forwarded-For / X-Forwarded-Proto
-ENV POLY_TRUST_PROXY_CIDRS=private
-STOPSIGNAL SIGINT
+ENV POLY_HOST=0.0.0.0
+ENV POLY_WATCHLIST=/data/watchlist.json
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["poly", "healthcheck"]
 
 # 端口用平台给的 PORT, 没有就是 8787。访问密码从环境变量 POLY_WEB_PASSWORD 来, 不要写进镜像。
+# Railway / 反向代理后如需识别真实客户端 IP 和 HTTPS, 在部署环境变量按需设置 POLY_TRUST_PROXY_CIDRS(如 100.64.0.0/10 或 private)和 POLY_COOKIE_SECURE=true。
 # Railway 挂载的新卷默认属主是 root: 启动时如果以 root 进来, 先把 /data 交给 poly 再立刻降权运行(已用 --user 非 root 启动的直接跑)。
-CMD ["/bin/sh", "-c", "mkdir -p /data/cache && if [ \"$(id -u)\" = '0' ]; then chown -R poly:poly /data && chmod 700 /data/cache && exec setpriv --reuid=poly --regid=poly --init-groups -- poly web --host 0.0.0.0 --port \"${PORT:-8787}\" --watchlist /data/watchlist.json; else exec poly web --host 0.0.0.0 --port \"${PORT:-8787}\" --watchlist /data/watchlist.json; fi"]
+CMD ["/bin/sh", "-c", "mkdir -p /data/cache && if [ \"$(id -u)\" = '0' ]; then chown -R poly:poly /data && chmod 700 /data/cache && exec setpriv --reuid=poly --regid=poly --init-groups -- poly web; else exec poly web; fi"]
