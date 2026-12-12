@@ -78,7 +78,7 @@ const MAX_CONCURRENT_LOGINS: usize = 4;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOCKING_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(65);
 const FLIGHT_READ_TIMEOUT: Duration = Duration::from_secs(90);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
