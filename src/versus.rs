@@ -308,6 +308,7 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
         let mut r_first: Option<i64> = None;
         let mut r_dt_w = 0.0;
         let mut r_w = 0.0;
+        let mut r_mask: u8 = 0;
         for f in t.fills.iter().filter(|f| f.wallet == me && f.buy && f.size > 0.0) {
             let dt = f.ts - r.start_ts;
             let usd = f.size * f.price;
@@ -315,6 +316,7 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
             let val = f.size * if f.outcome == 0 { pay.0 } else { pay.1 };
             let fpnl = val - usd;
             let bi = if dt < 0 { 0 } else { (dt.saturating_mul(5) / dur).clamp(0, 4) as usize + 1 };
+            r_mask |= 1u8 << bi;
             let b = &mut tb[bi];
             b.shares += f.size;
             b.usd += usd;
@@ -344,7 +346,7 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
         if let Some(first) = r_first {
             first_buys.push(first);
             let avg = if r_w > 0.0 { (r_dt_w / r_w).round() as i64 } else { first };
-            per_round.insert(r.slug.clone(), json!([first, avg]));
+            per_round.insert(r.slug.clone(), json!([first, avg, r_mask]));
         }
         for l in legs(&t, me) {
             let key = (((l.price * 1000.0).round() as i64), l.buy, l.outcome);
@@ -682,9 +684,10 @@ mod tests {
         // 首笔买入: [-60, +240] -> 均值 90.0, 中位 90.0
         assert!((tm["first_avg_dt"].as_f64().unwrap() - 90.0).abs() < 0.2);
         assert!((tm["first_median_dt"].as_f64().unwrap() - 90.0).abs() < 0.2);
-        // per_round
-        assert_eq!(tm["per_round"][&slug1], json!([-60, 75]));
-        assert_eq!(tm["per_round"][&slug2], json!([240, 240]));
+        // per_round: [first_dt, avg_dt, bucket_mask]
+        // slug1: 盘前(bit 0=1) + 第3段(bit 3=8) => mask 9; slug2: 第5段(bit 5=32)
+        assert_eq!(tm["per_round"][&slug1], json!([-60, 75, 9]));
+        assert_eq!(tm["per_round"][&slug2], json!([240, 240, 32]));
         // buckets: 0(盘前)=$10, 3(2-3分, +120s)=$30, 5(4-5分, +240s)=$60
         let bk = tm["buckets"].as_array().unwrap();
         assert_eq!(bk.len(), 6);

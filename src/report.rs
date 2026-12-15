@@ -465,7 +465,7 @@ pub fn round_detail(store: &Store, r: &RoundRow, fills: &[Fill]) -> Result<Value
                 .map(|v| {
                     v.iter()
                         .filter(|m| m.wallet != f.wallet && (m.outcome == f.outcome) != (m.buy == f.buy))
-                        .take(12)
+                        .take(30)
                         .map(|m| json!([m.wallet, m.buy, m.outcome, r4(m.size), r4(m.price)]))
                         .collect()
                 })

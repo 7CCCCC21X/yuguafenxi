@@ -148,8 +148,21 @@
     return '';
   }
 
+  var pendingScroll = null;
+  PB.restoreScroll = function () {
+    if (pendingScroll == null) return;
+    var y = pendingScroll;
+    requestAnimationFrame(function () {
+      if (pendingScroll == null) return;
+      window.scrollTo(0, y);
+      if (Math.abs(window.scrollY - y) <= 4 || document.documentElement.scrollHeight - window.innerHeight >= y) {
+        pendingScroll = null;
+      }
+    });
+  };
   PB.go = function (view, arg, params) {
-    scrollMemo[window.location.hash] = window.scrollY;
+    scrollMemo[hashFor(route.view, route.arg, route.params)] = window.scrollY;
+    pendingScroll = null;
     if (route.view !== view && PB.views[route.view] && PB.views[route.view].keepsParams) lastParams[route.view] = route.params;
     route = { view: view, arg: arg || '', params: params || (PB.views[view] && PB.views[view].keepsParams ? (lastParams[view] || {}) : {}) };
     writeHash(false);
@@ -337,8 +350,13 @@
       main.innerHTML = '';
       main.appendChild(box);
       requestAnimationFrame(function () { syncTopHeight(); PB.syncTableFits(); });
-      if (scrollTo != null) window.scrollTo(0, scrollTo);
-      else if (quiet) window.scrollTo(0, y);
+      if (scrollTo != null) {
+        pendingScroll = scrollTo > 0 ? scrollTo : null;
+        window.scrollTo(0, scrollTo);
+        if (pendingScroll != null) PB.restoreScroll();
+      } else if (quiet) {
+        window.scrollTo(0, y);
+      }
       // 页面画的时候可能改了地址栏(地址转小写、名字换成地址、单轮换市场): 按改过之后的算, 同步缓存键方便返回时命中
       var newKey = cacheKey(ctx());
       navKey = newKey;
@@ -481,6 +499,8 @@
     nodes.topBtn = h('button.topbtn', { type: 'button', title: '回到顶部', onclick: function () { window.scrollTo({ top: 0, behavior: 'smooth' }); } }, '↑ 顶部');
     document.body.appendChild(nodes.topBtn);
     window.addEventListener('scroll', syncTopBtn, { passive: true });
+    // 用户手动滚屏时取消待恢复的返回定位, 避免和手势抢滚动
+    ['wheel', 'touchmove'].forEach(function (ev) { window.addEventListener(ev, function () { pendingScroll = null; }, { passive: true }); });
     var resizeRaf = 0;
     window.addEventListener('resize', function () {
       if (resizeRaf) return;
@@ -508,16 +528,18 @@
       render();
       window.addEventListener('hashchange', function () {
         var p = parseHash();
-        var hash = hashFor(route.view, route.arg, route.params);
-        if (window.location.hash === hash) return;
+        var prevHash = hashFor(route.view, route.arg, route.params);
+        if (window.location.hash === prevHash) return;
         // 记下离开的那一页滚到哪了; 回到看过的页(浏览器返回)接着看, 新页从顶上开始
-        scrollMemo[hash] = window.scrollY;
+        scrollMemo[prevHash] = window.scrollY;
         route = { view: p.view, arg: p.arg, params: p.params };
         span = { end: p.end && p.end < PB.meta.today ? p.end : null, days: p.days };
         if (p.market) market = p.market; else market = PB.meta.markets[0].key;
         PB.store.set('market', market);
+        var nextHash = hashFor(route.view, route.arg, route.params);
+        var targetY = scrollMemo[nextHash] != null ? scrollMemo[nextHash] : (scrollMemo[window.location.hash] || 0);
         drawHeader();
-        render(false, scrollMemo[window.location.hash] || 0);
+        render(false, targetY);
       });
       document.addEventListener('keydown', onKey);
       ['pointerdown', 'keydown', 'input'].forEach(function (t) { nodes.main.addEventListener(t, function () { lastInteract = Date.now(); }, true); });

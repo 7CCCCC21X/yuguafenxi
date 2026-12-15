@@ -39,7 +39,10 @@
     return { label: '开盘后 ' + txt, short: txt };
   }
 
-  ui.timing = function (d) {
+  ui.timingBucketLabel = bucketLabel;
+
+  ui.timing = function (d, opts) {
+    opts = opts || {};
     var box = h('div.timing');
     var tm = d && d.timing;
     if (!tm || !tm.buy_fills) {
@@ -68,31 +71,42 @@
     }
     box.appendChild(h('p.lvline', bits.join(' · ')));
 
-    var mode = 'vol'; // 'vol' | 'pnl'
+    var mode = opts.mode || 'vol'; // 'vol' | 'pnl'
+    var activeBucket = opts.activeBucket != null ? opts.activeBucket : null;
     var chartTitle = h('span.muted.small');
     var chartBox = h('div');
     var buckets = tm.buckets || [];
     function drawChart() {
       chartBox.innerHTML = '';
+      var clickHint = opts.onPickBucket ? ' · 点击柱子筛选下方轮次' : '';
       chartTitle.textContent = mode === 'vol'
-        ? '各时段买入额分布 (盘前 + 盘中 5 等分 · 悬停/点击看盈亏与占比)'
-        : '各时段买入盈亏分布 (不含手续费 · 悬停/点击看买入额与押对率)';
+        ? '各时段买入额分布 (盘前 + 盘中 5 等分' + clickHint + ')'
+        : '各时段买入盈亏分布 (不含手续费' + clickHint + ')';
       var items = buckets.map(function (b) {
         var lb = bucketLabel(b.id, rs);
+        var isSel = activeBucket === b.id;
+        var hasSel = activeBucket != null;
         var tip = !b.fills
           ? [lb.label, '这个时段没有买入']
           : [
               lb.label,
               '买入 ' + fmt.money(b.usd, 0) + ' USDC (占 ' + ui.share(b.usd, tm.buy_usd) + ')',
               '盈亏 ' + fmt.signed(b.pnl) + ' (收益率 ' + fmt.pct(b.pnl, b.usd) + ')',
-              '押对 ' + fmt.pct(b.win, b.shares) + ' · ' + b.rounds + ' 轮 / ' + b.fills + ' 笔'
-            ];
+              '押对 ' + fmt.pct(b.win, b.shares) + ' · ' + b.rounds + ' 轮 / ' + b.fills + ' 笔',
+              opts.onPickBucket ? (isSel ? '再次点击取消时段筛选' : '点击筛选该时段买入的轮次') : null
+            ].filter(Boolean);
         return {
           label: lb.label,
           short: lb.short,
           value: mode === 'vol' ? b.usd : b.pnl,
-          dim: !b.fills,
-          tip: tip
+          active: isSel,
+          dim: !b.fills || (hasSel && !isSel),
+          tip: tip,
+          onclick: opts.onPickBucket && b.fills ? function () {
+            activeBucket = isSel ? null : b.id;
+            drawChart();
+            opts.onPickBucket(activeBucket);
+          } : null
         };
       });
       chartBox.appendChild(charts.bars(items, { kind: mode === 'vol' ? 'vol' : 'pnl', height: 170, maxLabels: 6, touchTipFirst: true }));
@@ -119,7 +133,12 @@
   ui.levels = function (d, opts) {
     opts = opts || {};
     var box = h('div.levels');
-    var merged = d.levels || [], split = d.levels_split || [];
+    var byImpact = function (a, b) {
+      var da = Math.abs(b.pnl || 0) - Math.abs(a.pnl || 0);
+      return da || ((b.usd || 0) - (a.usd || 0)) || ((a.p || 0) - (b.p || 0));
+    };
+    var merged = (d.levels || []).slice().sort(byImpact);
+    var split = (d.levels_split || []).slice().sort(byImpact);
     if (!merged.length) { box.appendChild(ui.empty(d.missing ? '逐笔成交还在补拉, 拉完就有' : '没有成交')); return box; }
     var buys = merged.filter(function (l) { return l.buy; });
     var sells = merged.filter(function (l) { return !l.buy; });
@@ -285,7 +304,7 @@
         { label: '轮数', key: 'k', num: true, cls: 'hide-m', get: function (l) { return l.rounds; }, cell: function (l) { return String(l.rounds); } },
         { label: '挂单占比', key: 'm', num: true, cls: 'hide-m', get: function (l) { return l.shares ? l.maker / l.shares : 0; }, cell: function (l) { return fmt.pct(l.maker, l.shares); } }
       ];
-      tableBox.appendChild(ui.table(cols, rows, { id: 'lv-' + mode, limit: opts.limit || 60, empty: '该筛选条件下没有成交价位' }));
+      tableBox.appendChild(ui.table(cols, rows, { id: 'lv-' + mode, limit: opts.limit || 60, note: '默认按盈亏影响(|盈亏|)从大到小排; 点表头可按价位、金额或收益率重排', empty: '该筛选条件下没有成交价位' }));
     }
     function mkSideSeg() {
       return ui.seg([['', '全部'], ['buy', '买入'], ['sell', '卖出']], sideFilter, function (v) {
