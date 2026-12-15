@@ -1089,14 +1089,27 @@
           d.rpc ? ui.walletTag(d.wallet_kind) : null),
         h('div.headbtns', watchBtn, remarkBtn, h('a.button', { href: PB.link('versus', d.wallet) }, '对手方'))));
       el.appendChild(ui.progress(d.progress, ui.marketLabel(ctx.market)));
+      // 先从每一轮的首笔时间算一个即时占位(逐笔加权平均买入点随下面 /api/versus 返回后无缝替换为精确值)
+      var buyFirstDts = d.rounds
+        .filter(function (r) { return (r.up_buy[0] + r.down_buy[0]) > 0 && r.first_ts; })
+        .map(function (r) { return r.first_ts - r.start_ts; })
+        .sort(function (a, b) { return a - b; });
+      var initFirstMed = buyFirstDts.length ? buyFirstDts[Math.floor(buyFirstDts.length / 2)] : null;
+      var buyStatVal = h('span', initFirstMed != null ? fmt.rel(initFirstMed) : '–');
+      var buyStatSub = h('span', initFirstMed != null ? '首笔入场中位 · 正在算逐笔均点…' : (t.rounds ? '所选日期无买入' : '这个市场没有成交'));
+      var buyStatCard = h('div.stat',
+        h('div.statlabel', '平均买入时间'),
+        h('div.statvalue', buyStatVal),
+        h('div.statsub', buyStatSub));
       el.appendChild(h('div.stats',
         ui.stat(ui.marketLabel(ctx.market) + ' 盈亏', ui.money(t.pnl), d.rank ? '第 ' + fmt.int(d.rank) + ' / ' + fmt.int(d.of) + ' 名' : (t.rounds ? '' : '这个市场没有成交'), 'big'),
         ui.stat('成交额', fmt.money(t.volume, 0), ['挂单 ' + fmt.pct(t.maker, t.volume) + ' · 吃单 ' + fmt.pct(t.taker, t.volume), h('br'),
           h('span', { title: ui.preTip }, '盘前 ' + fmt.money(t.pre_volume, 0) + ' (' + ui.prePct(t.pre_volume, t.volume) + ')')]),
         ui.stat('轮数', fmt.int(t.rounds), '赚 ' + fmt.int(t.wins) + ' 轮 · 胜率 ' + fmt.pct(t.wins, t.rounds)),
+        buyStatCard,
         ui.stat('估算手续费', fmt.money(t.fee), t.volume ? '占成交额 ' + (t.fee * 100 / t.volume).toFixed(2) + '%' : '只收吃单的'),
         ui.stat('交易类型', styleBadge,
-          t.rounds ? '两边都买 ' + t.both + ' 轮 · 只买 Up ' + t.up_only + ' · 只买 Down ' + t.down_only + ' (仅计买入)' : null, 'wide')));
+          t.rounds ? '两边都买 ' + t.both + ' 轮 · 只买 Up ' + t.up_only + ' · 只买 Down ' + t.down_only : null)));
       if (d.style) el.appendChild(styleCard(d.style));
       // 各市场
       if (d.markets.length) {
@@ -1175,31 +1188,37 @@
       el.appendChild(ui.card('按开盘时刻 (' + PB.meta.tz + ') 的盈亏', charts.bars(hours.map(function (x) {
         return { label: x.hour + ' 点', short: String(x.hour), value: x.pnl, dim: !x.rounds, tip: [PB.pad(x.hour) + ':00 – ' + PB.pad(x.hour) + ':59 开盘的轮次', '盈亏 ' + fmt.signed(x.pnl), x.rounds + ' 轮 · 胜率 ' + fmt.pct(x.wins, x.rounds), '成交额 ' + fmt.money(x.volume, 0) + ' · 盘前 ' + fmt.money(x.pre_volume, 0)] };
       }), { height: 170, maxLabels: 24 })));
-      // 按成交价位的盈亏(从存下来的逐笔成交算, 单独请求, 不拖慢上面)
+      // 买入时间分布 + 按成交价位的盈亏(复用同一个 /api/versus 轻量请求, 不增加额外请求)
+      var tmBox = h('div', h('p.loading', '加载中 ……'));
+      el.appendChild(ui.card('买入时间分布 (相对开盘)', tmBox));
       var lvBox = h('div', h('p.loading', '加载中 ……'));
       el.appendChild(ui.card('按成交价位的盈亏', lvBox, h('a.small', { href: PB.link('versus', d.wallet, { params: { v: 'lv' } }) }, '对手方页里看 →')));
-      // 后台刷新时同一个地址、同一段日期且 progress.stamp 没变才复用缓存, 避免比主统计慢一轮
-      var lvKey = JSON.stringify([d.wallet, ctx.market, ctx.end, ctx.days, d.progress ? d.progress.stamp : '']);
-      if (lvMemo && lvMemo.key === lvKey && Date.now() - lvMemo.at < 60000) {
-        lvBox.innerHTML = '';
-        lvBox.appendChild(ui.levels(lvMemo.data));
-      } else {
-        PB.api('/api/versus?' + PB.qs({ wallet: d.wallet, market: ctx.market, end: ctx.end, days: ctx.days, lite: 1 }), { signal: ctx.subSignal || ctx.signal }).then(function (lv) {
-          lvMemo = { key: lvKey, at: Date.now(), data: lv };
-          if (!el.isConnected) return;   // 已经换页了
-          lvBox.innerHTML = '';
-          lvBox.appendChild(ui.levels(lv));
-        }).catch(function (e) {
-          if (PB.aborted(e) || !el.isConnected) return;
-          lvBox.innerHTML = ''; lvBox.appendChild(ui.error(e));
-        });
-      }
       // 每一轮(支持快速筛选; 点击单轮自动带上 ?a=<wallet> 聚焦该地址成交)
       var rf = ctx.params.rf || '';
+      var perRoundTiming = null;
       var roundsBox = h('div');
+      function buyDtOf(r) {
+        if (perRoundTiming && perRoundTiming[r.slug]) return perRoundTiming[r.slug][1];
+        return (r.up_buy[0] + r.down_buy[0]) > 0 && r.first_ts ? (r.first_ts - r.start_ts) : null;
+      }
       var roundCols = [
         { label: '开盘', key: 't', num: true, get: function (r) { return r.start_ts; }, cell: function (r) { return h('a', { href: PB.link('round', r.slug, { params: { a: d.wallet } }) }, fmt.time(r.start_ts, ctx.days > 1)); } },
         { label: '结果', key: 'w', cell: function (r) { return winnerTag(r.winner); } },
+        { label: '买入时间', key: 'bt', num: true, cls: 'hide-s',
+          tip: '这一轮按买入金额加权的平均买入点(相对开盘时刻); 鼠标停上去看首笔买入与距收盘时间',
+          get: buyDtOf,
+          cell: function (r) {
+            var pr = perRoundTiming && perRoundTiming[r.slug];
+            if (pr) {
+              var dur = Math.max(0, r.end_ts - r.start_ts);
+              var left = dur && pr[1] >= 0 && pr[1] <= dur ? ' (距收盘 ' + fmt.span(dur - pr[1]) + ')' : '';
+              var tip = '平均买入 ' + fmt.rel(pr[1]) + left + '\n首笔买入 ' + fmt.rel(pr[0]) + (r.last_ts ? ' · 末笔成交 ' + fmt.rel(r.last_ts - r.start_ts) : '');
+              return h('span.nw', { title: tip }, fmt.rel(pr[1]));
+            }
+            var dt = buyDtOf(r);
+            if (dt == null) return h('span.muted', '–');
+            return h('span.nw.muted', { title: '首笔成交相对开盘(逐笔加权均点加载中)' }, fmt.rel(dt));
+          } },
         { label: 'Up 买 / 卖', key: 'u', cls: 'hide-s', cell: function (r) { return sideCell(r.up_buy, r.up_sell); } },
         { label: 'Down 买 / 卖', key: 'dn', cls: 'hide-s', cell: function (r) { return sideCell(r.down_buy, r.down_sell); } },
         { label: '结算时持有', key: 'net', cls: 'hide-m', cell: function (r) { return netCell(r.up_net, r.down_net); } },
@@ -1230,6 +1249,48 @@
       var rfSeg = mkRfSeg();
       drawRounds();
       el.appendChild(ui.card('每一轮 (' + fmt.int(d.rounds.length) + ' 轮)', roundsBox, rfSeg));
+
+      function applyVersus(lv) {
+        lvBox.innerHTML = '';
+        lvBox.appendChild(ui.levels(lv));
+        tmBox.innerHTML = '';
+        tmBox.appendChild(ui.timing(lv));
+        var tm = lv && lv.timing;
+        if (tm && tm.buy_fills && tm.avg_dt != null) {
+          var rs = tm.round_secs || 0;
+          var avgS = Math.round(tm.avg_dt);
+          var left = rs && avgS >= 0 && avgS <= rs ? ' · 距收盘 ' + fmt.span(rs - avgS) : '';
+          buyStatVal.textContent = fmt.rel(tm.avg_dt);
+          buyStatSub.innerHTML = '';
+          buyStatSub.appendChild(document.createTextNode('中位 ' + fmt.rel(tm.median_dt) + left));
+          buyStatSub.appendChild(h('br'));
+          var line2 = (tm.pre_usd > 0 && tm.live_usd > 0 && tm.live_avg_dt != null)
+            ? '盘中均点 ' + fmt.rel(tm.live_avg_dt) + ' · 首笔 ' + fmt.rel(tm.first_median_dt)
+            : '首笔中位 ' + fmt.rel(tm.first_median_dt) + ' · 按买入额加权';
+          buyStatSub.appendChild(document.createTextNode(line2));
+          perRoundTiming = tm.per_round || null;
+          drawRounds();
+        } else {
+          buyStatVal.textContent = '–';
+          buyStatSub.textContent = lv && lv.missing ? '逐笔成交补拉中…' : '所选日期无买入成交';
+        }
+      }
+      // 后台刷新时同一个地址、同一段日期且 progress.stamp 没变才复用缓存, 避免比主统计慢一轮
+      var lvKey = JSON.stringify([d.wallet, ctx.market, ctx.end, ctx.days, d.progress ? d.progress.stamp : '']);
+      if (lvMemo && lvMemo.key === lvKey && Date.now() - lvMemo.at < 60000) {
+        applyVersus(lvMemo.data);
+      } else {
+        PB.api('/api/versus?' + PB.qs({ wallet: d.wallet, market: ctx.market, end: ctx.end, days: ctx.days, lite: 1 }), { signal: ctx.subSignal || ctx.signal }).then(function (lv) {
+          lvMemo = { key: lvKey, at: Date.now(), data: lv };
+          if (!el.isConnected) return;   // 已经换页了
+          applyVersus(lv);
+        }).catch(function (e) {
+          if (PB.aborted(e) || !el.isConnected) return;
+          lvBox.innerHTML = ''; lvBox.appendChild(ui.error(e));
+          tmBox.innerHTML = ''; tmBox.appendChild(ui.error(e));
+          buyStatSub.textContent = initFirstMed != null ? '首笔入场中位(逐笔加载失败)' : '加载失败';
+        });
+      }
     }
   };
 

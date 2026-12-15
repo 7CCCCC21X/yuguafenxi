@@ -104,6 +104,29 @@
       if (secs < 5400) return Math.round(secs / 60) + ' 分';
       if (secs < 172800) return (secs / 3600).toFixed(1).replace(/\.0$/, '') + ' 小时';
       return Math.round(secs / 86400) + ' 天';
+    },
+    // 精确时长(保留分+秒, 用于买入点时间与距收盘)
+    span: function (secs) {
+      if (secs == null || isNaN(secs)) return '–';
+      var s = Math.abs(Math.round(secs));
+      if (s < 60) return s + ' 秒';
+      if (s < 3600) {
+        var m = Math.floor(s / 60), r = s % 60;
+        return r ? m + ' 分 ' + r + ' 秒' : m + ' 分';
+      }
+      if (s < 86400) {
+        var hr = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60);
+        return mm ? hr + ' 小时 ' + mm + ' 分' : hr + ' 小时';
+      }
+      var d = Math.floor(s / 86400), hh = Math.floor((s % 86400) / 3600);
+      return hh ? d + ' 天 ' + hh + ' 小时' : d + ' 天';
+    },
+    // 相对开盘时刻的时间(负 = 开盘前, 正 = 开盘后)
+    rel: function (dt) {
+      if (dt == null || isNaN(dt)) return '–';
+      var s = Math.round(dt);
+      if (s === 0) return '开盘时刻';
+      return s < 0 ? '开盘前 ' + fmt.span(-s) : '+' + fmt.span(s);
     }
   };
   function pad(n) { return (n < 10 ? '0' : '') + n; }

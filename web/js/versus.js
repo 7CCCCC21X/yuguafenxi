@@ -20,6 +20,100 @@
     PB.copy(wallets.join('\n')).then(function () { PB.toast('已复制 ' + wallets.length + ' 个' + (what || '地址')); });
   }
 
+  // ---------- 买入时间分布 (相对开盘) ----------
+  function bucketLabel(id, roundSecs) {
+    if (id === 0) return { label: '盘前 (开盘前)', short: '盘前' };
+    var seg = roundSecs > 0 ? roundSecs / 5 : 0;
+    if (!seg) return { label: '第 ' + id + ' 段', short: id + '/5' };
+    var a = (id - 1) * seg, b = id * seg;
+    var fmtEdge = function (sec) {
+      if (roundSecs < 300) return Math.round(sec) + '秒';
+      if (roundSecs <= 14400) {
+        var m = sec / 60;
+        return (Math.abs(m - Math.round(m)) < 0.05 ? Math.round(m) : m.toFixed(1)) + '分';
+      }
+      var hr = sec / 3600;
+      return (Math.abs(hr - Math.round(hr)) < 0.05 ? Math.round(hr) : hr.toFixed(1)) + 'h';
+    };
+    var txt = fmtEdge(a).replace(/(秒|分|h)$/, '') + '–' + fmtEdge(b);
+    return { label: '开盘后 ' + txt, short: txt };
+  }
+
+  ui.timing = function (d) {
+    var box = h('div.timing');
+    var tm = d && d.timing;
+    if (!tm || !tm.buy_fills) {
+      box.appendChild(ui.empty(d && d.missing ? '逐笔成交还在补拉, 拉完就有' : '这段日期没有买入成交'));
+      return box;
+    }
+    var rs = tm.round_secs || 0;
+    var leftStr = function (dt) {
+      if (!rs || dt == null) return '';
+      var s = Math.round(dt);
+      if (s < 0 || s > rs) return '';
+      return ' (距收盘 ' + fmt.span(rs - s) + ')';
+    };
+    var bits = [
+      '平均买入点 ' + fmt.rel(tm.avg_dt) + leftStr(tm.avg_dt),
+      '中位 ' + fmt.rel(tm.median_dt)
+    ];
+    if (tm.p25_dt != null && tm.p75_dt != null && Math.round(tm.p25_dt) !== Math.round(tm.p75_dt)) {
+      bits.push('主要集中 ' + fmt.rel(tm.p25_dt) + ' ~ ' + fmt.rel(tm.p75_dt));
+    }
+    if (tm.pre_usd > 0 && tm.live_usd > 0 && tm.live_avg_dt != null) {
+      bits.push('盘中均点 ' + fmt.rel(tm.live_avg_dt) + leftStr(tm.live_avg_dt));
+    }
+    if (tm.first_median_dt != null) {
+      bits.push('首笔中位 ' + fmt.rel(tm.first_median_dt));
+    }
+    box.appendChild(h('p.lvline', bits.join(' · ')));
+
+    var mode = 'vol'; // 'vol' | 'pnl'
+    var chartTitle = h('span.muted.small');
+    var chartBox = h('div');
+    var buckets = tm.buckets || [];
+    function drawChart() {
+      chartBox.innerHTML = '';
+      chartTitle.textContent = mode === 'vol'
+        ? '各时段买入额分布 (盘前 + 盘中 5 等分 · 悬停/点击看盈亏与占比)'
+        : '各时段买入盈亏分布 (不含手续费 · 悬停/点击看买入额与押对率)';
+      var items = buckets.map(function (b) {
+        var lb = bucketLabel(b.id, rs);
+        var tip = !b.fills
+          ? [lb.label, '这个时段没有买入']
+          : [
+              lb.label,
+              '买入 ' + fmt.money(b.usd, 0) + ' USDC (占 ' + ui.share(b.usd, tm.buy_usd) + ')',
+              '盈亏 ' + fmt.signed(b.pnl) + ' (收益率 ' + fmt.pct(b.pnl, b.usd) + ')',
+              '押对 ' + fmt.pct(b.win, b.shares) + ' · ' + b.rounds + ' 轮 / ' + b.fills + ' 笔'
+            ];
+        return {
+          label: lb.label,
+          short: lb.short,
+          value: mode === 'vol' ? b.usd : b.pnl,
+          dim: !b.fills,
+          tip: tip
+        };
+      });
+      chartBox.appendChild(charts.bars(items, { kind: mode === 'vol' ? 'vol' : 'pnl', height: 170, maxLabels: 6, touchTipFirst: true }));
+    }
+    function mkModeSeg() {
+      return ui.seg([['vol', '按买入额'], ['pnl', '按盈亏']], mode, function (v) {
+        mode = v;
+        var n = mkModeSeg(); modeSeg.replaceWith(n); modeSeg = n;
+        drawChart();
+      });
+    }
+    var modeSeg = mkModeSeg();
+    box.appendChild(h('div.lvchartbar', chartTitle, modeSeg));
+    box.appendChild(chartBox);
+    drawChart();
+    box.appendChild(h('p.muted',
+      '共统计 ' + fmt.int(tm.buy_rounds) + ' 轮 / ' + fmt.int(tm.buy_fills) + ' 笔买入 (' + fmt.money(tm.buy_usd, 0) + ' USDC)。' +
+      '平均买入点按买入金额加权计算(负数/盘前 = 开盘前成交, + = 开盘后成交); 中位买入点指累计买入额过半的时刻, 不易受极早盘前挂单拉偏。'));
+    return box;
+  };
+
   // ---------- 按成交价位的盈亏 ----------
   // d: /api/versus 的结果(levels / levels_split / summary)
   ui.levels = function (d, opts) {

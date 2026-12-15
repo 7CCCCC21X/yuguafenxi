@@ -192,6 +192,79 @@ impl LevelAgg {
     }
 }
 
+#[derive(Default)]
+struct TimeBucket {
+    shares: f64,
+    usd: f64,
+    value: f64,
+    pnl: f64,
+    win: f64,
+    fills: u32,
+    rounds: u32,
+    last_round: usize,
+}
+
+impl TimeBucket {
+    fn json(&self, id: usize) -> Value {
+        json!({
+            "id": id,
+            "shares": r4(self.shares),
+            "usd": r4(self.usd),
+            "value": r4(self.value),
+            "pnl": r4(self.pnl),
+            "win": r4(self.win),
+            "fills": self.fills,
+            "rounds": self.rounds,
+        })
+    }
+}
+
+fn r1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+/// 按金额加权计算相对开盘时间(秒)的均值、中位数与 25%/75% 分位
+fn weighted_stats(map: &HashMap<i64, f64>) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    let mut items: Vec<(i64, f64)> = map.iter().filter(|(_, &w)| w > 0.0 && w.is_finite()).map(|(&dt, &w)| (dt, w)).collect();
+    if items.is_empty() {
+        return (None, None, None, None);
+    }
+    items.sort_by_key(|(dt, _)| *dt);
+    let total: f64 = items.iter().map(|(_, w)| *w).sum();
+    if total <= 0.0 {
+        return (None, None, None, None);
+    }
+    let avg = items.iter().map(|(dt, w)| (*dt as f64) * w).sum::<f64>() / total;
+    let quant = |q: f64| -> f64 {
+        let target = total * q;
+        let mut acc = 0.0;
+        for (dt, w) in &items {
+            acc += *w;
+            if acc >= target {
+                return *dt as f64;
+            }
+        }
+        items.last().unwrap().0 as f64
+    };
+    (Some(r1(avg)), Some(r1(quant(0.5))), Some(r1(quant(0.25))), Some(r1(quant(0.75))))
+}
+
+fn unweighted_stats(vals: &[i64]) -> (Option<f64>, Option<f64>) {
+    if vals.is_empty() {
+        return (None, None);
+    }
+    let mut sorted = vals.to_vec();
+    sorted.sort_unstable();
+    let avg = sorted.iter().map(|&x| x as f64).sum::<f64>() / (sorted.len() as f64);
+    let mid = sorted.len() / 2;
+    let med = if sorted.len() % 2 == 1 {
+        sorted[mid] as f64
+    } else {
+        (sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0
+    };
+    (Some(r1(avg)), Some(r1(med)))
+}
+
 /// 地址 → (交易类型, 像到什么程度), 见 style.rs
 pub type Styles = HashMap<String, (&'static str, &'static str)>;
 
@@ -207,6 +280,14 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
     let mut cps: HashMap<String, CpAgg> = HashMap::new();
     let mut lv: HashMap<(i64, bool, u8), LevelAgg> = HashMap::new();
     let mut lv_merged: HashMap<(i64, bool), LevelAgg> = HashMap::new();
+    let mut tb: [TimeBucket; 6] = Default::default();
+    let mut all_buys: HashMap<i64, f64> = HashMap::new();
+    let mut live_buys: HashMap<i64, f64> = HashMap::new();
+    let mut first_buys: Vec<i64> = Vec::new();
+    let mut per_round = serde_json::Map::new();
+    let mut durs: Vec<i64> = Vec::new();
+    let (mut buy_usd, mut pre_usd, mut live_usd) = (0.0, 0.0, 0.0);
+    let mut buy_fills: u32 = 0;
     let (mut used, mut missing) = (0usize, 0usize);
     let (mut net, mut fee, mut unmatched) = (0.0, 0.0, 0.0);
     for (ri, (r, p, pnl)) in rounds.iter().enumerate() {
@@ -220,7 +301,51 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
         used += 1;
         net += pnl;
         fee += p.fee;
+        let dur = (r.end_ts - r.start_ts).max(1);
+        durs.push(dur);
         let Some(me) = t.index_of(wallet) else { continue };
+        // 按逐笔买入成交统计精确买入点时间(相对开盘时刻, 金额加权)与 6 段时段分布
+        let mut r_first: Option<i64> = None;
+        let mut r_dt_w = 0.0;
+        let mut r_w = 0.0;
+        for f in t.fills.iter().filter(|f| f.wallet == me && f.buy && f.size > 0.0) {
+            let dt = f.ts - r.start_ts;
+            let usd = f.size * f.price;
+            let w = if usd > 0.0 { usd } else { f.size * 1e-6 };
+            let val = f.size * if f.outcome == 0 { pay.0 } else { pay.1 };
+            let fpnl = val - usd;
+            let bi = if dt < 0 { 0 } else { (dt.saturating_mul(5) / dur).clamp(0, 4) as usize + 1 };
+            let b = &mut tb[bi];
+            b.shares += f.size;
+            b.usd += usd;
+            b.value += val;
+            b.pnl += fpnl;
+            if val > f.size * 0.5 {
+                b.win += f.size;
+            }
+            b.fills += 1;
+            if b.last_round != round {
+                b.rounds += 1;
+                b.last_round = round;
+            }
+            buy_usd += usd;
+            buy_fills += 1;
+            *all_buys.entry(dt).or_default() += w;
+            if dt < 0 {
+                pre_usd += usd;
+            } else {
+                live_usd += usd;
+                *live_buys.entry(dt).or_default() += w;
+            }
+            r_first = Some(r_first.map_or(dt, |cur| cur.min(dt)));
+            r_dt_w += (dt as f64) * w;
+            r_w += w;
+        }
+        if let Some(first) = r_first {
+            first_buys.push(first);
+            let avg = if r_w > 0.0 { (r_dt_w / r_w).round() as i64 } else { first };
+            per_round.insert(r.slug.clone(), json!([first, avg]));
+        }
         for l in legs(&t, me) {
             let key = (((l.price * 1000.0).round() as i64), l.buy, l.outcome);
             lv.entry(key).or_default().add(&l, pay, round);
@@ -324,6 +449,15 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
     let mut lm_list: Vec<(&(i64, bool), &LevelAgg)> = lv_merged.iter().collect();
     lm_list.sort_by_key(|(k, _)| (std::cmp::Reverse(k.1), k.0));
     let level_pnl: f64 = lm_list.iter().map(|(_, a)| a.pnl).sum();
+    let round_secs = if durs.is_empty() {
+        0
+    } else {
+        durs.sort_unstable();
+        durs[durs.len() / 2]
+    };
+    let (avg_dt, median_dt, p25_dt, p75_dt) = weighted_stats(&all_buys);
+    let (live_avg_dt, live_median_dt, _, _) = weighted_stats(&live_buys);
+    let (first_avg_dt, first_median_dt) = unweighted_stats(&first_buys);
     Ok(json!({
         "wallet": wallet,
         "name": wallet_name,
@@ -337,6 +471,24 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
         "types": types.iter().map(|t| json!({"kind": t.0, "n": t.1, "volume": r4(t.2), "pnl": r4(t.3), "win": t.4, "lose": t.5})).collect::<Vec<_>>(),
         "levels": lm_list.iter().map(|(k, a)| a.json(k.0, k.1, None)).collect::<Vec<_>>(),
         "levels_split": lv_list.iter().map(|(k, a)| a.json(k.0, k.1, Some(k.2))).collect::<Vec<_>>(),
+        "timing": {
+            "round_secs": round_secs,
+            "buy_usd": r4(buy_usd),
+            "buy_fills": buy_fills,
+            "buy_rounds": first_buys.len(),
+            "avg_dt": avg_dt,
+            "median_dt": median_dt,
+            "p25_dt": p25_dt,
+            "p75_dt": p75_dt,
+            "first_avg_dt": first_avg_dt,
+            "first_median_dt": first_median_dt,
+            "pre_usd": r4(pre_usd),
+            "live_usd": r4(live_usd),
+            "live_avg_dt": live_avg_dt,
+            "live_median_dt": live_median_dt,
+            "buckets": tb.iter().enumerate().map(|(i, b)| b.json(i)).collect::<Vec<_>>(),
+            "per_round": Value::Object(per_round),
+        },
     }))
 }
 
@@ -472,5 +624,79 @@ mod tests {
         let out = analyze(&s, A, &[(r, p.0, p.1)], &[], &Styles::new(), 0).unwrap();
         assert!(out["cps"].as_array().unwrap().is_empty());
         assert!(!out["levels"].as_array().unwrap().is_empty());
+        assert_eq!(out["timing"]["buy_fills"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn timing_stats_weighted_and_buckets() {
+        let c = crate::clock::Clock::new("Asia/Shanghai").unwrap();
+        let s = Store::memory(&c).unwrap();
+        let ts1 = 1796613300i64;
+        let ts2 = ts1 + 300;
+        let slug1 = format!("btc-updown-5m-{ts1}");
+        let slug2 = format!("btc-updown-5m-{ts2}");
+        let mk_round = |slug: &str, st: i64, pay: (f64, f64)| crate::api::Round {
+            slug: slug.into(), event_id: st.to_string(), condition_id: format!("0x{st}"), title: "t".into(),
+            start_ts: st, end_ts: st + 300, pay: Some(pay), closed: true, fee_rate: 0.0, fee_exp: 1.0,
+            volume: 100.0, token_up: "1".into(), token_down: "2".into(),
+        };
+        s.upsert_rounds("btc-updown-5m", &[mk_round(&slug1, ts1, (1.0, 0.0)), mk_round(&slug2, ts2, (0.0, 1.0))], &c).unwrap();
+        let mk_fill = |w: &str, buy: bool, o: u8, sz: f64, pr: f64, ts: i64, tx: &str, tk: bool| Fill {
+            condition_id: "c".into(), slug: "s".into(), wallet: w.into(), buy, outcome: o, size: sz, price: pr, ts, tx: tx.into(), taker: tk, name: String::new(),
+        };
+        // Round 1 (Up 赢): A 在开盘前 -60s 买 20 @0.5 ($10), 开盘后 +120s 买 60 @0.5 ($30)
+        //   per_round[slug1]: first=-60, avg=(-60*10 + 120*30)/40 = +75
+        let f1a = mk_fill(A, true, 0, 20.0, 0.5, ts1 - 60, "t1", false);
+        let f1b = mk_fill(B, false, 0, 20.0, 0.5, ts1 - 60, "t1", true);
+        let f2a = mk_fill(A, true, 0, 60.0, 0.5, ts1 + 120, "t2", true);
+        let f2b = mk_fill(B, false, 0, 60.0, 0.5, ts1 + 120, "t2", false);
+        let blob1 = tape::encode(&[&f1a, &f1b, &f2a, &f2b], ts1);
+        let pos1a = crate::pnl::Pos { slug: slug1.clone(), wallet: A.into(), buy_sh: [80.0, 0.0], buy_usd: [40.0, 0.0], ..Default::default() };
+        let pos1b = crate::pnl::Pos { slug: slug1.clone(), wallet: B.into(), sell_sh: [80.0, 0.0], sell_usd: [40.0, 0.0], ..Default::default() };
+        s.save_round(&slug1, (1.0, 0.0), &[pos1a, pos1b], 4, &HashMap::new(), &blob1).unwrap();
+        // Round 2 (Down 赢): A 在开盘后 +240s 买 Down 120 @0.5 ($60) -> 第 5 段 (4-5分)
+        let f3a = mk_fill(A, true, 1, 120.0, 0.5, ts2 + 240, "t3", true);
+        let f3b = mk_fill(B, false, 1, 120.0, 0.5, ts2 + 240, "t3", false);
+        let blob2 = tape::encode(&[&f3a, &f3b], ts2);
+        let pos2a = crate::pnl::Pos { slug: slug2.clone(), wallet: A.into(), buy_sh: [0.0, 120.0], buy_usd: [60.0, 0.0], ..Default::default() };
+        let pos2b = crate::pnl::Pos { slug: slug2.clone(), wallet: B.into(), sell_sh: [0.0, 120.0], sell_usd: [60.0, 0.0], ..Default::default() };
+        s.save_round(&slug2, (0.0, 1.0), &[pos2a, pos2b], 2, &HashMap::new(), &blob2).unwrap();
+
+        let day = c.day_of(ts1);
+        let rs_a = s.wallet_rounds(A, &day, &day).unwrap();
+        let out_a = analyze(&s, A, &rs_a, &[], &Styles::new(), 0).unwrap();
+        let tm = &out_a["timing"];
+        // 总买入 $100: (-60*10 + 120*30 + 240*60)/100 = 174.0s
+        assert_eq!(tm["round_secs"].as_i64(), Some(300));
+        assert_eq!(tm["buy_fills"].as_u64(), Some(3));
+        assert_eq!(tm["buy_rounds"].as_u64(), Some(2));
+        assert!((tm["buy_usd"].as_f64().unwrap() - 100.0).abs() < 1e-6);
+        assert!((tm["avg_dt"].as_f64().unwrap() - 174.0).abs() < 0.2);
+        assert!((tm["median_dt"].as_f64().unwrap() - 240.0).abs() < 0.2);
+        assert!((tm["p25_dt"].as_f64().unwrap() - 120.0).abs() < 0.2);
+        assert!((tm["p75_dt"].as_f64().unwrap() - 240.0).abs() < 0.2);
+        // 盘中买入 $90: (120*30 + 240*60)/90 = 200.0s
+        assert!((tm["pre_usd"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+        assert!((tm["live_usd"].as_f64().unwrap() - 90.0).abs() < 1e-6);
+        assert!((tm["live_avg_dt"].as_f64().unwrap() - 200.0).abs() < 0.2);
+        // 首笔买入: [-60, +240] -> 均值 90.0, 中位 90.0
+        assert!((tm["first_avg_dt"].as_f64().unwrap() - 90.0).abs() < 0.2);
+        assert!((tm["first_median_dt"].as_f64().unwrap() - 90.0).abs() < 0.2);
+        // per_round
+        assert_eq!(tm["per_round"][&slug1], json!([-60, 75]));
+        assert_eq!(tm["per_round"][&slug2], json!([240, 240]));
+        // buckets: 0(盘前)=$10, 3(2-3分, +120s)=$30, 5(4-5分, +240s)=$60
+        let bk = tm["buckets"].as_array().unwrap();
+        assert_eq!(bk.len(), 6);
+        assert!((bk[0]["usd"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+        assert!((bk[3]["usd"].as_f64().unwrap() - 30.0).abs() < 1e-6);
+        assert!((bk[5]["usd"].as_f64().unwrap() - 60.0).abs() < 1e-6);
+        assert!((bk[5]["pnl"].as_f64().unwrap() - 60.0).abs() < 1e-6);
+
+        // 只卖不买的地址 B: 买入统计应安全返回 0 / null
+        let rs_b = s.wallet_rounds(B, &day, &day).unwrap();
+        let out_b = analyze(&s, B, &rs_b, &[], &Styles::new(), 0).unwrap();
+        assert_eq!(out_b["timing"]["buy_fills"].as_u64(), Some(0));
+        assert!(out_b["timing"]["avg_dt"].is_null());
     }
 }
