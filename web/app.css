@@ -431,7 +431,11 @@ tr.dim td { opacity: .5; }
 
 /* 只在手机上显示的(比如排行榜地址前面的名次) */
 .show-s { display: none; }
-@media (max-width: 640px) { .show-s { display: inline; } }
+@media (max-width: 640px) {
+  .show-s { display: inline; }
+  div.show-s.rsub { display: block; text-align: left; margin-top: 3px; }
+  .tbl td:has(> div > .rsub) { text-align: left; white-space: normal; }
+}
 /* "谁在赚钱"收起时的一行结论 */
 .whosum { cursor: pointer; font-size: 13px; color: var(--text-2); margin-right: 6px; }
 .card:not(.folded) .whosum { display: none; }
