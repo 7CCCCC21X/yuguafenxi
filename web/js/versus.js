@@ -179,7 +179,7 @@
       var tab = ctx.params.v === 'lv' ? 'lv' : 'cp';
       var s = d.summary;
       var sub = round
-        ? [ui.marketLabel(round.market) + ' · ' + fmt.time(round.start_ts, true) + ' – ' + fmt.time(round.end_ts) + ' 这一轮 ', ui.winnerTag(round.winner)]
+        ? [ui.marketLabel(round.market) + ' · ' + fmt.span(round.start_ts, round.end_ts, true) + ' 这一轮 ', ui.winnerTag(round.winner)]
         : [ui.marketLabel(d.market) + ' · ' + spanLabel(ctx)];
       el.appendChild(h('div.pagehead',
         h('h2', label, ' 的对手方'),

@@ -1241,17 +1241,52 @@ fn stamp_of(p: &Value) -> String {
     p["stamp"].as_str().unwrap_or("").to_string()
 }
 
-/// 严格解析轮次 slug 末尾的开盘时间戳: 不能前导零、不能溢出、必须对齐市场周期
+/// 严格校验轮次链接, 返回这一轮大概的时间(用来挡掉太靠后的)。
+/// 按时间戳命名的是 slug 末尾的开盘时间: 不能前导零、不能溢出、要在 5 分钟的整点上
+/// (4 小时、日涨跌按美东时间对齐, 不是一轮长度的整数倍; 股票、股指按交易时段开);
+/// 按日期命名的是 slug 里那一天(收盘那天)的 0 点(UTC)
 fn parse_round_start(slug: &str, m: &Market) -> Option<i64> {
+    if m.dated() {
+        let d = markets::slug_date(slug)?;
+        return Some(d.to_zoned_datetime(jiff::tz::TimeZone::UTC).ok()?.timestamp().as_second());
+    }
     let (_, ts_s) = slug.rsplit_once('-')?;
     if ts_s.len() < 9 || ts_s.len() > 12 || ts_s.starts_with('0') || !ts_s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let start: i64 = ts_s.parse().ok()?;
-    if start < 1_700_000_000 || start % m.secs != 0 {
+    if start < 1_700_000_000 || start % 300 != 0 {
         return None;
     }
     Some(start)
+}
+
+/// 单轮页的"上一轮 / 下一轮"。按时间戳命名的默认是挨着的那个时段; 那个时段缓存里没有、
+/// 而那一天已经列过轮次(说明 Polymarket 上没有: 股票、股指收盘了, 夏令时切换 4 小时 / 日涨跌差一小时),
+/// 就用缓存里挨着的那一轮。按日期命名的(日涨跌, 跳过周末、节假日)只能用缓存里挨着的, 没有就是 None
+fn round_neighbors(st: &Store, clock: &Clock, m: &Market, row: &crate::store::RoundRow) -> crate::store::Result<(Option<String>, Option<String>)> {
+    let near = if m.dated() { markets::DATED_SPAN } else { 5 * 86_400 };
+    let now = Clock::now();
+    let mut out = [None, None];
+    for (i, later) in [false, true].into_iter().enumerate() {
+        let cached = st.neighbor(m.key, row.start_ts, later, near)?;
+        out[i] = if m.dated() {
+            cached
+        } else {
+            let slot = if later { row.end_ts } else { row.start_ts - m.secs };
+            let slug = format!("{}-{slot}", m.key);
+            if st.round(&slug)?.is_some() {
+                Some(slug)
+            } else if st.day_status(m.key, &clock.day_of(slot), now)?.listed_at > 0 {
+                // 加密货币全天都开: 还没开盘的下一轮可能是列过之后才挂出来的, 照样去问
+                cached.or_else(|| (later && slot > now && m.kind == "加密货币").then_some(slug))
+            } else {
+                Some(slug)
+            }
+        };
+    }
+    let [prev, next] = out;
+    Ok((prev, next))
 }
 
 fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &HashMap<String, String>) -> ApiResult {
@@ -1262,7 +1297,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             "tz": engine.clock.name,
             "today": engine.clock.today(),
             "now": Clock::now(),
-            "markets": engine.markets.iter().map(|m| json!({"key": m.key, "label": m.label, "asset": m.asset, "secs": m.secs, "group": m.group, "per_day": m.per_day()})).collect::<Vec<_>>(),
+            "markets": engine.markets.iter().map(|m| json!({"key": m.key, "label": m.label, "asset": m.asset, "secs": m.secs, "group": m.group, "kind": m.kind, "dated": m.dated()})).collect::<Vec<_>>(),
             "auth": state.auth.is_some(),
             "styles": crate::style::kinds_json(),
         }))),
@@ -1358,7 +1393,7 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
             if !engine.markets.iter().any(|m| m.key == mk.key) {
                 return Err(bad(format!("看板没管这个市场: {}", mk.key)));
             }
-            // 严格校验时间戳(不能溢出、不能前导零、必须对齐市场周期、不能太靠后)
+            // 严格校验链接(时间戳不能溢出、不能前导零、要在 5 分钟的整点上; 日期要对; 不能太靠后)
             let start = parse_round_start(&slug, mk).ok_or_else(|| bad("轮次链接写得不对"))?;
             if start > Clock::now() + 86_400 * 3 {
                 return Err(bad("这一轮还早"));
@@ -1400,6 +1435,9 @@ fn api(state: &Arc<State>, req: &mut Request, method: &Method, path: &str, q: &H
                 None => engine.round_fills(&row.condition_id, row.pay().is_some()).map_err(|e| ise_log("拉单轮成交失败", e))?,
             };
             let mut v = report::round_detail(&st, &row, &fills).map_err(|e| ise_log("算单轮明细失败", e))?;
+            let (prev, next) = round_neighbors(&st, &engine.clock, mk, &row).map_err(dbe)?;
+            v["prev"] = json!(prev);
+            v["next"] = json!(next);
             // 只返回这一轮涉及的地址备注(避免每次发整张大备注表)
             let mut involved: HashSet<String> = HashSet::new();
             let ws: Vec<String> = v["participants"]

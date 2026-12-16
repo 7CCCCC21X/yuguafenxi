@@ -183,6 +183,8 @@ pub struct DayStatus {
     pub last_resolved: i64,
     /// 最近一次统计(或补抓)的时间
     pub fetch_at: i64,
+    /// 这一天开盘的轮次里最晚的收盘时间(没有轮次是 0)
+    pub max_end: i64,
 }
 
 /// 统计过、存着逐笔成交的一轮(缓存升级时一轮一轮地重算用)
@@ -661,7 +663,7 @@ impl Store {
         let mut s = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(pay_up IS NOT NULL), 0), COALESCE(SUM(fetched), 0), COALESCE(SUM(end_ts <= ?3), 0),
                     COALESCE(MAX(CASE WHEN fetched = 1 THEN end_ts END), 0), COALESCE(MAX(CASE WHEN pay_up IS NOT NULL THEN end_ts END), 0),
-                    COALESCE(MAX(fetched_at), 0)
+                    COALESCE(MAX(fetched_at), 0), COALESCE(MAX(end_ts), 0)
              FROM rounds WHERE market = ?1 AND day = ?2",
             params![market, day, now],
             |r| {
@@ -673,6 +675,7 @@ impl Store {
                     last_fetched: r.get(4)?,
                     last_resolved: r.get(5)?,
                     fetch_at: r.get(6)?,
+                    max_end: r.get(7)?,
                     ..DayStatus::default()
                 })
             },
@@ -733,6 +736,16 @@ impl Store {
     pub fn round(&self, slug: &str) -> Result<Option<RoundRow>> {
         let sql = format!("SELECT {ROUND_COLS} FROM rounds WHERE slug = ?1");
         self.conn.query_row(&sql, params![slug], |r| round_from(r, 0)).optional()
+    }
+
+    /// 缓存里同一个市场挨着的那一轮(按开盘时间, 往后 `later` / 往前), 离 `start_ts` 不超过 `within` 秒
+    pub fn neighbor(&self, market: &str, start_ts: i64, later: bool, within: i64) -> Result<Option<String>> {
+        let sql = if later {
+            "SELECT slug FROM rounds WHERE market = ?1 AND start_ts > ?2 AND start_ts <= ?2 + ?3 ORDER BY start_ts LIMIT 1"
+        } else {
+            "SELECT slug FROM rounds WHERE market = ?1 AND start_ts < ?2 AND start_ts >= ?2 - ?3 ORDER BY start_ts DESC LIMIT 1"
+        };
+        self.conn.query_row(sql, params![market, start_ts, within], |r| r.get(0)).optional()
     }
 
     /// 一轮拉完了: 存每个地址的持仓和盈亏、逐笔成交, 记下昵称
