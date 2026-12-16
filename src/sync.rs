@@ -29,6 +29,8 @@ const BATCH_ROUNDS: usize = 20;
 const BATCH_VOLUME: f64 = 60_000.0;
 /// 收盘后至少等几秒再拉成交(让接口把最后几笔收进去)
 const GRACE_SECS: i64 = 20;
+/// 收盘这么久还没结算的轮次不再等, 这一天算完
+const GIVE_UP_SECS: i64 = 3 * 86_400;
 /// 一圈最多处理几批
 const BATCHES_PER_CYCLE: usize = 40;
 /// 后台一次最多查几个地址的钱包类型
@@ -614,13 +616,21 @@ impl Engine {
                     return Ok(0);
                 }
                 let st = store.day_status(m.key, day, now).map_err(|e| e.to_string())?;
-                if st.complete {
+                // 这一天开盘的轮次最晚什么时候收盘: 按时间戳命名的是 de + 一轮; 按日期命名的(日涨跌长短不一)看列出来的轮次
+                let unresolved_ended = st.ended > st.resolved;
+                let last_end = m.last_end(de, st.max_end);
+                // 算完的日子跳过。老版本收盘 6 小时就不再等没结算的轮次, 这种 3 天以内的再等等
+                if st.complete && !(unresolved_ended && now <= last_end + GIVE_UP_SECS) {
                     continue;
                 }
-                // 该列一下: 没列过 / 有已收盘还没结算的 / 今天隔一会儿列一次(新开的轮次)
-                let unresolved_ended = st.ended > st.resolved;
+                // 该列一下: 没列过 / 有已收盘还没结算的 / 这一天的轮次还没全收盘时隔一会儿列一次(新开的轮次)
                 let age = now - st.listed_at;
-                let want_list = st.listed_at == 0 || (unresolved_ended && age >= 10) || (de + m.secs > now && age >= 60);
+                // 收盘 6 小时还没结算的(少见; 新开的股指系列有时要等大半天)不用一直盯着, 改成十分钟问一次
+                let wait = if now > last_end + 6 * 3600 { 600 } else { 10 };
+                // 按日期命名的日涨跌一天一轮, 前一天就挂出来了, 十分钟列一次就够
+                let relist = if m.dated() { 600 } else { 60 };
+                let want_list = st.listed_at == 0 || (unresolved_ended && age >= wait) || (last_end > now && age >= relist);
+                // 历史日子每一圈只列有限几次, 别饿着今天的实时轮次
                 let allow_list = is_today || only_days.is_some() || hist_lists < HIST_LISTS_PER_CYCLE;
                 let need = want_list && allow_list;
                 if need {
@@ -629,21 +639,24 @@ impl Engine {
                     }
                     lock(&self.status).busy = true;
                     self.set_task(&format!("列出 {} {} 的轮次", m.label, day), m.key, day);
-                    match self.client.rounds_ending(m.series_id, &m.slug_prefix(), ds + m.secs - 7201, de + m.secs + 7200) {
+                    let (end_min, end_max) = m.end_window(ds, de);
+                    match self.client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max) {
                         Ok(rounds) => {
                             let rounds: Vec<_> = rounds.into_iter().filter(|r| r.start_ts >= ds && r.start_ts < de).collect();
                             store.upsert_rounds(m.key, &rounds, &self.clock).map_err(|e| e.to_string())?;
                             let st2 = store.day_status(m.key, day, now).map_err(|e| e.to_string())?;
-                            let day_over = now > de + m.secs + 600;
-                            // 一直没结算的轮次(极少见)等 6 小时后不再等未结算部分, 但决不跳过缺成交 / 缺 tape / 待补抓
-                            let stale = now > de + m.secs + 6 * 3600;
+                            let last_end = m.last_end(de, st2.max_end);
+                            let day_over = now > last_end + 600;
+                            // 一直没结算的轮次(极少见)最多等 3 天, 之后不再等没结算的部分(结算晚的照样统计进来, 不丢);
+                            // 但决不跳过缺成交 / 缺逐笔成交 / 待补抓的
+                            let give_up = now > last_end + GIVE_UP_SECS;
                             let refetch_left = !store.refetch_due(m.key, day, now).map_err(|e| e.to_string())?.is_empty();
                             let pending_left = !store.pending(m.key, day).map_err(|e| e.to_string())?.is_empty();
                             let complete = day_over
                                 && st2.total > 0
                                 && !refetch_left
                                 && !pending_left
-                                && (st2.fetched == st2.total || (stale && st2.fetched == st2.resolved));
+                                && (st2.fetched == st2.total || (give_up && st2.fetched == st2.resolved));
                             store.mark_listed(m.key, day, now, complete).map_err(|e| e.to_string())?;
                         }
                         Err(e) => {
@@ -656,7 +669,7 @@ impl Engine {
                 let raw_refetch = store.refetch_due(m.key, day, now).map_err(|e| e.to_string())?;
                 let refetch_left = !raw_refetch.is_empty();
                 let refetch: Vec<RoundRow> = raw_refetch.into_iter().filter(|r| self.may_try(&r.slug, now)).collect();
-                if all_pending.is_empty() && !refetch_left && !want_list && now > de + m.secs + 600 {
+                if all_pending.is_empty() && !refetch_left && !want_list && now > last_end + 600 {
                     // 老缓存补完了逐笔成交且没有待补抓: 这一天完整了
                     let s = store.day_status(m.key, day, now).map_err(|e| e.to_string())?;
                     if s.total > 0 && s.fetched == s.total {

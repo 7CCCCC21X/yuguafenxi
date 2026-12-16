@@ -29,7 +29,7 @@ use crate::markets::Market;
 use crate::sync::Engine;
 
 #[derive(Parser)]
-#[command(name = "poly", version, about = "Polymarket 加密涨跌市场(BTC / ETH / SOL / XRP)的盈亏统计: 网页看板、排行榜、单地址每日盈亏")]
+#[command(name = "poly", version, about = "Polymarket 涨跌市场(加密货币、商品、股指、个股、外汇, 共 110 个)的盈亏统计: 网页看板、排行榜、单地址每日盈亏")]
 struct Cli {
     #[command(flatten)]
     common: Common,
@@ -39,7 +39,7 @@ struct Cli {
 
 #[derive(Args, Clone)]
 struct Common {
-    /// 管哪些市场, 逗号分隔(第一个是默认打开的); 不写就是全部 20 个
+    /// 管哪些市场, 逗号分隔(第一个是默认打开的); 不写就是全部 110 个
     #[arg(long, global = true, env = "POLY_SERIES", default_value = "")]
     series: String,
     /// 缓存放在哪个目录
@@ -193,6 +193,11 @@ fn load_env() {
     }
 }
 
+/// 终端里的显示宽度: 汉字、全角符号占两格
+fn text_width(s: &str) -> usize {
+    s.chars().map(|c| if (c as u32) >= 0x2E80 { 2 } else { 1 }).sum()
+}
+
 fn main() {
     load_env();
     let cli = Cli::parse();
@@ -207,6 +212,7 @@ fn run(cli: Cli) -> Result<(), String> {
         return cmd_healthcheck(h.port);
     }
     let clock = Clock::new(&cli.common.tz)?;
+    // 只认识的市场、去重, 最多也就全部 110 个
     let list = markets::parse_list(&cli.common.series)?;
     let db = cli.common.cache_dir.join("poly.sqlite3");
     let client = Arc::new(Client::new());
@@ -441,12 +447,39 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
     let (_, e) = clock.bounds(&end).ok_or("日期写得不对")?;
     let store = store::Store::open(&db, &clock).map_err(|e| e.to_string())?;
     let wanted: HashMap<&str, &Market> = list.iter().map(|m| (m.key, *m)).collect();
-    for addr in a.address.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()) {
-        if !web::is_address(&addr) {
+    for addr in a.address.split(',').map(|x| x.trim()) {
+        if !addr.is_empty() && !web::is_address(&addr.to_ascii_lowercase()) {
             return Err(format!("地址写得不对: {addr}"));
         }
+    }
+    // 日涨跌(按日期命名的)开盘前好几天就能下单(周一那轮上周五就上架了, 碰上休市更早), 外汇周一那轮要开 72 小时,
+    // 按时间段拉这个地址的成交会漏一部分; 所以先列出日期范围里的每一轮, 再按轮次拉这个地址在这几轮的全部成交
+    let mut dated_conds: Vec<String> = Vec::new();
+    let days = Clock::days_between(&first, &end);
+    let now = Clock::now();
+    for m in list.iter().filter(|m| m.dated()) {
+        // 网页那边同步过的(那天过完 6 小时以后列过)就不用再问 Gamma
+        let mut synced = true;
+        for d in &days {
+            let (_, de) = clock.bounds(d).ok_or("日期写得不对")?;
+            let st = store.day_status(m.key, d, now).map_err(|e| e.to_string())?;
+            if !(st.complete || st.listed_at >= de + 6 * 3600) {
+                synced = false;
+                break;
+            }
+        }
+        if !synced {
+            let (end_min, end_max) = m.end_window(s, e);
+            let rounds = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max).map_err(|e| e.to_string())?;
+            store.upsert_rounds(m.key, &rounds, &clock).map_err(|e| e.to_string())?;
+        }
+        for d in &days {
+            dated_conds.extend(store.rounds_of(m.key, d).map_err(|e| e.to_string())?.into_iter().map(|r| r.condition_id));
+        }
+    }
+    for addr in a.address.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()) {
         eprintln!("拉 {addr} 在 {first} ~ {end} 的成交 ……");
-        // 1d / 4h 等市场常提前超过 24 小时开盘, 往前多拉两天; 收盘后才结算的往后多拉一天
+        // 按时间戳命名的轮次一般开盘前 24 小时上架、最长开 24 小时; 保险起见往前多拉两天(以前有提前一天半上架的), 往后多拉一天
         let fills = client.fills(&format!("user={addr}&start={}&end={}", s - 2 * 86_400, e + 86_400)).map_err(|e| e.to_string())?;
         let mut by_slug: BTreeMap<String, Vec<api::Fill>> = BTreeMap::new();
         for f in fills {
@@ -454,7 +487,19 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
                 continue;
             }
             if let Some(m) = markets::of_slug(&f.slug) {
-                if wanted.contains_key(m.key) {
+                if wanted.contains_key(m.key) && !m.dated() {
+                    by_slug.entry(f.slug.clone()).or_default().push(f);
+                }
+            }
+        }
+        // 日涨跌的按轮次拉(和时间无关, 一次最多 20 轮)
+        if !dated_conds.is_empty() {
+            eprintln!("  再按轮次拉日涨跌 {} 轮的成交 ……", dated_conds.len());
+        }
+        for batch in dated_conds.chunks(20) {
+            let fills = client.fills(&format!("user={addr}&condition={}", batch.join(","))).map_err(|e| e.to_string())?;
+            for f in fills {
+                if markets::of_slug(&f.slug).is_some_and(|m| wanted.contains_key(m.key)) {
                     by_slug.entry(f.slug.clone()).or_default().push(f);
                 }
             }
@@ -463,26 +508,41 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         let mut daily: BTreeMap<String, (f64, f64, i64, i64, f64, f64)> = BTreeMap::new();
         let mut per_market: BTreeMap<&str, (f64, f64, i64, i64, f64)> = BTreeMap::new();
         let mut open = 0;
-        // 这些轮次的结算结果: 每个 (市场, 日期) 向 Gamma 列一次(比一轮一轮问快得多)
+        // 这些轮次的结算结果: 按时间戳命名的每个 (市场, 日期) 向 Gamma 列一次(比一轮一轮问快得多);
+        // 日涨跌(上面按轮次拉的, 都已经在缓存里)还没结算的一轮一轮再问一次
         let mut need: BTreeMap<(&'static str, String), ()> = BTreeMap::new();
-        by_slug.retain(|slug, _| {
-            let ts: i64 = slug.rsplit_once('-').and_then(|x| x.1.parse().ok()).unwrap_or(0);
-            let d = clock.day_of(ts);
-            d >= first && d <= end
+        let mut single: Vec<String> = Vec::new();
+        by_slug.retain(|slug, _| match markets::slug_start(slug) {
+            Some(ts) => {
+                let d = clock.day_of(ts);
+                d >= first && d <= end
+            }
+            // 日涨跌是按日期范围里的轮次拉的, 都在范围里
+            None => true,
         });
         for slug in by_slug.keys() {
             let known = store.round(slug).map_err(|e| e.to_string())?.map(|r| r.pay().is_some()).unwrap_or(false);
             if !known {
                 let m = markets::of_slug(slug).unwrap();
-                let ts: i64 = slug.rsplit_once('-').and_then(|x| x.1.parse().ok()).unwrap_or(0);
-                need.insert((m.key, clock.day_of(ts)), ());
+                match markets::slug_start(slug) {
+                    Some(ts) => {
+                        need.insert((m.key, clock.day_of(ts)), ());
+                    }
+                    None => single.push(slug.clone()),
+                }
             }
         }
         for (mk, day) in need.keys() {
             let m = markets::find(mk).unwrap();
             let Some((ds, de)) = clock.bounds(day) else { continue };
-            let rounds = client.rounds_ending(m.series_id, &m.slug_prefix(), ds + m.secs - 1, de + m.secs - 1).map_err(|e| e.to_string())?;
+            let (end_min, end_max) = m.end_window(ds, de);
+            let rounds = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max).map_err(|e| e.to_string())?;
             store.upsert_rounds(m.key, &rounds, &clock).map_err(|e| e.to_string())?;
+        }
+        for slug in &single {
+            if let Some(r) = client.round_by_slug(slug).map_err(|e| e.to_string())? {
+                store.upsert_rounds(markets::of_slug(slug).unwrap().key, &[r], &clock).map_err(|e| e.to_string())?;
+            }
         }
         for (slug, fills) in by_slug {
             let mut row = store.round(&slug).map_err(|e| e.to_string())?;
@@ -556,8 +616,11 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             println!("\n各市场:");
             let mut v: Vec<_> = per_market.into_iter().collect();
             v.sort_by(|a, b| b.1 .0.abs().partial_cmp(&a.1 .0.abs()).unwrap_or(std::cmp::Ordering::Equal));
+            // 市场名有中文(终端里一个汉字占两格), 按显示宽度对齐
+            let w = v.iter().map(|(m, _)| text_width(m)).max().unwrap_or(0);
             for (m, x) in v {
-                println!("  {:<12} 盈亏 {:>12}  成交额 {:>12}  盘前 {:>10}  {} 轮", m, money(x.0), money(x.1), money(x.4), x.2);
+                let pad = " ".repeat(w - text_width(m));
+                println!("  {m}{pad}  盈亏 {:>12}  成交额 {:>12}  盘前 {:>10}  {} 轮", money(x.0), money(x.1), money(x.4), x.2);
             }
         }
         if open > 0 {

@@ -97,6 +97,12 @@
       var hm = pad(d.h) + ':' + pad(d.mi) + (withSec ? ':' + pad(d.s) : '');
       return withDate ? pad(d.mo) + '-' + pad(d.d) + ' ' + hm : hm;
     },
+    // 一轮的起止时间: 收盘不在开盘那一天的(日涨跌、外汇周一那轮 72 小时……)收盘也写上日期; 正好零点收盘的不算跨天
+    range: function (start, end, withDate) {
+      var a = PB.zoned(start), b = PB.zoned(end - 1);
+      var sameDay = a.y === b.y && a.mo === b.mo && a.d === b.d;
+      return PB.fmt.time(start, withDate) + ' – ' + PB.fmt.time(end, !sameDay);
+    },
     dur: function (secs) {
       secs = Math.abs(Math.round(secs));
       if (secs < 10) return secs + ' 秒';

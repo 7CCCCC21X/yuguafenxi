@@ -451,12 +451,10 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
     let mut lm_list: Vec<(&(i64, bool), &LevelAgg)> = lv_merged.iter().collect();
     lm_list.sort_by_key(|(k, _)| (std::cmp::Reverse(k.1), k.0));
     let level_pnl: f64 = lm_list.iter().map(|(_, a)| a.pnl).sum();
-    let round_secs = if durs.is_empty() {
-        0
-    } else {
-        durs.sort_unstable();
-        durs[durs.len() / 2]
-    };
+    durs.sort_unstable();
+    let round_secs = durs.get(durs.len() / 2).copied().unwrap_or(0);
+    // 轮次长短不一(外汇周一那轮 72 小时、股指提前收盘、夏令时那天的日涨跌): 时段只能按每一轮自己的五分之一来说, 不能换算成固定的分钟
+    let round_secs_mixed = durs.first() != durs.last();
     let (avg_dt, median_dt, p25_dt, p75_dt) = weighted_stats(&all_buys);
     let (live_avg_dt, live_median_dt, _, _) = weighted_stats(&live_buys);
     let (first_avg_dt, first_median_dt) = unweighted_stats(&first_buys);
@@ -475,6 +473,7 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
         "levels_split": lv_list.iter().map(|(k, a)| a.json(k.0, k.1, Some(k.2))).collect::<Vec<_>>(),
         "timing": {
             "round_secs": round_secs,
+            "round_secs_mixed": round_secs_mixed,
             "buy_usd": r4(buy_usd),
             "buy_fills": buy_fills,
             "buy_rounds": first_buys.len(),
@@ -630,6 +629,45 @@ mod tests {
     }
 
     #[test]
+    fn timing_buckets_follow_each_round_length() {
+        // 外汇日涨跌: 平常一轮 24 小时, 周一那轮 72 小时。同样开盘后 +12 小时买入,
+        // 24 小时那轮落在第 3 段(50%), 72 小时那轮落在第 1 段(16.7%)
+        let c = crate::clock::Clock::new("Asia/Shanghai").unwrap();
+        let s = Store::memory(&c).unwrap();
+        // 周一那轮: 上周五 22:00 UTC 开盘, 周一 22:00 UTC 收盘
+        let mon = 1797026400i64;
+        let tue = mon + 3 * 86_400;
+        let slug_mon = "eurusd-up-or-down-on-december-14-2026".to_string();
+        let slug_tue = "eurusd-up-or-down-on-december-15-2026".to_string();
+        let mk_round = |slug: &str, st: i64, len: i64| crate::api::Round {
+            slug: slug.into(), event_id: st.to_string(), condition_id: format!("0x{st}"), title: "t".into(),
+            start_ts: st, end_ts: st + len, pay: Some((1.0, 0.0)), closed: true, fee_rate: 0.0, fee_exp: 1.0,
+            volume: 100.0, token_up: "1".into(), token_down: "2".into(),
+        };
+        s.upsert_rounds("eurusd-updown-1d", &[mk_round(&slug_mon, mon, 3 * 86_400), mk_round(&slug_tue, tue, 86_400)], &c).unwrap();
+        let mk_fill = |w: &str, buy: bool, ts: i64, tx: &str, tk: bool| Fill {
+            condition_id: "c".into(), slug: "s".into(), wallet: w.into(), buy, outcome: 0, size: 10.0, price: 0.5, ts, tx: tx.into(), taker: tk, name: String::new(),
+        };
+        for (slug, st) in [(&slug_mon, mon), (&slug_tue, tue)] {
+            let fa = mk_fill(A, true, st + 12 * 3600, "t", true);
+            let fb = mk_fill(B, false, st + 12 * 3600, "t", false);
+            let blob = tape::encode(&[&fa, &fb], st);
+            let pa = crate::pnl::Pos { slug: slug.clone(), wallet: A.into(), buy_sh: [10.0, 0.0], buy_usd: [5.0, 0.0], ..Default::default() };
+            let pb = crate::pnl::Pos { slug: slug.clone(), wallet: B.into(), sell_sh: [10.0, 0.0], sell_usd: [5.0, 0.0], ..Default::default() };
+            s.save_round(slug, (1.0, 0.0), &[pa, pb], 2, &HashMap::new(), &blob).unwrap();
+        }
+        let rs = s.wallet_rounds(A, &c.day_of(mon), &c.day_of(tue)).unwrap();
+        assert_eq!(rs.len(), 2);
+        let tm = &analyze(&s, A, &rs, &[], &Styles::new(), 0).unwrap()["timing"];
+        assert_eq!(tm["round_secs_mixed"].as_bool(), Some(true));
+        assert_eq!(tm["per_round"][&slug_mon][2].as_u64(), Some(1 << 1));
+        assert_eq!(tm["per_round"][&slug_tue][2].as_u64(), Some(1 << 3));
+        let bk = tm["buckets"].as_array().unwrap();
+        assert!((bk[1]["usd"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+        assert!((bk[3]["usd"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn timing_stats_weighted_and_buckets() {
         let c = crate::clock::Clock::new("Asia/Shanghai").unwrap();
         let s = Store::memory(&c).unwrap();
@@ -670,6 +708,7 @@ mod tests {
         let tm = &out_a["timing"];
         // 总买入 $100: (-60*10 + 120*30 + 240*60)/100 = 174.0s
         assert_eq!(tm["round_secs"].as_i64(), Some(300));
+        assert_eq!(tm["round_secs_mixed"].as_bool(), Some(false));
         assert_eq!(tm["buy_fills"].as_u64(), Some(3));
         assert_eq!(tm["buy_rounds"].as_u64(), Some(2));
         assert!((tm["buy_usd"].as_f64().unwrap() - 100.0).abs() < 1e-6);

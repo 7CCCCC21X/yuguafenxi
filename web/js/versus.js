@@ -21,8 +21,13 @@
   }
 
   // ---------- 买入时间分布 (相对开盘) ----------
-  function bucketLabel(id, roundSecs) {
+  // mixed: 这些轮次长短不一, 每段是各轮自己时长的五分之一, 只能按百分比说
+  function bucketLabel(id, roundSecs, mixed) {
     if (id === 0) return { label: '盘前 (开盘前)', short: '盘前' };
+    if (mixed) {
+      var pa = (id - 1) * 20, pb = id * 20;
+      return { label: '开盘后 ' + pa + '–' + pb + '% 的时间', short: pa + '–' + pb + '%' };
+    }
     var seg = roundSecs > 0 ? roundSecs / 5 : 0;
     if (!seg) return { label: '第 ' + id + ' 段', short: id + '/5' };
     var a = (id - 1) * seg, b = id * seg;
@@ -50,8 +55,9 @@
       return box;
     }
     var rs = tm.round_secs || 0;
+    var mixed = !!tm.round_secs_mixed;
     var leftStr = function (dt) {
-      if (!rs || dt == null) return '';
+      if (!rs || mixed || dt == null) return '';
       var s = Math.round(dt);
       if (s < 0 || s > rs) return '';
       return ' (距收盘 ' + fmt.span(rs - s) + ')';
@@ -83,7 +89,7 @@
         ? '各时段买入额分布 (盘前 + 盘中 5 等分' + clickHint + ')'
         : '各时段买入盈亏分布 (不含手续费' + clickHint + ')';
       var items = buckets.map(function (b) {
-        var lb = bucketLabel(b.id, rs);
+        var lb = bucketLabel(b.id, rs, mixed);
         var isSel = activeBucket === b.id;
         var hasSel = activeBucket != null;
         var tip = !b.fills
@@ -124,7 +130,8 @@
     drawChart();
     box.appendChild(h('p.muted',
       '共统计 ' + fmt.int(tm.buy_rounds) + ' 轮 / ' + fmt.int(tm.buy_fills) + ' 笔买入 (' + fmt.money(tm.buy_usd, 0) + ' USDC)。' +
-      '平均买入点按买入金额加权计算(负数/盘前 = 开盘前成交, + = 开盘后成交); 中位买入点指累计买入额过半的时刻, 不易受极早盘前挂单拉偏。'));
+      '平均买入点按买入金额加权计算(负数/盘前 = 开盘前成交, + = 开盘后成交); 中位买入点指累计买入额过半的时刻, 不易受极早盘前挂单拉偏。' +
+      (mixed ? '这些轮次长短不一(比如外汇周一那轮开 72 小时、股指提前收盘), 盘中按每一轮自己时长的五分之一分段。' : '')));
     return box;
   };
 
@@ -363,7 +370,7 @@
       var tab = ctx.params.v === 'lv' ? 'lv' : 'cp';
       var s = d.summary;
       var sub = round
-        ? [ui.marketLabel(round.market) + ' · ' + fmt.time(round.start_ts, true) + ' – ' + fmt.time(round.end_ts) + ' 这一轮 ', ui.winnerTag(round.winner)]
+        ? [ui.marketLabel(round.market) + ' · ' + fmt.range(round.start_ts, round.end_ts, true) + ' 这一轮 ', ui.winnerTag(round.winner)]
         : [ui.marketLabel(d.market) + ' · ' + spanLabel(ctx)];
       var copyAddr = h('code.copy', { title: '点一下复制完整地址' }, fmt.addr(d.wallet));
       ui.makeKeyClickable(copyAddr, function () { PB.copy(d.wallet).then(function () { PB.toast('地址已复制'); }); });

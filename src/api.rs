@@ -223,9 +223,13 @@ impl Client {
         Ok(v.as_array().and_then(|a| a.first()).and_then(parse_event))
     }
 
-    /// 拉成交: `query` 是 `condition=…` 或 `user=…&start=…&end=…`; 每一行都带上是不是 taker
+    /// 拉成交: `query` 是 `condition=…`、`user=…&start=…&end=…` 或 `user=…&condition=…`; 每一行都带上是不是 taker
     pub fn fills(&self, query: &str) -> Result<Vec<Fill>> {
         let all = self.trades_raw(query, false)?;
+        if all.is_empty() {
+            // 一笔都没有就不用再问哪些是吃单
+            return Ok(all);
+        }
         let takers = self.trades_raw(query, true)?;
         Ok(mark_takers(all, takers))
     }
@@ -439,17 +443,33 @@ fn num(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-fn parse_ts(v: Option<&Value>) -> Option<i64> {
-    let s = v?.as_str()?.trim();
-    s.parse::<jiff::Timestamp>().ok().map(|t| t.as_second())
+/// Gamma 给的时间(`2026-12-15T21:15:00.028Z`) → Unix 秒
+fn ts_of(v: Option<&Value>) -> Option<i64> {
+    v?.as_str()?.trim().parse::<jiff::Timestamp>().ok().map(|t| t.as_second())
 }
 
 /// Gamma 的事件 → 一轮; 不是 `Up / Down` 两个结果的不要
 pub fn parse_event(ev: &Value) -> Option<Round> {
     let slug = ev.get("slug")?.as_str()?.to_string();
-    let start_ts: i64 = slug.rsplit_once('-')?.1.parse().ok()?;
     let market = crate::markets::of_slug(&slug)?;
     let m = ev.get("markets")?.as_array()?.first()?;
+    let (start_ts, end_ts) = if market.dated() {
+        // 按日期命名的日涨跌: 开盘、收盘时间用 Gamma 给的(美股 6.5 小时, 外汇周一那轮 72 小时……)。
+        // 先用事件的 startTime: "开盘涨跌"那种市场的 eventStartTime 写的是收盘时间
+        let end = ts_of(ev.get("endDate")).or_else(|| ts_of(m.get("endDate")))?;
+        let start = ts_of(ev.get("startTime")).or_else(|| ts_of(m.get("eventStartTime"))).filter(|s| *s < end)?;
+        (start, end)
+    } else {
+        let start: i64 = slug.rsplit_once('-')?.1.parse().ok()?;
+        let nominal = start + market.secs;
+        // 收盘时间按 Gamma 写的(加密货币日涨跌是美东中午到第二天中午, 夏令时切换那天可能是 23 或 25 小时),
+        // 和开盘 + 周期差一小时以上的(数据怪)不信, 按开盘 + 周期。4 小时那种切换时是整个时间表挪一小时, 每一轮还是 4 小时
+        let end = ts_of(m.get("endDate"))
+            .or_else(|| ts_of(ev.get("endDate")))
+            .filter(|e| *e > start && (e - nominal).abs() <= 3600)
+            .unwrap_or(nominal);
+        (start, end)
+    };
     let outcomes = parse_json_list(m.get("outcomes"));
     if outcomes.len() != 2 || !outcomes[0].eq_ignore_ascii_case("up") || !outcomes[1].eq_ignore_ascii_case("down") {
         return None;
@@ -478,10 +498,6 @@ pub fn parse_event(ev: &Value) -> Option<Round> {
     } else {
         (0.0, 1.0)
     };
-    let end_ts = parse_ts(m.get("endDate"))
-        .or_else(|| parse_ts(ev.get("endDate")))
-        .filter(|&t| t > start_ts)
-        .unwrap_or(start_ts + market.secs);
     Some(Round {
         event_id: ev.get("id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
         condition_id: m.get("conditionId").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase(),
@@ -562,6 +578,54 @@ mod tests {
         assert_eq!(parse_event(&event("[\"0.5\", \"0.5\"]", "")).unwrap().pay, None);
         assert_eq!(parse_event(&event("[\"0.5\", \"0.5\"]", "resolved")).unwrap().pay, Some((0.5, 0.5)));
         assert_eq!(parse_event(&event("[\"1\", \"0\"]", "")).unwrap().pay, Some((1.0, 0.0)));
+    }
+
+    #[test]
+    fn dated_rounds_use_gamma_times() {
+        // 外汇周一那轮: 上周五 17:00 ET 到周一 17:00 ET, 72 小时
+        let mut ev = event("[\"0\", \"1\"]", "resolved");
+        ev["slug"] = json!("eurusd-up-or-down-on-december-14-2026");
+        ev["startTime"] = json!("2026-12-11T22:00:00Z");
+        ev["endDate"] = json!("2026-12-14T22:00:00Z");
+        let r = parse_event(&ev).unwrap();
+        assert_eq!((r.start_ts, r.end_ts - r.start_ts), (1_797_026_400, 72 * 3600));
+        // "开盘涨跌": 事件的 startTime 是挂出来的时间(带毫秒), 市场的 eventStartTime 写的却是收盘时间
+        let mut ev = event("[\"1\", \"0\"]", "resolved");
+        ev["slug"] = json!("usa500-etf-opens-up-or-down-on-december-16-2026");
+        ev["startTime"] = json!("2026-12-15T21:15:00.028Z");
+        ev["endDate"] = json!("2026-12-16T14:30:00Z");
+        ev["markets"][0]["eventStartTime"] = json!("2026-12-16T14:30:00Z");
+        let r = parse_event(&ev).unwrap();
+        assert_eq!((r.start_ts, r.end_ts), (1_797_369_300, 1_797_431_400));
+        // 没有 startTime 时用市场的 eventStartTime, 但不能不早于收盘
+        ev.as_object_mut().unwrap().remove("startTime");
+        assert!(parse_event(&ev).is_none());
+        ev["markets"][0]["eventStartTime"] = json!("2026-12-16T09:00:00Z");
+        assert_eq!(parse_event(&ev).unwrap().start_ts, 1_797_411_600);
+        // 没有收盘时间的不要
+        ev.as_object_mut().unwrap().remove("endDate");
+        assert!(parse_event(&ev).is_none());
+    }
+
+    #[test]
+    fn crypto_round_end_across_dst() {
+        // 加密货币日涨跌: 夏令时开始那天美东中午到中午只有 23 小时, 收盘按 Gamma 写的
+        let mut ev = event("[\"0\", \"1\"]", "resolved");
+        ev["slug"] = json!("btc-updown-1d-1804957200"); // 2027-03-13 17:00 UTC
+        ev["endDate"] = json!("2027-03-14T16:00:00Z");
+        assert_eq!(parse_event(&ev).unwrap().end_ts, 1_805_040_000);
+        // 差一小时以上的(数据怪)不信, 没写的也一样: 按 24 小时
+        ev["endDate"] = json!("2027-03-20T16:00:00Z");
+        assert_eq!(parse_event(&ev).unwrap().end_ts, 1_804_957_200 + 86_400);
+        ev.as_object_mut().unwrap().remove("endDate");
+        assert_eq!(parse_event(&ev).unwrap().end_ts, 1_804_957_200 + 86_400);
+        // 4 小时: 切换时是整个时间表挪一小时(新旧两套重叠的那天也是), 每一轮还是 4 小时
+        let mut ev = event("[\"1\", \"0\"]", "resolved");
+        ev["slug"] = json!("btc-updown-4h-1772956800"); // 2026-03-08 08:00 UTC, 新旧两套重叠的那天
+        ev["markets"][0]["endDate"] = json!("2026-03-08T12:00:00Z");
+        assert_eq!(parse_event(&ev).unwrap().end_ts, 1_772_956_800 + 14_400);
+        ev["markets"][0]["endDate"] = json!("2026-03-09T12:00:00Z");
+        assert_eq!(parse_event(&ev).unwrap().end_ts, 1_772_956_800 + 14_400);
     }
 
     #[test]
