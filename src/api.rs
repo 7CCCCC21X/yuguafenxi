@@ -444,7 +444,15 @@ pub fn parse_event(ev: &Value) -> Option<Round> {
         (start, end)
     } else {
         let start: i64 = slug.rsplit_once('-')?.1.parse().ok()?;
-        (start, start + market.secs)
+        let nominal = start + market.secs;
+        // 加密货币日涨跌是美东中午到第二天中午, 夏令时切换那天可能是 23 或 25 小时: 用 Gamma 写的收盘时间(只认正好差 1 小时的);
+        // 4 小时那种切换时是整个时间表挪一小时(中间空几个小时或者新旧两套重叠一天), 每一轮还是 4 小时
+        let end = if market.secs >= 86_400 {
+            ts_of(ev.get("endDate")).filter(|e| (e - nominal).abs() == 3600).unwrap_or(nominal)
+        } else {
+            nominal
+        };
+        (start, end)
     };
     let outcomes = parse_json_list(m.get("outcomes"));
     if outcomes.len() != 2 || !outcomes[0].eq_ignore_ascii_case("up") || !outcomes[1].eq_ignore_ascii_case("down") {
@@ -576,6 +584,25 @@ mod tests {
         // 没有收盘时间的不要
         ev.as_object_mut().unwrap().remove("endDate");
         assert!(parse_event(&ev).is_none());
+    }
+
+    #[test]
+    fn crypto_round_end_across_dst() {
+        // 加密货币日涨跌: 夏令时开始那天美东中午到中午只有 23 小时, 收盘按 Gamma 写的
+        let mut ev = event("[\"0\", \"1\"]", "resolved");
+        ev["slug"] = json!("btc-updown-1d-1804957200"); // 2027-03-13 17:00 UTC
+        ev["endDate"] = json!("2027-03-14T16:00:00Z");
+        assert_eq!(parse_event(&ev).unwrap().end_ts, 1_805_040_000);
+        // 差得不是正好 1 小时的(数据怪)不信, 没写的也一样: 按 24 小时
+        ev["endDate"] = json!("2027-03-20T16:00:00Z");
+        assert_eq!(parse_event(&ev).unwrap().end_ts, 1_804_957_200 + 86_400);
+        ev.as_object_mut().unwrap().remove("endDate");
+        assert_eq!(parse_event(&ev).unwrap().end_ts, 1_804_957_200 + 86_400);
+        // 4 小时的每一轮都是 4 小时(切换时是整个时间表挪一小时), 不看 Gamma 的
+        let mut ev = event("[\"1\", \"0\"]", "resolved");
+        ev["slug"] = json!("btc-updown-4h-1772956800"); // 2026-03-08 08:00 UTC, 新旧两套重叠的那天
+        ev["endDate"] = json!("2026-03-08T13:00:00Z");
+        assert_eq!(parse_event(&ev).unwrap().end_ts, 1_772_956_800 + 14_400);
     }
 
     #[test]
