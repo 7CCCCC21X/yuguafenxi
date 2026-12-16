@@ -150,7 +150,7 @@ impl Reader<'_> {
         let mut shift = 0;
         loop {
             let b = self.byte()?;
-            if shift >= 64 {
+            if shift >= 64 || (shift == 63 && b > 1) {
                 return None;
             }
             v |= ((b & 0x7f) as u64) << shift;
@@ -178,7 +178,7 @@ pub fn decode(b: &[u8], start_ts: i64) -> Option<Tape> {
     if r.byte()? != VERSION {
         return None;
     }
-    let nw = r.var()? as usize;
+    let nw = usize::try_from(r.var()?).ok()?;
     if nw > b.len() / 20 {
         return None;
     }
@@ -186,25 +186,28 @@ pub fn decode(b: &[u8], start_ts: i64) -> Option<Tape> {
     for _ in 0..nw {
         wallets.push(format!("0x{}", hex::encode(r.take(20)?)));
     }
-    let nf = r.var()? as usize;
+    let nf = usize::try_from(r.var()?).ok()?;
     if nf > b.len() {
         return None;
     }
     let mut fills = Vec::with_capacity(nf);
     let mut group = 0u32;
     for i in 0..nf {
-        let wallet = r.var()? as u32;
+        let wallet = u32::try_from(r.var()?).ok()?;
         if wallet as usize >= nw {
             return None;
         }
         let flags = r.byte()?;
         if flags & F_GROUP != 0 && i > 0 {
-            group += 1;
+            group = group.checked_add(1)?;
         }
-        let ts = start_ts + unzig(r.var()?);
+        let ts = start_ts.checked_add(unzig(r.var()?))?;
         let size = r.var()? as f64 / 1e6;
         let price = r.var()? as f64 / 1e9;
         fills.push(TapeFill { wallet, buy: flags & F_BUY != 0, outcome: (flags & F_DOWN != 0) as u8, taker: flags & F_TAKER != 0, ts, size, price, group });
+    }
+    if r.at != b.len() {
+        return None;
     }
     Some(Tape { wallets, fills })
 }
@@ -308,5 +311,40 @@ mod tests {
         let mut out = Vec::new();
         put_var(&mut out, 300);
         assert_eq!(out, vec![0xac, 0x02]);
+    }
+
+    #[test]
+    fn decode_rejects_overflow_and_trailing() {
+        let a = "0x00000000000000000000000000000000000000aa";
+        let f = fill(a, true, 0, 10.0, 0.5, 1005, "t1", true);
+        let blob = encode(&[&f], 1000);
+        assert!(decode(&blob, 1000).is_some());
+
+        // 末尾多余字节必须拒绝
+        let mut extra = blob.clone();
+        extra.push(0x00);
+        assert!(decode(&extra, 1000).is_none());
+
+        // wallet 索引超出 u32(1<<32 会截断为 0)必须拒绝
+        let mut bad_wallet = vec![VERSION, 1];
+        bad_wallet.extend_from_slice(&[0u8; 20]);
+        put_var(&mut bad_wallet, 1); // nf = 1
+        put_var(&mut bad_wallet, 1u64 << 32); // overflows u32
+        bad_wallet.push(F_BUY | F_GROUP);
+        put_var(&mut bad_wallet, zig(0));
+        put_var(&mut bad_wallet, 1_000_000);
+        put_var(&mut bad_wallet, 500_000_000);
+        assert!(decode(&bad_wallet, 1000).is_none());
+
+        // 时间戳加法溢出必须拒绝
+        let mut bad_ts = vec![VERSION, 1];
+        bad_ts.extend_from_slice(&[0u8; 20]);
+        put_var(&mut bad_ts, 1);
+        put_var(&mut bad_ts, 0);
+        bad_ts.push(F_BUY | F_GROUP);
+        put_var(&mut bad_ts, zig(100));
+        put_var(&mut bad_ts, 1_000_000);
+        put_var(&mut bad_ts, 500_000_000);
+        assert!(decode(&bad_ts, i64::MAX - 10).is_none());
     }
 }

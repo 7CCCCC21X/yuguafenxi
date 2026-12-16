@@ -126,7 +126,7 @@ pub fn metrics(a: &Agg, days: &DayHours) -> Metrics {
             open += h;
         }
     }
-    let taker = if a.taker_rounds > 0 { a.taker.max(0.000_001) } else { 0.0 };
+    let taker = if a.taker_rounds > 0 { a.taker.max(0.0) } else { 0.0 };
     let nf = n as f64;
     Metrics {
         rounds: n,
@@ -136,7 +136,7 @@ pub fn metrics(a: &Agg, days: &DayHours) -> Metrics {
         hours: a.active_hours,
         open_hours: open,
         all_day: ratio(a.active_hours as f64, open as f64).map(|x| x.min(1.0)),
-        maker: ratio(a.volume - taker, a.volume),
+        maker: ratio(a.maker, a.volume).map(|x| x.clamp(0.0, 1.0)),
         taker,
         taker_rounds: a.taker_rounds,
         volume: a.volume,
@@ -169,7 +169,7 @@ pub struct Check {
 
 fn meets(v: Option<f64>, edge: f64, near: f64) -> Check {
     match v {
-        Some(x) if !x.is_nan() => Check { pass: x >= edge, near: (x - edge).abs() < near },
+        Some(x) if x.is_finite() => Check { pass: x >= edge, near: (x - edge).abs() < near },
         _ => Check::default(),
     }
 }
@@ -562,5 +562,46 @@ mod tests {
         assert_eq!(money(1234567.0), "1,234,567");
         assert_eq!(money(-1234.0), "-1,234");
         assert_eq!(pct(Some(0.001)), "<1%");
+    }
+
+    #[test]
+    fn micro_taker_and_split_sell_only() {
+        // 极小额纯吃单: 挂单占比不得为负
+        let dust = Agg {
+            wallet: "0xd".into(),
+            rounds: 1,
+            volume: 1e-7,
+            buy: 1e-7,
+            buy_sh: 1.0,
+            maker: 0.0,
+            taker: 1e-7,
+            taker_rounds: 1,
+            days: "2026-12-07".into(),
+            active_hours: 1,
+            ..Agg::default()
+        };
+        let md = metrics(&dust, &day());
+        assert_eq!(md.maker, Some(0.0));
+
+        // 纯 Split+Sell(只卖没买): resell=∞ 不应误判为短线倒手 flip
+        let split_sell = Agg {
+            wallet: "0xs".into(),
+            rounds: 40,
+            volume: 500.0,
+            buy: 0.0,
+            buy_sh: 0.0,
+            sell: 500.0,
+            sold_rounds: 40,
+            maker: 0.0,
+            taker: 500.0,
+            taker_rounds: 40,
+            days: "2026-12-07".into(),
+            active_hours: 4,
+            ..Agg::default()
+        };
+        let ms = metrics(&split_sell, &day());
+        assert!(ms.resell.unwrap().is_infinite());
+        assert_eq!(pct(ms.resell), "只卖没买");
+        assert_ne!(classify(&ms).kind, "flip");
     }
 }

@@ -351,7 +351,14 @@ fn nullable_outcome<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
 impl RawTrade {
     fn into_fill(self) -> Option<Fill> {
         let wallet = self.proxy_wallet.trim().to_ascii_lowercase();
-        if !crate::web::is_address(&wallet) || !(0..=1).contains(&self.outcome_index) || !self.size.is_finite() || self.size <= 0.0 || !self.price.is_finite() {
+        if !crate::web::is_address(&wallet)
+            || !(0..=1).contains(&self.outcome_index)
+            || !self.size.is_finite()
+            || self.size <= 0.0
+            || !self.price.is_finite()
+            || !(0.0..=1.0).contains(&self.price)
+            || self.timestamp <= 0
+        {
             return None;
         }
         let buy = match self.side.as_str() {
@@ -378,10 +385,20 @@ impl RawTrade {
     }
 }
 
-/// 全部成交里哪些是 taker 那一边: 和 `taker_only=true` 拉到的一行一行对上(同一笔交易、同一个地址、同一边、同样的份数和价格)
+/// 全部成交里哪些是 taker 那一边: 和 `taker_only=true` 拉到的一行一行对上(同一市场、同一笔交易、同一个地址、同一边、同样的份数和价格)
 pub fn mark_takers(mut all: Vec<Fill>, takers: Vec<Fill>) -> Vec<Fill> {
     use std::collections::HashMap;
-    let key = |f: &Fill| (f.tx.clone(), f.wallet.clone(), f.outcome, f.buy, f.size.to_bits(), f.price.to_bits());
+    let key = |f: &Fill| {
+        (
+            f.condition_id.clone(),
+            f.tx.clone(),
+            f.wallet.clone(),
+            f.outcome,
+            f.buy,
+            (f.size * 1e6).round() as i64,
+            (f.price * 1e9).round() as i64,
+        )
+    };
     let mut want: HashMap<_, u32> = HashMap::new();
     for t in &takers {
         *want.entry(key(t)).or_default() += 1;
@@ -420,8 +437,8 @@ fn parse_json_list(v: Option<&Value>) -> Vec<String> {
 
 fn num(v: Option<&Value>) -> Option<f64> {
     match v? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
         _ => None,
     }
 }
@@ -445,13 +462,12 @@ pub fn parse_event(ev: &Value) -> Option<Round> {
     } else {
         let start: i64 = slug.rsplit_once('-')?.1.parse().ok()?;
         let nominal = start + market.secs;
-        // 加密货币日涨跌是美东中午到第二天中午, 夏令时切换那天可能是 23 或 25 小时: 用 Gamma 写的收盘时间(只认正好差 1 小时的);
-        // 4 小时那种切换时是整个时间表挪一小时(中间空几个小时或者新旧两套重叠一天), 每一轮还是 4 小时
-        let end = if market.secs >= 86_400 {
-            ts_of(ev.get("endDate")).filter(|e| (e - nominal).abs() == 3600).unwrap_or(nominal)
-        } else {
-            nominal
-        };
+        // 收盘时间按 Gamma 写的(加密货币日涨跌是美东中午到第二天中午, 夏令时切换那天可能是 23 或 25 小时),
+        // 和开盘 + 周期差一小时以上的(数据怪)不信, 按开盘 + 周期。4 小时那种切换时是整个时间表挪一小时, 每一轮还是 4 小时
+        let end = ts_of(m.get("endDate"))
+            .or_else(|| ts_of(ev.get("endDate")))
+            .filter(|e| *e > start && (e - nominal).abs() <= 3600)
+            .unwrap_or(nominal);
         (start, end)
     };
     let outcomes = parse_json_list(m.get("outcomes"));
@@ -461,12 +477,17 @@ pub fn parse_event(ev: &Value) -> Option<Round> {
     let prices = parse_json_list(m.get("outcomePrices"));
     let tokens = parse_json_list(m.get("clobTokenIds"));
     let closed = m.get("closed").and_then(Value::as_bool).unwrap_or(false);
-    let status = m.get("resolutionStatus").and_then(Value::as_str).unwrap_or("");
-    let p: Vec<f64> = prices.iter().filter_map(|s| s.trim().parse().ok()).collect();
+    let status = m.get("resolutionStatus").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+    let p: Vec<f64> = prices.iter().filter_map(|s| s.trim().parse::<f64>().ok().filter(|x| x.is_finite())).collect();
     let exact = p.len() == 2 && p.iter().all(|x| *x == 0.0 || *x == 1.0 || *x == 0.5) && (p[0] + p[1] - 1.0).abs() < 1e-9;
-    // 只是 closed(还没正式 resolved)时价格停在 0.5/0.5 不一定是平局, 可能只是还没结算: 那时只认 0/1
+    // 只是 closed(还没正式 resolved)时价格停在 0.5/0.5 不一定是平局, 可能只是还没结算: 那时只认 0/1; 处于争议/提案中不提前锁定
     let tie = exact && p[0] == 0.5;
-    let pay = if exact && (status == "resolved" || (closed && !tie)) { Some((p[0], p[1])) } else { None };
+    let pending_dispute = matches!(status.as_str(), "disputed" | "proposed" | "pending");
+    let pay = if exact && (status == "resolved" || (closed && !tie && !pending_dispute)) {
+        Some((p[0], p[1]))
+    } else {
+        None
+    };
     let fees_enabled = m.get("feesEnabled").and_then(Value::as_bool).unwrap_or(false);
     let sched = m.get("feeSchedule");
     let (fee_rate, fee_exp) = if fees_enabled {
@@ -593,15 +614,17 @@ mod tests {
         ev["slug"] = json!("btc-updown-1d-1804957200"); // 2027-03-13 17:00 UTC
         ev["endDate"] = json!("2027-03-14T16:00:00Z");
         assert_eq!(parse_event(&ev).unwrap().end_ts, 1_805_040_000);
-        // 差得不是正好 1 小时的(数据怪)不信, 没写的也一样: 按 24 小时
+        // 差一小时以上的(数据怪)不信, 没写的也一样: 按 24 小时
         ev["endDate"] = json!("2027-03-20T16:00:00Z");
         assert_eq!(parse_event(&ev).unwrap().end_ts, 1_804_957_200 + 86_400);
         ev.as_object_mut().unwrap().remove("endDate");
         assert_eq!(parse_event(&ev).unwrap().end_ts, 1_804_957_200 + 86_400);
-        // 4 小时的每一轮都是 4 小时(切换时是整个时间表挪一小时), 不看 Gamma 的
+        // 4 小时: 切换时是整个时间表挪一小时(新旧两套重叠的那天也是), 每一轮还是 4 小时
         let mut ev = event("[\"1\", \"0\"]", "resolved");
         ev["slug"] = json!("btc-updown-4h-1772956800"); // 2026-03-08 08:00 UTC, 新旧两套重叠的那天
-        ev["endDate"] = json!("2026-03-08T13:00:00Z");
+        ev["markets"][0]["endDate"] = json!("2026-03-08T12:00:00Z");
+        assert_eq!(parse_event(&ev).unwrap().end_ts, 1_772_956_800 + 14_400);
+        ev["markets"][0]["endDate"] = json!("2026-03-09T12:00:00Z");
         assert_eq!(parse_event(&ev).unwrap().end_ts, 1_772_956_800 + 14_400);
     }
 
@@ -642,5 +665,67 @@ mod tests {
         let marked = mark_takers(all, vec![f("a", true)]);
         assert_eq!(marked.iter().filter(|x| x.taker).count(), 1);
         assert!(!marked[2].taker);
+    }
+
+    #[test]
+    fn parse_event_uses_end_date_and_rejects_disputed() {
+        let mut ev = event("[\"1\", \"0\"]", "resolved");
+        let want_end = 1796613300 + 1200;
+        ev["markets"][0]["endDate"] = json!(iso(want_end));
+        let r = parse_event(&ev).unwrap();
+        assert_eq!(r.end_ts, want_end);
+        for st in ["disputed", "proposed", "pending"] {
+            let d = event("[\"1\", \"0\"]", st);
+            assert_eq!(parse_event(&d).unwrap().pay, None, "status={st}");
+        }
+    }
+
+    #[test]
+    fn num_rejects_non_finite() {
+        assert_eq!(num(Some(&json!("NaN"))), None);
+        assert_eq!(num(Some(&json!("inf"))), None);
+        assert_eq!(num(Some(&json!("-Infinity"))), None);
+        assert_eq!(num(Some(&json!("12.5"))), Some(12.5));
+    }
+
+    #[test]
+    fn into_fill_rejects_out_of_range_price_and_ts() {
+        let w = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
+        for (price, ts) in [(-0.01, 10), (1.01, 10), (f64::NAN, 10), (0.5, 0), (0.5, -5)] {
+            let raw = RawTrade {
+                proxy_wallet: w.into(),
+                side: "BUY".into(),
+                condition_id: "0xc".into(),
+                outcome_index: 0,
+                size: 1.0,
+                price,
+                timestamp: ts,
+                transaction_hash: "0xt".into(),
+                slug: "s".into(),
+                name: String::new(),
+                pseudonym: String::new(),
+            };
+            assert!(raw.into_fill().is_none(), "price={price} ts={ts}");
+        }
+    }
+
+    #[test]
+    fn mark_takers_separates_condition_ids() {
+        let f = |cond: &str| Fill {
+            condition_id: cond.into(),
+            slug: "s".into(),
+            wallet: "0x06bb7ab6b096f703af44ddfd2213bc847689e63b".into(),
+            buy: true,
+            outcome: 0,
+            size: 5.0,
+            price: 0.5,
+            ts: 1,
+            tx: "0xt".into(),
+            taker: false,
+            name: String::new(),
+        };
+        let marked = mark_takers(vec![f("0xa"), f("0xb")], vec![f("0xb")]);
+        assert!(!marked[0].taker);
+        assert!(marked[1].taker);
     }
 }

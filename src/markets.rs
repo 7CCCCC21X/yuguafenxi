@@ -58,22 +58,23 @@ impl Market {
     }
 
     /// 列在 [ds, de) 之间开盘的轮次时, 问 Gamma 收盘时间落在 (end_min, end_max] 的(拿回来再按开盘时间筛一遍)。
-    /// 按时间戳命名的每一轮一样长, 区间正好; 按日期命名的长短不一, 往后多看 `DATED_SPAN`
+    /// 按时间戳命名的收盘一般是开盘 + 一轮, 前后各多看两小时(夏令时切换那天加密货币日涨跌可能差一小时);
+    /// 按日期命名的长短不一, 往后多看 `DATED_SPAN`
     pub fn end_window(&self, ds: i64, de: i64) -> (i64, i64) {
         if self.dated() {
             (ds, de + DATED_SPAN)
         } else {
-            (ds + self.secs - 1, de + self.secs - 1)
+            (ds + self.secs - 7201, de + self.secs + 7200)
         }
     }
 
-    /// 在 [ds, de) 之间开盘的轮次最晚什么时候收盘。按时间戳命名的是 de + 一轮;
+    /// 在 [ds, de) 之间开盘的轮次最晚什么时候收盘。按时间戳命名的一般是 de + 一轮(列出来的有更晚的以它为准);
     /// 按日期命名的看已经列出来的这一天的轮次(`max_end`, 没有轮次是 0): 过了 de 就不会再有这一天开盘的新轮次了
     pub fn last_end(&self, de: i64, max_end: i64) -> i64 {
         if self.dated() {
             de.max(max_end)
         } else {
-            de + self.secs
+            (de + self.secs).max(max_end)
         }
     }
 }
@@ -385,8 +386,10 @@ mod tests {
     #[test]
     fn list_windows() {
         let btc = find("btc-updown-5m").unwrap();
-        assert_eq!(btc.end_window(1000, 2000), (1299, 2299));
+        assert_eq!(btc.end_window(1000, 2000), (1300 - 7201, 2300 + 7200));
         assert_eq!(btc.last_end(2000, 0), 2300);
+        // 列出来的轮次有收盘更晚的(夏令时切换那天的日涨跌)
+        assert_eq!(btc.last_end(2000, 2300 + 3600), 2300 + 3600);
         let fx = find("eurusd-updown-1d").unwrap();
         assert_eq!(fx.end_window(1000, 2000), (1000, 2000 + DATED_SPAN));
         // 周末、节假日没有轮次: 这一天到 de 就算完
