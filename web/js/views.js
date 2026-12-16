@@ -620,7 +620,8 @@
       { label: '成交额', key: 'v', num: true, get: function (x) { return x.volume; }, cell: function (x) { return h('b', fmt.money(x.volume, 0)); } },
       { label: '占比', key: 's', num: true, get: function (x) { return x.volume; }, cell: function (x) {
         var pct = total ? x.volume * 100 / total : 0;
-        return h('span.nw', fmt.pct(x.volume, total), h('span.sharebar.hide-s', x.volume > 0 ? h('i', { style: { width: Math.round(pct) + '%' } }) : null));
+        // 小市场(ZEC、HYPE 日涨跌这种)占比不到 1%, 用 ui.share 写 0.3% / <0.1%, 不写成 0%
+        return h('span.nw', ui.share(x.volume, total), h('span.sharebar.hide-s', x.volume > 0 ? h('i', { style: { width: Math.round(pct) + '%' } }) : null));
       }, tip: '占全部市场成交额的比例' },
       { label: '盘前成交', key: 'pre', num: true, get: function (x) { return x.pre; }, cell: function (x) { return ui.preCell(x.pre, x.volume); }, cls: 'hide-s',
         tip: ui.preTip + '(和成交额一样按吃单那一边算)' },

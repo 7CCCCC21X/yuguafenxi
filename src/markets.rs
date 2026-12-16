@@ -1,4 +1,6 @@
-//! 看板管的市场: Polymarket 上 BTC / ETH / SOL / XRP 的涨跌系列, 每个币 5 分钟、15 分钟、1 小时、4 小时、日涨跌。
+//! 看板管的市场: Polymarket 上加密货币的涨跌系列, 共 38 个:
+//! BTC / ETH / SOL / XRP / DOGE / BNB / HYPE 每个币 5 分钟、15 分钟、1 小时、4 小时、日涨跌;
+//! ZEC 只有 5 分钟、15 分钟、4 小时(Polymarket 上没有它的 1 小时和日涨跌)。
 //!
 //! 每一轮在 Polymarket 上是一个事件, 链接(slug)统一是 `{币}-updown-{周期}-{开盘的 Unix 秒}`,
 //! 比如 `btc-updown-15m-1796613300`。列某一天有哪些轮次用 Gamma 的 `/events?series_id=…`。
@@ -13,7 +15,7 @@ pub struct Market {
     pub series_id: u32,
     /// Gamma 上这个系列的 slug(只用来写说明)
     pub series_slug: &'static str,
-    /// 币: BTC / ETH / SOL / XRP
+    /// 币: BTC / ETH / SOL / XRP / DOGE / BNB / HYPE / ZEC
     pub asset: &'static str,
     /// 一轮多长(秒)
     pub secs: i64,
@@ -61,6 +63,27 @@ pub const ALL: &[Market] = &[
     m!("eth-updown-1d", 40, "eth-up-or-down-daily", "ETH", 86_400, "ETH 日涨跌", "日涨跌"),
     m!("sol-updown-1d", 10086, "solana-up-or-down-daily", "SOL", 86_400, "SOL 日涨跌", "日涨跌"),
     m!("xrp-updown-1d", 10100, "xrp-up-or-down-daily", "XRP", 86_400, "XRP 日涨跌", "日涨跌"),
+    // 2026-12 加的: DOGE / BNB / HYPE(Hyperliquid) / ZEC(Zcash)。成交比上面的少得多, 排在最后, 后台同步先顾着上面的;
+    // 下拉框里照样按周期分组(同一组里排在原来的后面)
+    m!("doge-updown-5m", 11325, "doge-up-or-down-5m", "DOGE", 300, "DOGE 5 分钟", "5 / 15 分钟"),
+    m!("doge-updown-15m", 11328, "doge-up-or-down-15m", "DOGE", 900, "DOGE 15 分钟", "5 / 15 分钟"),
+    m!("bnb-updown-5m", 11326, "bnb-up-or-down-5m", "BNB", 300, "BNB 5 分钟", "5 / 15 分钟"),
+    m!("bnb-updown-15m", 11330, "bnb-up-or-down-15m", "BNB", 900, "BNB 15 分钟", "5 / 15 分钟"),
+    m!("hype-updown-5m", 11327, "hype-up-or-down-5m", "HYPE", 300, "HYPE 5 分钟", "5 / 15 分钟"),
+    m!("hype-updown-15m", 11329, "hype-up-or-down-15m", "HYPE", 900, "HYPE 15 分钟", "5 / 15 分钟"),
+    m!("zec-updown-5m", 12517, "zec-up-or-down-5m", "ZEC", 300, "ZEC 5 分钟", "5 / 15 分钟"),
+    m!("zec-updown-15m", 12518, "zec-up-or-down-15m", "ZEC", 900, "ZEC 15 分钟", "5 / 15 分钟"),
+    m!("doge-updown-1h", 11287, "doge-up-or-down-hourly", "DOGE", 3600, "DOGE 1 小时", "1 小时"),
+    m!("bnb-updown-1h", 11291, "bnb-up-or-down-hourly", "BNB", 3600, "BNB 1 小时", "1 小时"),
+    m!("hype-updown-1h", 11289, "hype-up-or-down-hourly", "HYPE", 3600, "HYPE 1 小时", "1 小时"),
+    m!("doge-updown-4h", 11331, "doge-up-or-down-4h", "DOGE", 14_400, "DOGE 4 小时", "4 小时"),
+    m!("bnb-updown-4h", 11332, "bnb-up-or-down-4h", "BNB", 14_400, "BNB 4 小时", "4 小时"),
+    m!("hype-updown-4h", 11333, "hype-up-or-down-4h", "HYPE", 14_400, "HYPE 4 小时", "4 小时"),
+    m!("zec-updown-4h", 12519, "zec-up-or-down-4h", "ZEC", 14_400, "ZEC 4 小时", "4 小时"),
+    m!("doge-updown-1d", 10142, "dogecoin-up-or-down-daily", "DOGE", 86_400, "DOGE 日涨跌", "日涨跌"),
+    m!("bnb-updown-1d", 10421, "bnb-up-or-down-daily", "BNB", 86_400, "BNB 日涨跌", "日涨跌"),
+    // HYPE 的日涨跌有两个系列: hyperliquid-up-or-down-daily(10085)是老的, 2026-02 以后没有新轮次, 用这个
+    m!("hype-updown-1d", 11288, "hype-up-or-down-daily", "HYPE", 86_400, "HYPE 日涨跌", "日涨跌"),
 ];
 
 pub fn find(key: &str) -> Option<&'static Market> {
@@ -105,6 +128,10 @@ mod tests {
     fn slug_lookup() {
         assert_eq!(of_slug("btc-updown-15m-1796613300").unwrap().key, "btc-updown-15m");
         assert_eq!(of_slug("sol-updown-1d-1796490000").unwrap().label, "SOL 日涨跌");
+        assert_eq!(of_slug("hype-updown-1d-1797181200").unwrap().label, "HYPE 日涨跌");
+        assert_eq!(of_slug("zec-updown-4h-1797210000").unwrap().secs, 14_400);
+        // ZEC 没有日涨跌
+        assert!(of_slug("zec-updown-1d-1797181200").is_none());
         assert!(of_slug("btc-updown-15m-").is_none());
         assert!(of_slug("bitcoin-up-or-down-on-december-6").is_none());
     }
@@ -115,6 +142,22 @@ mod tests {
         let l = parse_list("eth-updown-5m, BTC-UPDOWN-5M,eth-updown-5m").unwrap();
         assert_eq!(l.iter().map(|m| m.key).collect::<Vec<_>>(), ["eth-updown-5m", "btc-updown-5m"]);
         assert!(parse_list("doge").is_err());
+    }
+
+    #[test]
+    fn all_38() {
+        assert_eq!(ALL.len(), 38);
+        // 下拉框按 group 分组, 同一个周期的放在一组: 每个市场的周期和组对得上
+        for m in ALL {
+            let want = match m.secs {
+                300 | 900 => &["常用", "5 / 15 分钟"][..],
+                3600 => &["1 小时"][..],
+                14_400 => &["4 小时"][..],
+                _ => &["日涨跌"][..],
+            };
+            assert!(want.contains(&m.group), "{} 在 {}", m.key, m.group);
+            assert!(m.label.starts_with(m.asset) && m.key.starts_with(&m.asset.to_ascii_lowercase()), "{}", m.key);
+        }
     }
 
     #[test]

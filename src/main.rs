@@ -29,7 +29,7 @@ use crate::markets::Market;
 use crate::sync::Engine;
 
 #[derive(Parser)]
-#[command(name = "poly", version, about = "Polymarket 加密涨跌市场(BTC / ETH / SOL / XRP)的盈亏统计: 网页看板、排行榜、单地址每日盈亏")]
+#[command(name = "poly", version, about = "Polymarket 加密涨跌市场(BTC / ETH / SOL / XRP / DOGE / BNB / HYPE / ZEC)的盈亏统计: 网页看板、排行榜、单地址每日盈亏")]
 struct Cli {
     #[command(flatten)]
     common: Common,
@@ -39,7 +39,7 @@ struct Cli {
 
 #[derive(Args, Clone)]
 struct Common {
-    /// 管哪些市场, 逗号分隔(第一个是默认打开的); 不写就是全部 20 个
+    /// 管哪些市场, 逗号分隔(第一个是默认打开的); 不写就是全部 38 个
     #[arg(long, global = true, env = "POLY_SERIES", default_value = "")]
     series: String,
     /// 缓存放在哪个目录
