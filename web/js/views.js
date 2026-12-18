@@ -1516,6 +1516,11 @@
       var day = d.day;
       var now = Date.now() / 1000;
       var rounds = d.rounds || [];
+      var mkInfo = (PB.meta.markets || []).filter(function (x) { return x.key === ctx.market; })[0];
+      var stepSec = (mkInfo && mkInfo.secs) ? mkInfo.secs : (rounds.length ? Math.round(rounds[0].end_ts - rounds[0].start_ts) : 300);
+      var stepMin = (stepSec > 0 && stepSec < 3600 && (3600 % stepSec === 0)) ? Math.round(stepSec / 60) : 0;
+      var numCols = stepMin ? Math.round(60 / stepMin) : 0;
+
       function roundState(r) {
         if (r.winner === 'Up') return 'up';
         if (r.winner === 'Down') return 'down';
@@ -1534,10 +1539,10 @@
       function stateText(r) {
         if (r.winner === 'Up') return '▲ Up 赢';
         if (r.winner === 'Down') return '▼ Down 赢';
-        if (r.winner === '平') return '＝ 平';
+        if (r.winner === '平') return '＝ 平局';
         if (r.winner) return r.winner;
         if (r.start_ts > now) return '未开盘';
-        if (r.end_ts > now) return '● 进行中';
+        if (r.end_ts > now) return '● 正在进行';
         return '等结算';
       }
       function hourKeyOf(r) {
@@ -1554,8 +1559,8 @@
       // 按时间顺序计算每一轮所属的连续连涨/连跌段(遇到平/未结算/未开盘断开)
       var allRuns = [], curRun = null;
       var streakOf = Object.create(null);
-      var longestUpRun = null, longestDnRun = null;
-      // 按小时分组(保序, 自动兼容夏令时重复小时)
+      var longestUpRun = null, longestDnRun = null, maxRunLen = 0;
+      // 按小时分组(保序, 自动兼容部分交易时段与夏令时重复小时)
       var hrGroups = [], hrByKey = Object.create(null), maxPerHour = 0;
       rounds.forEach(function (r) {
         var st = roundState(r);
@@ -1585,13 +1590,16 @@
           totalTakerVol += r.taker_volume;
           totalPreVol += (r.pre_volume || 0);
         }
-        var hk = hourKeyOf(r);
+        var z = PB.zoned(r.start_ts);
+        var hk = PB.pad(z.h);
+        var slotIdx = stepMin ? Math.floor(z.mi / stepMin) : -1;
         var lastG = hrGroups.length ? hrGroups[hrGroups.length - 1] : null;
-        if (!lastG || lastG.key !== hk) {
-          lastG = { key: hk, items: [], up: 0, down: 0, tie: 0, live: false, wait: 0, started: 0 };
+        if (!lastG || lastG.key !== hk || (slotIdx >= 0 && lastG.slots && lastG.slots[slotIdx])) {
+          lastG = { key: hk, items: [], slots: numCols ? new Array(numCols) : null, up: 0, down: 0, tie: 0, live: false, wait: 0, started: 0 };
           hrGroups.push(lastG);
         }
         lastG.items.push(r);
+        if (slotIdx >= 0 && lastG.slots) lastG.slots[slotIdx] = r;
         if (st === 'up') lastG.up++;
         else if (st === 'down') lastG.down++;
         else if (st === 'tie') lastG.tie++;
@@ -1601,33 +1609,62 @@
         if (lastG.items.length > maxPerHour) maxPerHour = lastG.items.length;
         hrByKey[hk] = (hrByKey[hk] || 0) + 1;
       });
+      // 若市场配置未标明子小时步长但每小时存在多轮，则按实际密度回退为 15m 或 5m 列网
+      if (!numCols && maxPerHour > 1) {
+        stepMin = maxPerHour <= 4 ? 15 : 5;
+        numCols = Math.round(60 / stepMin);
+        hrGroups.forEach(function (g) {
+          g.slots = new Array(numCols);
+          g.items.forEach(function (r) {
+            var si = Math.min(numCols - 1, Math.floor(PB.zoned(r.start_ts).mi / stepMin));
+            g.slots[si] = r;
+          });
+        });
+      }
+
       var runById = Object.create(null);
-      var streak3Runs = [], streak5Runs = [];
+      var streak4Count = 0;
       var latestRun = allRuns.length ? allRuns[allRuns.length - 1] : null;
       allRuns.forEach(function (run) {
         runById[run.id] = run;
+        if (run.len > maxRunLen) maxRunLen = run.len;
         if (run.side === 'Up' && (!longestUpRun || run.len > longestUpRun.len)) longestUpRun = run;
         if (run.side === 'Down' && (!longestDnRun || run.len > longestDnRun.len)) longestDnRun = run;
-        if (run.len >= 3) streak3Runs.push(run);
-        if (run.len >= 5) streak5Runs.push(run);
+        if (run.len >= 4) streak4Count++;
         run.rounds.forEach(function (r, idx) {
           streakOf[r.slug] = { runId: run.id, side: run.side, pos: idx + 1, len: run.len, run: run };
         });
       });
 
-      var isSubHourly = maxPerHour > 1;
+      var isSubHourly = numCols > 1;
       var hourKeys = Object.keys(hrByKey).sort();
-      var mkInfo = (PB.meta.markets || []).filter(function (x) { return x.key === ctx.market; })[0];
       var latestStarted = started.length ? started[started.length - 1] : null;
 
       var showFut = ctx.params.fut === '1';
       var resFilter = ctx.params.rf || '';
       var hourFilter = ctx.params.h && hrByKey[ctx.params.h] ? ctx.params.h : '';
       var searchQ = ctx.params.q || '';
-      var rawMs = +(ctx.params.ms || 0);
-      var minStreak = (rawMs === 5 && streak5Runs.length) ? 5 : ((rawMs === 3 || rawMs === 5) && streak3Runs.length ? 3 : 0);
+      var mapView = ctx.params.mv === 'chart' ? 'chart' : 'map';
+      var rawSt = ctx.params.st;
+      var stMode = (rawSt === '0' || rawSt === 'max' || rawSt === '4' || rawSt === '5' || rawSt === '6') ? rawSt : '4';
       var selectedRunId = 0;
       var hoveredRunId = 0;
+
+      function isRunMarked(run) {
+        if (!run || stMode === '0') return false;
+        if (stMode === 'max') return maxRunLen >= 2 && run.len === maxRunLen;
+        return run.len >= (+stMode || 4);
+      }
+      function markedCounts() {
+        var up = 0, dn = 0;
+        allRuns.forEach(function (run) {
+          if (isRunMarked(run)) {
+            if (run.side === 'Up') up++;
+            else dn++;
+          }
+        });
+        return { up: up, dn: dn };
+      }
 
       function matchesRes(r) {
         if (resFilter === 'up') return r.winner === 'Up';
@@ -1640,10 +1677,6 @@
         if (selectedRunId) {
           var s = streakOf[r.slug];
           return !!(s && s.runId === selectedRunId);
-        }
-        if (minStreak > 0) {
-          var s2 = streakOf[r.slug];
-          return !!(s2 && s2.len >= minStreak);
         }
         return true;
       }
@@ -1661,7 +1694,7 @@
         return false;
       }
 
-      // 悬停卡片(即时浮窗, 鼠标扫过色块零延迟查看详情与连涨跌位置)
+      // 悬停卡片(即时浮窗, 鼠标扫过色块或走势节点零延迟查看详情与连涨跌位置)
       var hoverTip = h('div.charttip');
       document.body.appendChild(hoverTip);
       function hideTip() { hoverTip.style.display = 'none'; }
@@ -1673,9 +1706,10 @@
         hoverTip.style.left = x + 'px';
         hoverTip.style.top = y + 'px';
       }
-      function showTip(e, r) {
+      function showTip(e, r, extraLine) {
         hoverTip.innerHTML = '';
         hoverTip.appendChild(h('b', roundRangeText(r) + ' · ' + stateText(r)));
+        if (extraLine) hoverTip.appendChild(h('div.muted', extraLine));
         var si = streakOf[r.slug];
         if (si && si.len >= 2) {
           hoverTip.appendChild(h('div.' + (si.side === 'Up' ? 'ud-up' : 'ud-dn'),
@@ -1749,48 +1783,78 @@
         (jumpBtn || futBtn) ? h('div.headbtns', jumpBtn, futBtn) : null));
       el.appendChild(ui.progress(d.progress));
 
-      // ---------- 交互状态同步(连涨跌链高亮 / 选中某段 / 时段筛选) ----------
+      // ---------- 交互状态同步(地图标记 / 走势图 / 连涨跌锁定 / 时段筛选) ----------
       var gridEl = null;
-      var blockByHour = Object.create(null);
-      var itemRefs = [];   // [{el, r, runId, len}]
-      var spByRun = Object.create(null);
-      var msSeg = null;
+      var mapWrap = null;
+      var chartWrap = null;
+      var rmapNoteEl = null;
+      var rmapHintEl = null;
+      var rowByHour = Object.create(null);
+      var itemRefs = [];   // [{el, r, si, badge}]
+      var viewSeg = null;
+      var stSeg = null;
       var hourSel = null;
+
       function syncRunHighlight() {
         if (!gridEl) return;
+        gridEl.classList.toggle('has-lock', !!selectedRunId);
         var hlId = hoveredRunId || selectedRunId;
-        gridEl.classList.toggle('has-run-hl', !!hlId);
         itemRefs.forEach(function (it) {
-          it.el.classList.toggle('run-hl', !!(hlId && it.runId === hlId));
+          it.el.classList.toggle('run-hl', !!(hlId && it.si && it.si.runId === hlId));
         });
+      }
+      function updateMapFooter() {
+        if (rmapNoteEl) {
+          var mc = markedCounts();
+          if (stMode === '0') {
+            rmapNoteEl.textContent = '当前未标出连续段 · 切到「最长 / ≥4 / ≥5 / ≥6」可高亮单边连涨跌';
+          } else if (stMode === 'max') {
+            rmapNoteEl.textContent = maxRunLen >= 2
+              ? '当日最长连续 ' + maxRunLen + ' 轮：涨 ' + mc.up + ' 段 · 跌 ' + mc.dn + ' 段 · ' + (mapView === 'map' ? '格子里的数字是连续几轮' : '高亮线段为最长连续走势')
+              : '当日暂无连续同向走势';
+          } else {
+            rmapNoteEl.textContent = (mc.up + mc.dn) > 0
+              ? '连续 ' + stMode + ' 轮以上的：涨 ' + mc.up + ' 段 · 跌 ' + mc.dn + ' 段 · ' + (mapView === 'map' ? '格子里的数字是连续几轮' : '高亮线段为连续 ' + stMode + ' 轮以上走势')
+              : '当日暂无连续 ' + stMode + ' 轮以上的单边走势';
+          }
+        }
+        if (rmapHintEl) {
+          rmapHintEl.textContent = mapView === 'chart'
+            ? '纵轴为累计净涨跌 (Up +1 / Down -1) · 点节点进入单轮'
+            : (isSubHourly ? '点小时筛选该时段 · 点一格进入单轮' : '点卡片进入单轮');
+        }
+      }
+      function syncMarks() {
+        if (gridEl && isSubHourly) {
+          gridEl.classList.toggle('plain', stMode === '0');
+        }
+        itemRefs.forEach(function (it) {
+          var marked = !!(it.si && isRunMarked(it.si.run));
+          it.el.classList.toggle('mk', marked);
+          if (it.badge) it.badge.hidden = !marked;
+        });
+        updateMapFooter();
+        if (mapView === 'chart' && chartWrap) renderTrendChart();
       }
       function syncVisualFilter() {
         if (gridEl && isSubHourly) {
           gridEl.classList.toggle('has-hour', !!hourFilter);
-          Object.keys(blockByHour).forEach(function (hk) {
-            blockByHour[hk].forEach(function (blk) { blk.classList.toggle('active', hourFilter === hk); });
+          Object.keys(rowByHour).forEach(function (hk) {
+            rowByHour[hk].forEach(function (row) { row.classList.toggle('active', hourFilter === hk); });
           });
         }
-        Object.keys(spByRun).forEach(function (id) {
-          var numId = +id;
-          var btn = spByRun[id];
-          var rObj = runById[numId];
-          btn.classList.toggle('active', selectedRunId === numId);
-          btn.hidden = !!(minStreak > 0 && rObj && rObj.len < minStreak);
-        });
         itemRefs.forEach(function (it) {
           var dimByRes = !!(resFilter && !matchesRes(it.r));
-          var dimByMs = !!(!selectedRunId && minStreak > 0 && it.len < minStreak);
-          it.el.classList.toggle('dim', dimByRes || dimByMs);
+          it.el.classList.toggle('dim', dimByRes);
         });
         syncRunHighlight();
+        if (mapView === 'chart' && chartWrap) renderTrendChart();
       }
       function selectRun(runId) {
         selectedRunId = selectedRunId === runId ? 0 : runId;
         if (selectedRunId) {
           hourFilter = '';
           if (hourSel) hourSel.value = '';
-          minStreak = 0;
           if (resFilter) {
             var rObj = runById[selectedRunId];
             if ((resFilter === 'up' && rObj && rObj.side !== 'Up') || (resFilter === 'down' && rObj && rObj.side !== 'Down') || resFilter === 'tie') {
@@ -1799,19 +1863,36 @@
               refreshResSeg();
             }
           }
-          PB.setParams({ h: '', ms: '' });
-          refreshMsSeg();
+          PB.setParams({ h: '' });
         }
         syncVisualFilter();
         drawTable();
       }
-      function setMinStreak(n) {
-        minStreak = n;
-        selectedRunId = 0;
-        PB.setParams({ ms: n ? String(n) : '' });
-        refreshMsSeg();
-        syncVisualFilter();
+      function setStMode(mode) {
+        stMode = mode;
+        PB.setParams({ st: stMode === '4' ? '' : stMode });
+        if (stSeg) {
+          var n = mkStSeg();
+          stSeg.replaceWith(n);
+          stSeg = n;
+        }
+        syncMarks();
         drawTable();
+      }
+      function setMapView(mv) {
+        mapView = mv;
+        PB.setParams({ mv: mapView === 'map' ? '' : mapView });
+        if (viewSeg) {
+          var n = mkViewSeg();
+          viewSeg.replaceWith(n);
+          viewSeg = n;
+        }
+        if (mapWrap) mapWrap.hidden = mapView !== 'map';
+        if (chartWrap) {
+          chartWrap.hidden = mapView !== 'chart';
+          if (mapView === 'chart') renderTrendChart();
+        }
+        updateMapFooter();
       }
       function applyHourSelection(hk) {
         selectedRunId = 0;
@@ -1837,6 +1918,153 @@
       }
       function toggleHour(hk) {
         applyHourSelection(hourFilter === hk ? '' : hk);
+      }
+
+      // ---------- 累计走势图(SVG) ----------
+      function svgEl(tag, attrs, text) {
+        var n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+        if (attrs) Object.keys(attrs).forEach(function (k) { if (attrs[k] != null) n.setAttribute(k, String(attrs[k])); });
+        if (text != null) n.textContent = text;
+        return n;
+      }
+      function renderTrendChart() {
+        if (!chartWrap) return;
+        chartWrap.innerHTML = '';
+        var pts = [{ idx: 0, y: 0, up: 0, dn: 0, r: null, st: null, si: null }];
+        var cumUp = 0, cumDn = 0;
+        rounds.forEach(function (r) {
+          if (!r.winner) return;
+          if (r.winner === 'Up') cumUp++;
+          else if (r.winner === 'Down') cumDn++;
+          pts.push({ idx: pts.length, y: cumUp - cumDn, up: cumUp, dn: cumDn, r: r, st: roundState(r), si: streakOf[r.slug] });
+        });
+        var n = pts.length - 1;
+        if (n < 1) {
+          chartWrap.appendChild(h('div.empty', '暂无已结算轮次，等待首轮结算后生成走势图'));
+          return;
+        }
+        var minY = 0, maxY = 0;
+        pts.forEach(function (p) { if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y; });
+        var rawSpan = Math.max(4, maxY - minY);
+        var yPad = Math.max(1, Math.ceil(rawSpan * 0.16));
+        var yLo = minY - yPad, yHi = maxY + yPad;
+        var W = 920, H = 260, pL = 42, pR = 24, pT = 22, pB = 28;
+        var pw = W - pL - pR, ph = H - pT - pB;
+        function xOf(i) { return pL + (i / n) * pw; }
+        function yOf(v) { return pT + (1 - (v - yLo) / (yHi - yLo)) * ph; }
+
+        var svg = svgEl('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': '当日累计净涨跌走势图' });
+        // 水平网格与 Y 轴刻度
+        var step = Math.max(1, Math.ceil((yHi - yLo) / 5));
+        if (step > 2 && step % 2 === 1) step++;
+        var firstTick = Math.ceil(yLo / step) * step;
+        var seenZero = false;
+        for (var tv = firstTick; tv <= yHi; tv += step) {
+          var ty = yOf(tv);
+          svg.appendChild(svgEl('line', { class: tv === 0 ? 'rm-zero' : 'grid', x1: pL, y1: ty.toFixed(1), x2: W - pR, y2: ty.toFixed(1) }));
+          svg.appendChild(svgEl('text', { class: 'tick', x: pL - 7, y: (ty + 3.5).toFixed(1), 'text-anchor': 'end' }, tv > 0 ? '+' + tv : String(tv)));
+          if (tv === 0) seenZero = true;
+        }
+        if (!seenZero) {
+          var zy = yOf(0);
+          svg.appendChild(svgEl('line', { class: 'rm-zero', x1: pL, y1: zy.toFixed(1), x2: W - pR, y2: zy.toFixed(1) }));
+          svg.appendChild(svgEl('text', { class: 'tick', x: pL - 7, y: (zy + 3.5).toFixed(1), 'text-anchor': 'end' }, '0'));
+        }
+        // X 轴时间刻度
+        var tickCount = Math.min(n, 7);
+        var lastTx = -999;
+        for (var ti = 0; ti <= tickCount; ti++) {
+          var pi = ti === 0 ? 1 : Math.min(n, Math.round((ti / tickCount) * n));
+          var px = xOf(pi);
+          if (px - lastTx < 64 && ti < tickCount) continue;
+          lastTx = px;
+          svg.appendChild(svgEl('text', { class: 'tick', x: px.toFixed(1), y: H - 8, 'text-anchor': ti === tickCount ? 'end' : (ti === 0 ? 'start' : 'middle') }, fmt.time(pts[pi].r.start_ts)));
+        }
+        // 基线或分色折线
+        if (stMode === '0') {
+          for (var i = 1; i <= n; i++) {
+            var cls = pts[i].st === 'up' ? 'rm-seg-plain-up' : pts[i].st === 'down' ? 'rm-seg-plain-dn' : 'rm-base';
+            svg.appendChild(svgEl('line', {
+              class: cls,
+              x1: xOf(i - 1).toFixed(1), y1: yOf(pts[i - 1].y).toFixed(1),
+              x2: xOf(i).toFixed(1), y2: yOf(pts[i].y).toFixed(1)
+            }));
+          }
+        } else {
+          var baseStr = pts.map(function (p) { return xOf(p.idx).toFixed(1) + ',' + yOf(p.y).toFixed(1); }).join(' ');
+          svg.appendChild(svgEl('polyline', { class: 'rm-base', points: baseStr }));
+          // 高亮标出的连续段(与当前锁定段)
+          var bySlugIdx = Object.create(null);
+          for (var bi = 1; bi <= n; bi++) bySlugIdx[pts[bi].r.slug] = bi;
+          var lastLblX = -999;
+          allRuns.forEach(function (run) {
+            var marked = isRunMarked(run);
+            var locked = selectedRunId && run.id === selectedRunId;
+            if (!marked && !locked) return;
+            var sIdx = bySlugIdx[run.rounds[0].slug];
+            var eIdx = bySlugIdx[run.rounds[run.rounds.length - 1].slug];
+            if (!sIdx || !eIdx) return;
+            var segPts = [];
+            for (var k = sIdx - 1; k <= eIdx; k++) segPts.push(xOf(k).toFixed(1) + ',' + yOf(pts[k].y).toFixed(1));
+            svg.appendChild(svgEl('polyline', {
+              class: run.side === 'Up' ? 'rm-seg-up' : 'rm-seg-dn',
+              points: segPts.join(' '),
+              opacity: (selectedRunId && !locked) ? '0.28' : '1'
+            }));
+            var ex = xOf(eIdx), ey = yOf(pts[eIdx].y);
+            svg.appendChild(svgEl('circle', {
+              class: 'rm-dot ' + (run.side === 'Up' ? 'up' : 'dn'),
+              cx: ex.toFixed(1), cy: ey.toFixed(1), r: locked ? '4.5' : '3',
+              opacity: (selectedRunId && !locked) ? '0.3' : '1'
+            }));
+            if (ex - lastLblX >= 22 || locked) {
+              lastLblX = ex;
+              var ly = run.side === 'Up' ? Math.max(pT + 9, ey - 7) : Math.min(pT + ph - 3, ey + 13);
+              svg.appendChild(svgEl('text', {
+                class: 'rm-tag ' + (run.side === 'Up' ? 'up' : 'dn'),
+                x: ex.toFixed(1), y: ly.toFixed(1), 'text-anchor': 'middle',
+                opacity: (selectedRunId && !locked) ? '0.3' : '1'
+              }, (run.side === 'Up' ? '+' : '-') + run.len));
+            }
+          });
+        }
+        // 交互辅助线与点击进入单轮
+        var guide = svgEl('line', { class: 'guide', x1: pL, y1: pT, x2: pL, y2: pT + ph, visibility: 'hidden' });
+        var gdot = svgEl('circle', { class: 'rm-dot up', cx: pL, cy: yOf(0), r: '4.5', visibility: 'hidden' });
+        var activePt = null;
+        var hit = svgEl('rect', { class: 'hit click', x: pL, y: pT, width: pw, height: ph });
+        hit.addEventListener('pointermove', function (e) {
+          var rect = svg.getBoundingClientRect();
+          if (!rect.width) return;
+          var sx = (e.clientX - rect.left) * (W / rect.width);
+          var idx = Math.max(1, Math.min(n, Math.round(((sx - pL) / pw) * n)));
+          var pt = pts[idx];
+          activePt = pt;
+          var gx = xOf(idx).toFixed(1), gy = yOf(pt.y).toFixed(1);
+          guide.setAttribute('x1', gx); guide.setAttribute('x2', gx);
+          guide.setAttribute('visibility', 'visible');
+          gdot.setAttribute('cx', gx); gdot.setAttribute('cy', gy);
+          gdot.setAttribute('class', 'rm-dot ' + (pt.st === 'up' ? 'up' : pt.st === 'down' ? 'dn' : 'tie'));
+          gdot.setAttribute('visibility', 'visible');
+          var netStr = '累计净涨跌 ' + (pt.y > 0 ? '+' + pt.y : String(pt.y)) + ' (Up ' + pt.up + ' / Down ' + pt.dn + ')';
+          showTip(e, pt.r, netStr);
+        });
+        hit.addEventListener('pointerleave', function () {
+          guide.setAttribute('visibility', 'hidden');
+          gdot.setAttribute('visibility', 'hidden');
+          activePt = null;
+          hideTip();
+        });
+        hit.addEventListener('click', function () {
+          if (activePt && activePt.r) {
+            hideTip();
+            PB.go('round', activePt.r.slug);
+          }
+        });
+        svg.appendChild(guide);
+        svg.appendChild(gdot);
+        svg.appendChild(hit);
+        chartWrap.appendChild(svg);
       }
 
       // ---------- KPI 概览卡片 ----------
@@ -1886,7 +2114,7 @@
               onclick: function () { selectRun(longestDnRun.id); }
             }, '▼' + longestDnRun.len + '连(' + fmt.time(longestDnRun.start_ts) + ')'));
           }
-          if (streak3Runs.length) streakSubNodes.push(' · ≥3连 ' + streak3Runs.length + ' 次');
+          if (streak4Count) streakSubNodes.push(' · ≥4连 ' + streak4Count + ' 段');
         } else {
           streakSubNodes.push('等待首轮结算');
         }
@@ -1909,121 +2137,116 @@
           ui.stat('最活跃轮次', hotVal, hotSub)));
       }
 
-      // ---------- 全天轮次分布卡片(连涨跌脉络条 + 按小时分组融合矩阵 / 大周期卡片) ----------
-      function mkMsSeg() {
-        var opts = [['0', '全部'], ['3', '≥3 连 (' + streak3Runs.length + ')']];
-        if (streak5Runs.length) opts.push(['5', '≥5 长连 (' + streak5Runs.length + ')']);
-        return ui.seg(opts, String(minStreak), function (v) { setMinStreak(+v); });
+      // ---------- 轮次地图 / 走势图卡片 ----------
+      function mkViewSeg() {
+        return ui.seg([['chart', '走势图'], ['map', '地图']], mapView, function (v) { setMapView(v); });
       }
-      function refreshMsSeg() {
-        if (!msSeg) return;
-        var n = mkMsSeg();
-        msSeg.replaceWith(n);
-        msSeg = n;
+      function mkStSeg() {
+        return ui.seg([['0', '不标'], ['max', '最长'], ['4', '≥4'], ['5', '≥5'], ['6', '≥6']], stMode, function (v) { setStMode(v); });
       }
 
       if (rounds.length) {
-        var legend = h('div.strip-legend',
-          h('span.legend-item', h('i.swatch.up-soft'), 'Up 单轮'),
-          h('span.legend-item', h('i.swatch.up'), 'Up 连涨(≥3)'),
-          h('span.legend-item', h('i.swatch.down-soft'), 'Down 单轮'),
-          h('span.legend-item', h('i.swatch.down'), 'Down 连跌(≥3)'),
-          streak5Runs.length ? h('span.legend-item', h('i.swatch.s5'), '≥5 长连') : null,
-          d.ties ? h('span.legend-item', h('i.swatch.tie'), '平') : null,
-          h('span.legend-item', h('i.swatch.live'), '进行中'),
-          h('span.legend-item', h('i.swatch.wait'), '等结算'),
-          h('span.legend-item', h('i.swatch.future'), '未开盘'));
-
-        var distBody = [];
-        if (streak3Runs.length) {
-          msSeg = mkMsSeg();
-          var spList = streak3Runs.map(function (run) {
-            var isCur = latestRun && run.id === latestRun.id;
-            var btn = h('button.sp.' + (run.side === 'Up' ? 'up' : 'down') + (run.len >= 5 ? '.s5' : ''), {
-              type: 'button',
-              title: (run.side === 'Up' ? '连涨 ' : '连跌 ') + run.len + ' 轮 (' + fmt.time(run.start_ts) + '–' + fmt.time(run.end_ts) + ')，点击锁定并筛选下方明细',
-              onpointerenter: function (e) { if (e.pointerType !== 'touch') { hoveredRunId = run.id; syncRunHighlight(); } },
-              onpointerleave: function () { hoveredRunId = 0; syncRunHighlight(); },
-              onclick: function () { selectRun(run.id); }
-            },
-              isCur ? h('i.sp-now', { title: '当前最新连续段' }) : null,
-              (run.side === 'Up' ? '▲ ' : '▼ ') + run.len + '连',
-              h('small', fmt.time(run.start_ts)));
-            spByRun[run.id] = btn;
-            return btn;
-          });
-          distBody.push(h('div.streak-bar', msSeg, h('div.streak-chips', spList)));
+        var cardCtrl = null;
+        if (rounds.length > 1) {
+          viewSeg = mkViewSeg();
+          stSeg = mkStSeg();
+          cardCtrl = h('div.rmap-ctrl', viewSeg, h('span.rmap-stgrp', h('span.rmap-lbl', '标出连续'), stSeg));
         }
 
         if (isSubHourly) {
-          distBody.push(h('div.hr-hint', '单轮震荡浅底展示，≥3 连涨/连跌自动融合成高饱和长条（≥5 长连带金边）。悬停可串联整段连涨跌，点小时标题筛选该时段，点色块进单轮。'));
-          var colCount = maxPerHour <= 4 ? 4 : 6;
-          var colCls = colCount === 4 ? 'c4' : 'c6';
-          gridEl = h('div.hr-grid', hrGroups.map(function (g) {
-            var tallyNodes = [];
-            if (g.up) tallyNodes.push(h('span.u', g.up + '↑'));
-            if (g.down) tallyNodes.push(h('span.d', g.down + '↓'));
-            if (g.tie) tallyNodes.push(h('span.t', g.tie + '平'));
-            if (!tallyNodes.length) {
-              tallyNodes.push(h('span.m', g.live ? '进行中' : g.wait ? '等结算' : '未开盘'));
-            }
-            var headBtn = h('button.hr-head', {
+          var hdrNodes = [h('span')];
+          for (var c = 0; c < numCols; c++) {
+            hdrNodes.push(h('span.rmap-col', ':' + PB.pad(c * stepMin)));
+          }
+          hdrNodes.push(h('span.rmap-sumhdr', '涨 · 跌'));
+          var mapRows = [h('div.rmap-hdr', hdrNodes)];
+
+          hrGroups.forEach(function (g) {
+            var hrBtn = h('button.rmap-hr', {
               type: 'button',
-              title: '点击筛选 ' + g.key + ':00–' + g.key + ':59 时段(再点一次取消)',
+              title: '点击筛选 ' + g.key + ':00–' + g.key + ':59 时段(再点取消)',
               onclick: function () { toggleHour(g.key); }
-            },
-              h('span.hr-time', g.key + ':00', g.live ? h('i.hr-live-dot', { title: '当前有轮次正在进行' }) : null),
-              h('span.hr-tally', tallyNodes));
-            var cells = h('div.hr-cells.' + colCls, g.items.map(function (r, idx) {
+            }, g.key);
+            var slotNodes = [];
+            for (var s = 0; s < numCols; s++) {
+              var r = g.slots[s];
+              if (!r) {
+                slotNodes.push(h('span.rmap-empty'));
+                continue;
+              }
               var st = roundState(r);
               var si = streakOf[r.slug];
-              var extraCls = '';
-              if (st === 'up' || st === 'down') {
-                var sl = si ? si.len : 1;
-                extraCls += sl <= 1 ? '.s1' : sl === 2 ? '.s2' : sl >= 5 ? '.s3.s5' : '.s3';
-                if (si && sl >= 2) {
-                  var prevR = (idx % colCount > 0) ? g.items[idx - 1] : null;
-                  var nextR = (idx % colCount < colCount - 1 && idx + 1 < g.items.length) ? g.items[idx + 1] : null;
-                  if (prevR && streakOf[prevR.slug] && streakOf[prevR.slug].runId === si.runId) extraCls += '.join-l';
-                  if (nextR && streakOf[nextR.slug] && streakOf[nextR.slug].runId === si.runId) extraCls += '.join-r';
-                }
+              var child = null, badgeEl = null;
+              if (st === 'live') {
+                var pct = Math.min(100, Math.max(8, Math.round((now - r.start_ts) * 100 / Math.max(1, r.end_ts - r.start_ts))));
+                child = h('i.rmap-prog', { style: { width: pct + '%' } });
+              } else if ((st === 'up' || st === 'down') && si && si.pos === 1) {
+                badgeEl = h('span.rmap-n', { hidden: true }, String(si.len));
+                child = badgeEl;
               }
-              var mi = PB.pad(PB.zoned(r.start_ts).mi);
-              var a = bindTip(h('a.hr-cell.' + st + extraCls, {
+              var a = bindTip(h('a.rmap-cell.' + st, {
                 href: PB.link('round', r.slug),
                 'aria-label': roundRangeText(r) + ' ' + stateText(r) + (si && si.len >= 2 ? ' ' + si.len + '连' : '')
-              }, mi), r);
-              itemRefs.push({ el: a, r: r, runId: si ? si.runId : 0, len: si ? si.len : 0 });
-              return a;
-            }));
-            var blk = h('div.hr-block' + (g.started === 0 ? '.all-future' : '') + (g.live ? '.has-live' : ''), headBtn, cells);
-            (blockByHour[g.key] = blockByHour[g.key] || []).push(blk);
-            return blk;
-          }));
-          distBody.push(gridEl);
+              }, child), r);
+              itemRefs.push({ el: a, r: r, si: si, badge: badgeEl });
+              slotNodes.push(a);
+            }
+            var sumNodes = [];
+            if (g.up > 0 || g.down > 0) {
+              sumNodes.push(h('span.rmap-sv', h('i.rmap-dot.up'), String(g.up)));
+              sumNodes.push(h('span.rmap-sv', h('i.rmap-dot.dn'), String(g.down)));
+            } else if (g.tie > 0) {
+              sumNodes.push(h('span.rmap-sv', h('i.rmap-dot.tie'), String(g.tie)));
+              sumNodes.push(h('span.rmap-sv'));
+            }
+            var rowEl = h('div.rmap-row', hrBtn, slotNodes, h('div.rmap-sum', sumNodes));
+            (rowByHour[g.key] = rowByHour[g.key] || []).push(rowEl);
+            mapRows.push(rowEl);
+          });
+
+          gridEl = h('div.rmap', mapRows);
+          gridEl.style.setProperty('--rm-cols', String(numCols));
+          mapWrap = gridEl;
         } else {
-          distBody.push(h('div.hr-hint', '点任意轮次卡片进入单轮复盘，≥3 连涨/连跌自动加深标出，悬停查看成交额与连涨跌段。'));
           var pillsCls = rounds.length <= 8 ? '.few' : '';
           gridEl = h('div.round-pills' + pillsCls, rounds.map(function (r) {
             var st = roundState(r);
             var si = streakOf[r.slug];
-            var pillExtra = (si && si.len >= 3) ? (si.len >= 5 ? '.s3.s5' : '.s3') : '';
+            var badgeEl = ((st === 'up' || st === 'down') && si && si.pos === 1)
+              ? h('span.rmap-n', { hidden: true }, String(si.len))
+              : null;
             var span = r.end_ts - r.start_ts;
             var tLabel = span > 3600 ? fmt.range(r.start_ts, r.end_ts) : fmt.time(r.start_ts);
             var metaParts = [];
             if (r.volume > 0) metaParts.push('额 ' + fmt.compact(r.volume));
             if (r.fetched) metaParts.push(fmt.int(r.traders) + ' 人');
-            var a = bindTip(h('a.rpill.' + st + pillExtra, { href: PB.link('round', r.slug) },
-              h('div.rpill-top', h('span.rpill-time', tLabel), stateTag(r)),
-              h('div.rpill-meta',
-                h('span', metaParts.length ? metaParts.join(' · ') : (st === 'future' ? '未开盘' : '暂无成交')),
-                si && si.len >= 3 ? h('span.st-badge.' + (si.side === 'Up' ? 'up' : 'down') + (si.len >= 5 ? '.s5' : ''), si.pos + '/' + si.len + '连') : null)), r);
-            itemRefs.push({ el: a, r: r, runId: si ? si.runId : 0, len: si ? si.len : 0 });
+            var a = bindTip(h('a.rpill.' + st, { href: PB.link('round', r.slug) },
+              h('div.rpill-top', h('span.rpill-time', badgeEl, tLabel), stateTag(r)),
+              h('div.rpill-meta', h('span', metaParts.length ? metaParts.join(' · ') : (st === 'future' ? '未开盘' : '暂无成交')))), r);
+            itemRefs.push({ el: a, r: r, si: si, badge: badgeEl });
             return a;
           }));
-          distBody.push(gridEl);
+          mapWrap = gridEl;
         }
-        el.appendChild(ui.card('全天轮次分布', distBody, legend));
+
+        chartWrap = h('div.rmap-chart', { hidden: mapView !== 'chart' });
+        mapWrap.hidden = mapView !== 'map';
+
+        rmapNoteEl = h('div.rmap-note');
+        rmapHintEl = h('span.rmap-hint');
+        var legItems = [
+          h('span.rmap-li', h('i.rmap-sw.up'), 'Up 赢 ' + d.up),
+          h('span.rmap-li', h('i.rmap-sw.dn'), 'Down 赢 ' + d.down),
+          h('span.rmap-li', h('i.rmap-sw.tie'), '平局 ' + (d.ties || 0)),
+          h('span.rmap-li', h('i.rmap-sw.live'), '正在进行')
+        ];
+        if (waitCount > 0) legItems.push(h('span.rmap-li', h('i.rmap-sw.wait'), '等结算 ' + waitCount));
+        var foot = h('div.rmap-foot',
+          rounds.length > 1 ? rmapNoteEl : null,
+          h('div.rmap-bar', h('div.rmap-leg', legItems), rmapHintEl));
+
+        el.appendChild(ui.card('轮次地图', [mapWrap, chartWrap, foot], cardCtrl));
+        syncMarks();
       }
 
       // ---------- 轮次明细表卡片 ----------
@@ -2043,8 +2266,8 @@
         } },
         { label: '结果', key: 'w', cell: function (r) {
           var si = streakOf[r.slug];
-          if (si && si.len >= 3) {
-            return h('span.nw', stateTag(r), h('button.st-badge.' + (si.side === 'Up' ? 'up' : 'down') + (si.len >= 5 ? '.s5' : ''), {
+          if (si && isRunMarked(si.run)) {
+            return h('span.nw', stateTag(r), h('button.st-badge.' + (si.side === 'Up' ? 'up' : 'down'), {
               type: 'button',
               title: (si.side === 'Up' ? '连涨 ' : '连跌 ') + si.len + ' 轮 (第 ' + si.pos + '/' + si.len + ' 轮, ' + fmt.time(si.run.start_ts) + '–' + fmt.time(si.run.end_ts) + ')，点击筛选此次连涨跌',
               onclick: function (e) { e.stopPropagation(); selectRun(si.runId); }
@@ -2128,13 +2351,11 @@
           resFilter = '';
           hourFilter = '';
           searchQ = '';
-          minStreak = 0;
           selectedRunId = 0;
           searchInput.value = '';
           if (hourSel) hourSel.value = '';
-          PB.setParams({ rf: '', h: '', q: '', ms: '' });
+          PB.setParams({ rf: '', h: '', q: '' });
           refreshResSeg();
-          refreshMsSeg();
           syncVisualFilter();
           drawTable();
         }
@@ -2182,7 +2403,7 @@
         }).slice().reverse();
         lastFiltered = list;
         csvBtn.disabled = !list.length;
-        var hasFilter = !!(resFilter || hourFilter || searchQ || minStreak || selectedRunId);
+        var hasFilter = !!(resFilter || hourFilter || searchQ || selectedRunId);
         resetBtn.hidden = !hasFilter;
         filterStat.textContent = hasFilter
           ? '筛出 ' + list.length + ' / ' + base.length + ' 轮'
@@ -2202,12 +2423,6 @@
             title: '点击清除该连涨跌筛选',
             onclick: function () { selectRun(selectedRunId); }
           }, (selR.side === 'Up' ? '▲ 连涨 ' : '▼ 连跌 ') + selR.len + ' 轮 (' + fmt.time(selR.start_ts) + '–' + fmt.time(selR.end_ts) + ') ✕'));
-        } else if (minStreak > 0) {
-          chipSlot.appendChild(h('button.fchip', {
-            type: 'button',
-            title: '点击清除连涨跌筛选',
-            onclick: function () { setMinStreak(0); }
-          }, '仅看 ≥' + minStreak + ' 连 ✕'));
         }
         var dayListed = !!(d.progress && d.progress.days && d.progress.days[0] && d.progress.days[0].listed);
         var isNonCrypto = !!(mkInfo && mkInfo.kind && mkInfo.kind !== '加密货币');
@@ -2224,10 +2439,8 @@
           rowClick: function (r) { PB.go('round', r.slug); },
           rowClass: function (r) {
             var st = roundState(r);
-            var si = streakOf[r.slug];
-            var s5 = si && si.len >= 5 ? '.row-s5' : '';
-            if (st === 'up') return '.row-up' + s5;
-            if (st === 'down') return '.row-down' + s5;
+            if (st === 'up') return '.row-up';
+            if (st === 'down') return '.row-down';
             if (st === 'tie') return '.row-tie';
             if (st === 'live') return '.row-live';
             if (st === 'wait') return '.row-wait';
