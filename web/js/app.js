@@ -100,14 +100,14 @@
       try { arg = decodeURIComponent(parts[1]); } catch (e) { arg = ''; }
     }
     var view = parts[0] && Object.prototype.hasOwnProperty.call(PB.views, parts[0]) ? parts[0] : 'board';
-    var out = { view: view, arg: arg, params: {}, end: null, days: 1, market: null };
+    var out = { view: view, arg: arg, params: {}, end: null, days: 1, market: null, badMarket: '' };
     query.split('&').forEach(function (pair) {
       if (!pair) return;
       var kv = pair.split('='), k = kv[0], v = '';
       try { v = decodeURIComponent((kv.slice(1).join('=') || '').replace(/\+/g, ' ')); } catch (e) { return; }
       if (k === 'end') { if (PB.dates.valid(v)) out.end = v; }
       else if (k === 'days') { if (SPANS.indexOf(+v) >= 0) out.days = +v; }
-      else if (k === 'market') { if (PB.hasMarket(v)) out.market = v; }
+      else if (k === 'market') { if (PB.hasMarket(v)) out.market = v; else if (v) out.badMarket = v; }
       else if (/^[a-z]{1,8}$/.test(k) && v.length <= 100) out.params[k] = v;
     });
     return out;
@@ -482,9 +482,13 @@
       PB.go(targetView, navTargetArg(targetView));
       return;
     }
-    if (route.view === 'round' && PB.roundNav) {
-      if (e.key === 'ArrowLeft' && PB.roundNav.prev) { e.preventDefault(); PB.go('round', PB.roundNav.prev); return; }
-      if (e.key === 'ArrowRight' && PB.roundNav.next) { e.preventDefault(); PB.go('round', PB.roundNav.next); return; }
+    if (route.view === 'round') {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        var targetSlug = PB.roundNav && (e.key === 'ArrowLeft' ? PB.roundNav.prev : PB.roundNav.next);
+        if (targetSlug) PB.go('round', targetSlug, route.params.a ? { a: route.params.a } : {});
+        return;
+      }
     }
     var end = span.end || PB.meta.today;
     if (e.key === 'ArrowLeft') PB.setSpan(PB.dates.add(end, -1), span.days);
@@ -518,6 +522,7 @@
       var hasRoute = /^#\/?[a-z]/.test(window.location.hash || '');
       var stored = PB.store.get('market', '');
       market = parsed.market || (hasRoute || !PB.hasMarket(stored) ? meta.markets[0].key : stored);
+      if (parsed.badMarket) PB.toast('未找到市场 "' + parsed.badMarket + '"，已切换到 ' + (PB.ui && PB.ui.marketLabel ? PB.ui.marketLabel(market) : market), true);
       PB.store.set('market', market);
       route = { view: parsed.view, arg: parsed.arg, params: parsed.params };
       span = { end: parsed.end && parsed.end < meta.today ? parsed.end : null, days: parsed.days };
@@ -535,6 +540,10 @@
         route = { view: p.view, arg: p.arg, params: p.params };
         span = { end: p.end && p.end < PB.meta.today ? p.end : null, days: p.days };
         if (p.market) market = p.market; else market = PB.meta.markets[0].key;
+        if (p.badMarket) {
+          PB.toast('未找到市场 "' + p.badMarket + '"，已切换到 ' + (PB.ui && PB.ui.marketLabel ? PB.ui.marketLabel(market) : market), true);
+          writeHash(true);
+        }
         PB.store.set('market', market);
         var nextHash = hashFor(route.view, route.arg, route.params);
         var targetY = scrollMemo[nextHash] != null ? scrollMemo[nextHash] : (scrollMemo[window.location.hash] || 0);

@@ -384,7 +384,10 @@
           round ? h('a.button', { href: PB.link('round', round.slug) }, '这一轮') : null,
           round ? h('a.button', { href: PB.link('versus', d.wallet, { end: round.day, days: 1 }) }, '它这一天的全部对手方') : null)));
       if (!round) el.appendChild(ui.progress(d.progress, ui.marketLabel(d.market)));
-      if (d.missing) el.appendChild(h('div.progress.busy', h('span', '还有 ' + d.missing + ' 轮的逐笔成交没存下来(老版本的缓存, 或者存的数据坏了), 后台正在补拉; 下面先按已有的 ' + d.rounds + ' 轮算, 补完会自己更新')));
+      if (d.missing) {
+        var isOff = !!(PB.meta && PB.meta.offline);
+        el.appendChild(h('div.progress' + (isOff ? '' : '.busy'), h('span', '还有 ' + d.missing + ' 轮的逐笔成交没存下来(老版本的缓存, 或者存的数据坏了), ' + (isOff ? '离线模式不自动补拉; 下面先按已有的 ' + d.rounds + ' 轮算' : '后台正在补拉; 下面先按已有的 ' + d.rounds + ' 轮算, 补完会自己更新'))));
+      }
       if (!d.rounds && !d.missing) { el.appendChild(ui.empty('这个地址在所选日期、这个市场没有统计到的成交')); return; }
       var flatCp = s.cps - s.win - s.lose;
       el.appendChild(h('div.stats',

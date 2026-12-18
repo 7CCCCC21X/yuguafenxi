@@ -421,11 +421,11 @@ svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
   .stats { grid-template-columns: repeat(2, 1fr); }
   .stats .stat:last-child:nth-child(odd) { grid-column: span 2; }
   .skel-grid { grid-template-columns: repeat(2, 1fr); }
-  /* 手机: 顶栏不钉住(省出一屏空间), 导航单行平滑横滑并给右缘淡出提示, 名次写进地址格 */
+  /* 手机: 顶栏不钉住(省出一屏空间), 导航紧凑单行适配 390px 且保留超窄屏横滑, 名次写进地址格 */
   header#top { position: static; }
-  .nav { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; padding: 0 22px 0 8px; -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 22px), transparent 100%); mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 22px), transparent 100%); }
+  .nav { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; padding: 0 6px; gap: 0; }
   .nav::-webkit-scrollbar { display: none; }
-  .nav a { padding: 9px 10px; flex-shrink: 0; }
+  .nav a { padding: 9px 6px; font-size: 12.5px; flex-shrink: 0; }
   .wname { max-width: 8em; }
   .tbl .wname { max-width: 6.5em; }
   .waddr.sub { font-size: 11px; }

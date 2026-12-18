@@ -1725,23 +1725,27 @@ fn parse_round_start(slug: &str, m: &Market) -> Option<i64> {
 
 /// 单轮页的"上一轮 / 下一轮"。按时间戳命名的默认是挨着的那个时段; 那个时段缓存里没有、
 /// 而那一天已经列过轮次(说明 Polymarket 上没有: 股票、股指收盘了, 夏令时切换 4 小时 / 日涨跌差一小时),
-/// 就用缓存里挨着的那一轮。按日期命名的(日涨跌, 跳过周末、节假日)只能用缓存里挨着的, 没有就是 None
-fn round_neighbors(st: &Store, clock: &Clock, m: &Market, row: &crate::store::RoundRow) -> crate::store::Result<(Option<String>, Option<String>)> {
+/// 就用缓存里挨着的那一轮。离线模式只返回缓存里有的; 在线模式也不会为太靠后的未来轮次凭空拼链接(避免点下一轮进 404)。
+/// 按日期命名的(日涨跌, 跳过周末、节假日)只能用缓存里挨着的, 没有就是 None
+fn round_neighbors(st: &Store, clock: &Clock, m: &Market, row: &crate::store::RoundRow, offline: bool) -> crate::store::Result<(Option<String>, Option<String>)> {
     let near = if m.dated() { markets::DATED_SPAN } else { 5 * 86_400 };
     let now = Clock::now();
+    let max_probe = now + m.secs.max(3600);
     let mut out = [None, None];
     for (i, later) in [false, true].into_iter().enumerate() {
         let cached = st.neighbor(m.key, row.start_ts, later, near)?;
-        out[i] = if m.dated() {
+        out[i] = if m.dated() || offline {
             cached
         } else {
             let slot = if later { row.end_ts } else { row.start_ts - m.secs };
             let slug = format!("{}-{slot}", m.key);
             if st.round(&slug)?.is_some() {
                 Some(slug)
+            } else if later && slot > now {
+                // 还没开盘的下一轮只在紧邻当前时间且为加密货币时允许现查 Gamma, 避免一路往后翻进未创建的未来轮次 404
+                cached.or_else(|| (slot <= max_probe && m.kind == "加密货币").then_some(slug))
             } else if st.day_status(m.key, &clock.day_of(slot), now)?.listed_at > 0 {
-                // 加密货币全天都开: 还没开盘的下一轮可能是列过之后才挂出来的, 照样去问
-                cached.or_else(|| (later && slot > now && m.kind == "加密货币").then_some(slug))
+                cached
             } else {
                 Some(slug)
             }
@@ -1883,6 +1887,8 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                     let st2 = store(state)?;
                     if let Some(r) = st2.round(&slug).map_err(dbe)? {
                         r
+                    } else if engine.offline {
+                        return Err((404, "离线模式，缓存里没有这一轮".to_string()));
                     } else {
                         drop(st2);
                         let found = engine.client.round_by_slug(&slug).map_err(|e| ise_log("问 Gamma 轮次失败", e))?;
@@ -1908,6 +1914,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             let saved = if row.fetched { st.tape(&row.slug).map_err(dbe)? } else { None };
             let fills = match saved.as_deref().and_then(|b| crate::tape::decode(b, row.start_ts)) {
                 Some(t) => Arc::new(t.to_fills(&row.slug, &row.condition_id)),
+                None if engine.offline => Arc::new(Vec::new()),
                 None => {
                     drop(st);
                     engine.round_fills(&row.condition_id, row.pay().is_some()).map_err(|e| ise_log("拉单轮成交失败", e))?
@@ -1915,7 +1922,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             };
             let st = store(state)?;
             let mut v = report::round_detail(&st, &row, &fills).map_err(|e| ise_log("算单轮明细失败", e))?;
-            let (prev, next) = round_neighbors(&st, &engine.clock, mk, &row).map_err(dbe)?;
+            let (prev, next) = round_neighbors(&st, &engine.clock, mk, &row, engine.offline).map_err(dbe)?;
             v["prev"] = json!(prev);
             v["next"] = json!(next);
             drop(st);
@@ -2664,5 +2671,43 @@ mod tests {
             let _ = tx_stop.send(());
             srv.await.unwrap();
         });
+    }
+
+    #[test]
+    fn round_neighbors_respects_offline_and_future_bound() {
+        let dir = std::env::temp_dir().join(format!("poly-nb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock = Clock::new("Asia/Shanghai").unwrap();
+        let st = Store::open(&dir.join("nb.sqlite3"), &clock).unwrap();
+        let m = markets::find("btc-updown-1d").unwrap();
+        let now = Clock::now();
+        let base = (now / 3600) * 3600 + 86_400; // tomorrow (> now + 1h, next slot > now + 24h)
+        let r_fut = crate::api::Round {
+            slug: format!("btc-updown-1d-{base}"),
+            event_id: "ef".into(),
+            condition_id: "0xfut".into(),
+            title: "BTC 1d future".into(),
+            start_ts: base,
+            end_ts: base + 86_400,
+            pay: None,
+            closed: false,
+            fee_rate: 0.01,
+            fee_exp: 1.0,
+            volume: 0.0,
+            token_up: "1".into(),
+            token_down: "2".into(),
+        };
+        st.upsert_rounds(m.key, &[r_fut], &clock).unwrap();
+        let row = st.round(&format!("btc-updown-1d-{base}")).unwrap().unwrap();
+        // 离线模式只返回缓存里存在的邻居
+        let (p_off, n_off) = round_neighbors(&st, &clock, m, &row, true).unwrap();
+        assert_eq!(p_off, None);
+        assert_eq!(n_off, None);
+        // 在线模式也不为超过 max_probe 的未来轮次凭空拼 next slug(避免点下一轮 404)
+        let (p_on, n_on) = round_neighbors(&st, &clock, m, &row, false).unwrap();
+        assert!(p_on.is_some());
+        assert_eq!(n_on, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
