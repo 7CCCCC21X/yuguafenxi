@@ -1550,7 +1550,11 @@
       var started = [], future = [], liveRound = null, waitCount = 0;
       var totalVol = 0, totalTakerVol = 0, totalPreVol = 0, fetchedVolCount = 0;
       var maxVol = 0, hotRound = null;
-      var maxUp = 0, maxDn = 0, runType = '', runLen = 0, settledCount = 0;
+      var settledCount = 0;
+      // 按时间顺序计算每一轮所属的连续连涨/连跌段(遇到平/未结算/未开盘断开)
+      var allRuns = [], curRun = null;
+      var streakOf = Object.create(null);
+      var longestUpRun = null, longestDnRun = null;
       // 按小时分组(保序, 自动兼容夏令时重复小时)
       var hrGroups = [], hrByKey = Object.create(null), maxPerHour = 0;
       rounds.forEach(function (r) {
@@ -1561,9 +1565,16 @@
         if (st === 'wait') waitCount++;
         if (r.winner) settledCount++;
         if (r.winner === 'Up' || r.winner === 'Down') {
-          if (r.winner === runType) runLen++; else { runType = r.winner; runLen = 1; }
-          if (runType === 'Up' && runLen > maxUp) maxUp = runLen;
-          if (runType === 'Down' && runLen > maxDn) maxDn = runLen;
+          if (curRun && curRun.side === r.winner) {
+            curRun.rounds.push(r);
+            curRun.end_ts = r.end_ts;
+            curRun.len = curRun.rounds.length;
+          } else {
+            curRun = { id: allRuns.length + 1, side: r.winner, rounds: [r], start_ts: r.start_ts, end_ts: r.end_ts, len: 1 };
+            allRuns.push(curRun);
+          }
+        } else {
+          curRun = null;
         }
         var v = r.volume || 0;
         totalVol += v;
@@ -1590,6 +1601,20 @@
         if (lastG.items.length > maxPerHour) maxPerHour = lastG.items.length;
         hrByKey[hk] = (hrByKey[hk] || 0) + 1;
       });
+      var runById = Object.create(null);
+      var streak3Runs = [], streak5Runs = [];
+      var latestRun = allRuns.length ? allRuns[allRuns.length - 1] : null;
+      allRuns.forEach(function (run) {
+        runById[run.id] = run;
+        if (run.side === 'Up' && (!longestUpRun || run.len > longestUpRun.len)) longestUpRun = run;
+        if (run.side === 'Down' && (!longestDnRun || run.len > longestDnRun.len)) longestDnRun = run;
+        if (run.len >= 3) streak3Runs.push(run);
+        if (run.len >= 5) streak5Runs.push(run);
+        run.rounds.forEach(function (r, idx) {
+          streakOf[r.slug] = { runId: run.id, side: run.side, pos: idx + 1, len: run.len, run: run };
+        });
+      });
+
       var isSubHourly = maxPerHour > 1;
       var hourKeys = Object.keys(hrByKey).sort();
       var mkInfo = (PB.meta.markets || []).filter(function (x) { return x.key === ctx.market; })[0];
@@ -1599,12 +1624,27 @@
       var resFilter = ctx.params.rf || '';
       var hourFilter = ctx.params.h && hrByKey[ctx.params.h] ? ctx.params.h : '';
       var searchQ = ctx.params.q || '';
+      var rawMs = +(ctx.params.ms || 0);
+      var minStreak = (rawMs === 5 && streak5Runs.length) ? 5 : ((rawMs === 3 || rawMs === 5) && streak3Runs.length ? 3 : 0);
+      var selectedRunId = 0;
+      var hoveredRunId = 0;
 
       function matchesRes(r) {
         if (resFilter === 'up') return r.winner === 'Up';
         if (resFilter === 'down') return r.winner === 'Down';
         if (resFilter === 'tie') return r.winner === '平';
         if (resFilter === 'settled') return !!r.winner;
+        return true;
+      }
+      function matchesStreak(r) {
+        if (selectedRunId) {
+          var s = streakOf[r.slug];
+          return !!(s && s.runId === selectedRunId);
+        }
+        if (minStreak > 0) {
+          var s2 = streakOf[r.slug];
+          return !!(s2 && s2.len >= minStreak);
+        }
         return true;
       }
       function matchesSearch(r, qLow) {
@@ -1621,7 +1661,7 @@
         return false;
       }
 
-      // 悬停卡片(即时浮窗, 鼠标扫过色块零延迟查看详情)
+      // 悬停卡片(即时浮窗, 鼠标扫过色块零延迟查看详情与连涨跌位置)
       var hoverTip = h('div.charttip');
       document.body.appendChild(hoverTip);
       function hideTip() { hoverTip.style.display = 'none'; }
@@ -1636,6 +1676,12 @@
       function showTip(e, r) {
         hoverTip.innerHTML = '';
         hoverTip.appendChild(h('b', roundRangeText(r) + ' · ' + stateText(r)));
+        var si = streakOf[r.slug];
+        if (si && si.len >= 2) {
+          hoverTip.appendChild(h('div.' + (si.side === 'Up' ? 'ud-up' : 'ud-dn'),
+            (si.side === 'Up' ? '▲ ' : '▼ ') + si.len + ' 连' + (si.side === 'Up' ? '涨' : '跌') +
+            ' · 第 ' + si.pos + '/' + si.len + ' 轮 (' + fmt.time(si.run.start_ts) + '–' + fmt.time(si.run.end_ts) + ')'));
+        }
         var volParts = ['市场成交额 ' + fmt.money(r.volume, 0) + ' USDC'];
         if (r.fetched) volParts.push(fmt.int(r.traders) + ' 地址');
         hoverTip.appendChild(h('div', volParts.join(' · ')));
@@ -1659,9 +1705,18 @@
         if (hoverTip.parentNode) hoverTip.parentNode.removeChild(hoverTip);
       });
       function bindTip(node, r) {
-        node.addEventListener('pointerenter', function (e) { if (e.pointerType !== 'touch') showTip(e, r); });
+        var si = streakOf[r.slug];
+        node.addEventListener('pointerenter', function (e) {
+          if (e.pointerType !== 'touch') {
+            showTip(e, r);
+            if (si && si.len >= 2) { hoveredRunId = si.runId; syncRunHighlight(); }
+          }
+        });
         node.addEventListener('pointermove', function (e) { if (hoverTip.style.display === 'block') posTip(e); });
-        node.addEventListener('pointerleave', hideTip);
+        node.addEventListener('pointerleave', function () {
+          hideTip();
+          if (hoveredRunId) { hoveredRunId = 0; syncRunHighlight(); }
+        });
         node.addEventListener('click', hideTip);
         return node;
       }
@@ -1694,57 +1749,21 @@
         (jumpBtn || futBtn) ? h('div.headbtns', jumpBtn, futBtn) : null));
       el.appendChild(ui.progress(d.progress));
 
-      // ---------- KPI 概览卡片 ----------
-      if (rounds.length) {
-        var udTotal = d.up + d.down;
-        var udAll = udTotal + (d.ties || 0);
-        var udBar = udAll > 0 ? h('div.ud-bar',
-          d.up > 0 ? h('i.up', { style: { width: (d.up * 100 / udAll).toFixed(2) + '%' }, title: 'Up ' + d.up + ' 轮' }) : null,
-          d.ties > 0 ? h('i.tie', { style: { width: (d.ties * 100 / udAll).toFixed(2) + '%' }, title: '平 ' + d.ties + ' 轮' }) : null,
-          d.down > 0 ? h('i.down', { style: { width: (d.down * 100 / udAll).toFixed(2) + '%' }, title: 'Down ' + d.down + ' 轮' }) : null) : null;
-        var udVal = udTotal > 0
-          ? h('div', h('div.ud-val',
-              h('span.ud-up', '▲ ' + d.up),
-              h('span.muted', '/'),
-              h('span.ud-dn', '▼ ' + d.down),
-              h('small.muted', 'Up ' + fmt.pct(d.up, udTotal))), udBar)
-          : h('span.muted', '暂无已结算');
-        var udSub = [
-          '已结算 ' + settledCount + ' / ' + rounds.length + ' 轮',
-          d.ties ? '平 ' + d.ties + ' 轮' : null,
-          liveRound ? '进行中 1' : null,
-          waitCount ? '等结算 ' + waitCount : null
-        ].filter(Boolean).join(' · ');
-
-        var streakVal = runType
-          ? h('span.' + (runType === 'Up' ? 'ud-up' : 'ud-dn'), (runType === 'Up' ? '▲ 当前连涨 ' : '▼ 当前连跌 ') + runLen + ' 轮')
-          : h('span.muted', '暂无连涨/连跌');
-        var streakSub = (maxUp || maxDn)
-          ? '当天最长：连涨 ' + maxUp + ' 轮 · 连跌 ' + maxDn + ' 轮'
-          : '等待首轮结算';
-
-        var volSub = fetchedVolCount > 0
-          ? '吃单统计 ' + fmt.compact(totalTakerVol) + ' · 盘前 ' + fmt.compact(totalPreVol) + ' (' + ui.prePct(totalPreVol, totalTakerVol) + ')'
-          : '已开盘 ' + started.length + ' 轮 · 市场级成交额';
-
-        var hotVal = hotRound
-          ? h('a.hot-link', { href: PB.link('round', hotRound.slug) }, roundRangeText(hotRound), stateTag(hotRound))
-          : h('span.muted', '暂无');
-        var hotSub = hotRound
-          ? '成交额 ' + fmt.money(hotRound.volume, 0) + (hotRound.fetched ? ' · ' + fmt.int(hotRound.traders) + ' 地址' : '') + (hotRound.best ? ' · 最赚 ' + fmt.signed(hotRound.best.pnl) : '')
-          : '还没有已开盘的轮次';
-
-        el.appendChild(h('div.stats',
-          ui.stat('涨跌分布 (Up / Down)', udVal, udSub),
-          ui.stat('趋势与极值', streakVal, streakSub),
-          ui.stat('当日市场成交额', fmt.compact(totalVol) + ' USDC', volSub),
-          ui.stat('最活跃轮次', hotVal, hotSub)));
-      }
-
-      // ---------- 全天轮次分布卡片(按小时分组矩阵 / 大周期卡片) ----------
+      // ---------- 交互状态同步(连涨跌链高亮 / 选中某段 / 时段筛选) ----------
       var gridEl = null;
       var blockByHour = Object.create(null);
-      var itemRefs = [];   // [{el, r}] 用于同步结果筛选高亮
+      var itemRefs = [];   // [{el, r, runId, len}]
+      var spByRun = Object.create(null);
+      var msSeg = null;
+      var hourSel = null;
+      function syncRunHighlight() {
+        if (!gridEl) return;
+        var hlId = hoveredRunId || selectedRunId;
+        gridEl.classList.toggle('has-run-hl', !!hlId);
+        itemRefs.forEach(function (it) {
+          it.el.classList.toggle('run-hl', !!(hlId && it.runId === hlId));
+        });
+      }
       function syncVisualFilter() {
         if (gridEl && isSubHourly) {
           gridEl.classList.toggle('has-hour', !!hourFilter);
@@ -1752,11 +1771,50 @@
             blockByHour[hk].forEach(function (blk) { blk.classList.toggle('active', hourFilter === hk); });
           });
         }
-        itemRefs.forEach(function (it) {
-          it.el.classList.toggle('dim', !!(resFilter && !matchesRes(it.r)));
+        Object.keys(spByRun).forEach(function (id) {
+          var numId = +id;
+          var btn = spByRun[id];
+          var rObj = runById[numId];
+          btn.classList.toggle('active', selectedRunId === numId);
+          btn.hidden = !!(minStreak > 0 && rObj && rObj.len < minStreak);
         });
+        itemRefs.forEach(function (it) {
+          var dimByRes = !!(resFilter && !matchesRes(it.r));
+          var dimByMs = !!(!selectedRunId && minStreak > 0 && it.len < minStreak);
+          it.el.classList.toggle('dim', dimByRes || dimByMs);
+        });
+        syncRunHighlight();
+      }
+      function selectRun(runId) {
+        selectedRunId = selectedRunId === runId ? 0 : runId;
+        if (selectedRunId) {
+          hourFilter = '';
+          if (hourSel) hourSel.value = '';
+          minStreak = 0;
+          if (resFilter) {
+            var rObj = runById[selectedRunId];
+            if ((resFilter === 'up' && rObj && rObj.side !== 'Up') || (resFilter === 'down' && rObj && rObj.side !== 'Down') || resFilter === 'tie') {
+              resFilter = '';
+              PB.setParams({ rf: '' });
+              refreshResSeg();
+            }
+          }
+          PB.setParams({ h: '', ms: '' });
+          refreshMsSeg();
+        }
+        syncVisualFilter();
+        drawTable();
+      }
+      function setMinStreak(n) {
+        minStreak = n;
+        selectedRunId = 0;
+        PB.setParams({ ms: n ? String(n) : '' });
+        refreshMsSeg();
+        syncVisualFilter();
+        drawTable();
       }
       function applyHourSelection(hk) {
+        selectedRunId = 0;
         hourFilter = hk;
         var flippedFut = false;
         if (hourFilter && !showFut) {
@@ -1781,19 +1839,126 @@
         applyHourSelection(hourFilter === hk ? '' : hk);
       }
 
+      // ---------- KPI 概览卡片 ----------
+      if (rounds.length) {
+        var udTotal = d.up + d.down;
+        var udAll = udTotal + (d.ties || 0);
+        var udBar = udAll > 0 ? h('div.ud-bar',
+          d.up > 0 ? h('i.up', { style: { width: (d.up * 100 / udAll).toFixed(2) + '%' }, title: 'Up ' + d.up + ' 轮' }) : null,
+          d.ties > 0 ? h('i.tie', { style: { width: (d.ties * 100 / udAll).toFixed(2) + '%' }, title: '平 ' + d.ties + ' 轮' }) : null,
+          d.down > 0 ? h('i.down', { style: { width: (d.down * 100 / udAll).toFixed(2) + '%' }, title: 'Down ' + d.down + ' 轮' }) : null) : null;
+        var udVal = udTotal > 0
+          ? h('div', h('div.ud-val',
+              h('span.ud-up', '▲ ' + d.up),
+              h('span.muted', '/'),
+              h('span.ud-dn', '▼ ' + d.down),
+              h('small.muted', 'Up ' + fmt.pct(d.up, udTotal))), udBar)
+          : h('span.muted', '暂无已结算');
+        var udSub = [
+          '已结算 ' + settledCount + ' / ' + rounds.length + ' 轮',
+          d.ties ? '平 ' + d.ties + ' 轮' : null,
+          liveRound ? '进行中 1' : null,
+          waitCount ? '等结算 ' + waitCount : null
+        ].filter(Boolean).join(' · ');
+
+        var streakVal = latestRun
+          ? h('button.streak-jump.' + (latestRun.side === 'Up' ? 'up' : 'down'), {
+              type: 'button',
+              title: '点击高亮并定位到当前这段连' + (latestRun.side === 'Up' ? '涨' : '跌') + ' (' + fmt.time(latestRun.start_ts) + '–' + fmt.time(latestRun.end_ts) + ')',
+              onclick: function () { selectRun(latestRun.id); }
+            }, (latestRun.side === 'Up' ? '▲ 当前连涨 ' : '▼ 当前连跌 ') + latestRun.len + ' 轮')
+          : h('span.muted', '暂无连涨/连跌');
+        var streakSubNodes = [];
+        if (longestUpRun || longestDnRun) {
+          streakSubNodes.push('最长: ');
+          if (longestUpRun) {
+            streakSubNodes.push(h('button.streak-jump.up', {
+              type: 'button',
+              title: '点击高亮最长连涨 (' + fmt.time(longestUpRun.start_ts) + '–' + fmt.time(longestUpRun.end_ts) + ')',
+              onclick: function () { selectRun(longestUpRun.id); }
+            }, '▲' + longestUpRun.len + '连(' + fmt.time(longestUpRun.start_ts) + ')'));
+          }
+          if (longestUpRun && longestDnRun) streakSubNodes.push(' · ');
+          if (longestDnRun) {
+            streakSubNodes.push(h('button.streak-jump.down', {
+              type: 'button',
+              title: '点击高亮最长连跌 (' + fmt.time(longestDnRun.start_ts) + '–' + fmt.time(longestDnRun.end_ts) + ')',
+              onclick: function () { selectRun(longestDnRun.id); }
+            }, '▼' + longestDnRun.len + '连(' + fmt.time(longestDnRun.start_ts) + ')'));
+          }
+          if (streak3Runs.length) streakSubNodes.push(' · ≥3连 ' + streak3Runs.length + ' 次');
+        } else {
+          streakSubNodes.push('等待首轮结算');
+        }
+
+        var volSub = fetchedVolCount > 0
+          ? '吃单统计 ' + fmt.compact(totalTakerVol) + ' · 盘前 ' + fmt.compact(totalPreVol) + ' (' + ui.prePct(totalPreVol, totalTakerVol) + ')'
+          : '已开盘 ' + started.length + ' 轮 · 市场级成交额';
+
+        var hotVal = hotRound
+          ? h('a.hot-link', { href: PB.link('round', hotRound.slug) }, roundRangeText(hotRound), stateTag(hotRound))
+          : h('span.muted', '暂无');
+        var hotSub = hotRound
+          ? '成交额 ' + fmt.money(hotRound.volume, 0) + (hotRound.fetched ? ' · ' + fmt.int(hotRound.traders) + ' 地址' : '') + (hotRound.best ? ' · 最赚 ' + fmt.signed(hotRound.best.pnl) : '')
+          : '还没有已开盘的轮次';
+
+        el.appendChild(h('div.stats',
+          ui.stat('涨跌分布 (Up / Down)', udVal, udSub),
+          ui.stat('连涨 / 连跌极值', streakVal, streakSubNodes),
+          ui.stat('当日市场成交额', fmt.compact(totalVol) + ' USDC', volSub),
+          ui.stat('最活跃轮次', hotVal, hotSub)));
+      }
+
+      // ---------- 全天轮次分布卡片(连涨跌脉络条 + 按小时分组融合矩阵 / 大周期卡片) ----------
+      function mkMsSeg() {
+        var opts = [['0', '全部'], ['3', '≥3 连 (' + streak3Runs.length + ')']];
+        if (streak5Runs.length) opts.push(['5', '≥5 长连 (' + streak5Runs.length + ')']);
+        return ui.seg(opts, String(minStreak), function (v) { setMinStreak(+v); });
+      }
+      function refreshMsSeg() {
+        if (!msSeg) return;
+        var n = mkMsSeg();
+        msSeg.replaceWith(n);
+        msSeg = n;
+      }
+
       if (rounds.length) {
         var legend = h('div.strip-legend',
-          h('span.legend-item', h('i.swatch.up'), 'Up 赢'),
-          h('span.legend-item', h('i.swatch.down'), 'Down 赢'),
+          h('span.legend-item', h('i.swatch.up-soft'), 'Up 单轮'),
+          h('span.legend-item', h('i.swatch.up'), 'Up 连涨(≥3)'),
+          h('span.legend-item', h('i.swatch.down-soft'), 'Down 单轮'),
+          h('span.legend-item', h('i.swatch.down'), 'Down 连跌(≥3)'),
+          streak5Runs.length ? h('span.legend-item', h('i.swatch.s5'), '≥5 长连') : null,
           d.ties ? h('span.legend-item', h('i.swatch.tie'), '平') : null,
           h('span.legend-item', h('i.swatch.live'), '进行中'),
           h('span.legend-item', h('i.swatch.wait'), '等结算'),
           h('span.legend-item', h('i.swatch.future'), '未开盘'));
 
         var distBody = [];
+        if (streak3Runs.length) {
+          msSeg = mkMsSeg();
+          var spList = streak3Runs.map(function (run) {
+            var isCur = latestRun && run.id === latestRun.id;
+            var btn = h('button.sp.' + (run.side === 'Up' ? 'up' : 'down') + (run.len >= 5 ? '.s5' : ''), {
+              type: 'button',
+              title: (run.side === 'Up' ? '连涨 ' : '连跌 ') + run.len + ' 轮 (' + fmt.time(run.start_ts) + '–' + fmt.time(run.end_ts) + ')，点击锁定并筛选下方明细',
+              onpointerenter: function (e) { if (e.pointerType !== 'touch') { hoveredRunId = run.id; syncRunHighlight(); } },
+              onpointerleave: function () { hoveredRunId = 0; syncRunHighlight(); },
+              onclick: function () { selectRun(run.id); }
+            },
+              isCur ? h('i.sp-now', { title: '当前最新连续段' }) : null,
+              (run.side === 'Up' ? '▲ ' : '▼ ') + run.len + '连',
+              h('small', fmt.time(run.start_ts)));
+            spByRun[run.id] = btn;
+            return btn;
+          });
+          distBody.push(h('div.streak-bar', msSeg, h('div.streak-chips', spList)));
+        }
+
         if (isSubHourly) {
-          distBody.push(h('div.hr-hint', '按小时分组，格内数字为开盘分钟。点小时标题可筛选下方该时段轮次，点色块直接进入单轮复盘。'));
-          var colCls = maxPerHour <= 4 ? 'c4' : 'c6';
+          distBody.push(h('div.hr-hint', '单轮震荡浅底展示，≥3 连涨/连跌自动融合成高饱和长条（≥5 长连带金边）。悬停可串联整段连涨跌，点小时标题筛选该时段，点色块进单轮。'));
+          var colCount = maxPerHour <= 4 ? 4 : 6;
+          var colCls = colCount === 4 ? 'c4' : 'c6';
           gridEl = h('div.hr-grid', hrGroups.map(function (g) {
             var tallyNodes = [];
             if (g.up) tallyNodes.push(h('span.u', g.up + '↑'));
@@ -1809,14 +1974,26 @@
             },
               h('span.hr-time', g.key + ':00', g.live ? h('i.hr-live-dot', { title: '当前有轮次正在进行' }) : null),
               h('span.hr-tally', tallyNodes));
-            var cells = h('div.hr-cells.' + colCls, g.items.map(function (r) {
+            var cells = h('div.hr-cells.' + colCls, g.items.map(function (r, idx) {
               var st = roundState(r);
+              var si = streakOf[r.slug];
+              var extraCls = '';
+              if (st === 'up' || st === 'down') {
+                var sl = si ? si.len : 1;
+                extraCls += sl <= 1 ? '.s1' : sl === 2 ? '.s2' : sl >= 5 ? '.s3.s5' : '.s3';
+                if (si && sl >= 2) {
+                  var prevR = (idx % colCount > 0) ? g.items[idx - 1] : null;
+                  var nextR = (idx % colCount < colCount - 1 && idx + 1 < g.items.length) ? g.items[idx + 1] : null;
+                  if (prevR && streakOf[prevR.slug] && streakOf[prevR.slug].runId === si.runId) extraCls += '.join-l';
+                  if (nextR && streakOf[nextR.slug] && streakOf[nextR.slug].runId === si.runId) extraCls += '.join-r';
+                }
+              }
               var mi = PB.pad(PB.zoned(r.start_ts).mi);
-              var a = bindTip(h('a.hr-cell.' + st, {
+              var a = bindTip(h('a.hr-cell.' + st + extraCls, {
                 href: PB.link('round', r.slug),
-                'aria-label': roundRangeText(r) + ' ' + stateText(r)
+                'aria-label': roundRangeText(r) + ' ' + stateText(r) + (si && si.len >= 2 ? ' ' + si.len + '连' : '')
               }, mi), r);
-              itemRefs.push({ el: a, r: r });
+              itemRefs.push({ el: a, r: r, runId: si ? si.runId : 0, len: si ? si.len : 0 });
               return a;
             }));
             var blk = h('div.hr-block' + (g.started === 0 ? '.all-future' : '') + (g.live ? '.has-live' : ''), headBtn, cells);
@@ -1825,19 +2002,23 @@
           }));
           distBody.push(gridEl);
         } else {
-          distBody.push(h('div.hr-hint', '点任意轮次卡片进入单轮复盘，悬停查看成交额与最大盈亏地址。'));
+          distBody.push(h('div.hr-hint', '点任意轮次卡片进入单轮复盘，≥3 连涨/连跌自动加深标出，悬停查看成交额与连涨跌段。'));
           var pillsCls = rounds.length <= 8 ? '.few' : '';
           gridEl = h('div.round-pills' + pillsCls, rounds.map(function (r) {
             var st = roundState(r);
+            var si = streakOf[r.slug];
+            var pillExtra = (si && si.len >= 3) ? (si.len >= 5 ? '.s3.s5' : '.s3') : '';
             var span = r.end_ts - r.start_ts;
             var tLabel = span > 3600 ? fmt.range(r.start_ts, r.end_ts) : fmt.time(r.start_ts);
             var metaParts = [];
             if (r.volume > 0) metaParts.push('额 ' + fmt.compact(r.volume));
             if (r.fetched) metaParts.push(fmt.int(r.traders) + ' 人');
-            var a = bindTip(h('a.rpill.' + st, { href: PB.link('round', r.slug) },
+            var a = bindTip(h('a.rpill.' + st + pillExtra, { href: PB.link('round', r.slug) },
               h('div.rpill-top', h('span.rpill-time', tLabel), stateTag(r)),
-              h('div.rpill-meta', metaParts.length ? metaParts.join(' · ') : (st === 'future' ? '未开盘' : '暂无成交'))), r);
-            itemRefs.push({ el: a, r: r });
+              h('div.rpill-meta',
+                h('span', metaParts.length ? metaParts.join(' · ') : (st === 'future' ? '未开盘' : '暂无成交')),
+                si && si.len >= 3 ? h('span.st-badge.' + (si.side === 'Up' ? 'up' : 'down') + (si.len >= 5 ? '.s5' : ''), si.pos + '/' + si.len + '连') : null)), r);
+            itemRefs.push({ el: a, r: r, runId: si ? si.runId : 0, len: si ? si.len : 0 });
             return a;
           }));
           distBody.push(gridEl);
@@ -1860,7 +2041,17 @@
             h('a.round-time', { href: PB.link('round', r.slug) }, roundRangeText(r)),
             subPartsM.length ? h('div.show-s.rsub', subPartsM.join(' · ')) : null);
         } },
-        { label: '结果', key: 'w', cell: function (r) { return stateTag(r); } },
+        { label: '结果', key: 'w', cell: function (r) {
+          var si = streakOf[r.slug];
+          if (si && si.len >= 3) {
+            return h('span.nw', stateTag(r), h('button.st-badge.' + (si.side === 'Up' ? 'up' : 'down') + (si.len >= 5 ? '.s5' : ''), {
+              type: 'button',
+              title: (si.side === 'Up' ? '连涨 ' : '连跌 ') + si.len + ' 轮 (第 ' + si.pos + '/' + si.len + ' 轮, ' + fmt.time(si.run.start_ts) + '–' + fmt.time(si.run.end_ts) + ')，点击筛选此次连涨跌',
+              onclick: function (e) { e.stopPropagation(); selectRun(si.runId); }
+            }, si.pos + '/' + si.len));
+          }
+          return stateTag(r);
+        } },
         { label: '市场成交额', key: 'v', num: true, get: function (r) { return r.volume; }, cell: function (r) {
           var v = r.volume || 0;
           var pct = maxVol > 0 ? Math.min(100, Math.max(0, v * 100 / maxVol)) : 0;
@@ -1899,6 +2090,7 @@
         if (cSet < cAll || resFilter === 'settled') opts.push(['settled', '已结算 (' + cSet + ')']);
         return ui.seg(opts, resFilter, function (v) {
           resFilter = v;
+          selectedRunId = 0;
           PB.setParams({ rf: v });
           refreshResSeg();
           syncVisualFilter();
@@ -1912,7 +2104,7 @@
         resSeg = n;
       }
 
-      var hourSel = hourKeys.length > 1 ? h('select', {
+      hourSel = hourKeys.length > 1 ? h('select', {
         'aria-label': '按小时筛选',
         onchange: function () { applyHourSelection(hourSel.value); }
       }, [h('option', { value: '', selected: !hourFilter }, '全部时段')].concat(hourKeys.map(function (hk) {
@@ -1936,10 +2128,13 @@
           resFilter = '';
           hourFilter = '';
           searchQ = '';
+          minStreak = 0;
+          selectedRunId = 0;
           searchInput.value = '';
           if (hourSel) hourSel.value = '';
-          PB.setParams({ rf: '', h: '', q: '' });
+          PB.setParams({ rf: '', h: '', q: '', ms: '' });
           refreshResSeg();
+          refreshMsSeg();
           syncVisualFilter();
           drawTable();
         }
@@ -1949,12 +2144,15 @@
         type: 'button',
         onclick: function () {
           if (!lastFiltered.length) return;
-          var hdr = ['开盘', '收盘', '结果', '市场成交额', '吃单成交额', '盘前成交', '地址数', '赚得最多', '最赚盈亏', '亏得最多', '最亏盈亏', 'slug'];
+          var hdr = ['开盘', '收盘', '结果', '连涨跌', '市场成交额', '吃单成交额', '盘前成交', '地址数', '赚得最多', '最赚盈亏', '亏得最多', '最亏盈亏', 'slug'];
           var rowsOut = lastFiltered.map(function (r) {
+            var si = streakOf[r.slug];
+            var stLabel = si && si.len >= 2 ? ((si.side === 'Up' ? '连涨 ' : '连跌 ') + si.pos + '/' + si.len) : '';
             return [
               fmt.time(r.start_ts, true),
               fmt.time(r.end_ts, true),
               r.winner || (r.start_ts > now ? '未开盘' : r.end_ts > now ? '进行中' : '等结算'),
+              stLabel,
               r.volume,
               r.taker_volume == null ? '' : r.taker_volume,
               r.pre_volume == null ? '' : r.pre_volume,
@@ -1977,13 +2175,14 @@
         var qLow = searchQ.toLowerCase();
         var list = base.filter(function (r) {
           if (!matchesRes(r)) return false;
+          if (!matchesStreak(r)) return false;
           if (hourFilter && hourKeyOf(r) !== hourFilter) return false;
           if (qLow && !matchesSearch(r, qLow)) return false;
           return true;
         }).slice().reverse();
         lastFiltered = list;
         csvBtn.disabled = !list.length;
-        var hasFilter = !!(resFilter || hourFilter || searchQ);
+        var hasFilter = !!(resFilter || hourFilter || searchQ || minStreak || selectedRunId);
         resetBtn.hidden = !hasFilter;
         filterStat.textContent = hasFilter
           ? '筛出 ' + list.length + ' / ' + base.length + ' 轮'
@@ -1995,6 +2194,20 @@
             title: '点击清除时段筛选',
             onclick: function () { toggleHour(hourFilter); }
           }, '时段 ' + hourFilter + ':00–' + hourFilter + ':59 ✕'));
+        }
+        if (selectedRunId && runById[selectedRunId]) {
+          var selR = runById[selectedRunId];
+          chipSlot.appendChild(h('button.fchip', {
+            type: 'button',
+            title: '点击清除该连涨跌筛选',
+            onclick: function () { selectRun(selectedRunId); }
+          }, (selR.side === 'Up' ? '▲ 连涨 ' : '▼ 连跌 ') + selR.len + ' 轮 (' + fmt.time(selR.start_ts) + '–' + fmt.time(selR.end_ts) + ') ✕'));
+        } else if (minStreak > 0) {
+          chipSlot.appendChild(h('button.fchip', {
+            type: 'button',
+            title: '点击清除连涨跌筛选',
+            onclick: function () { setMinStreak(0); }
+          }, '仅看 ≥' + minStreak + ' 连 ✕'));
         }
         var dayListed = !!(d.progress && d.progress.days && d.progress.days[0] && d.progress.days[0].listed);
         var isNonCrypto = !!(mkInfo && mkInfo.kind && mkInfo.kind !== '加密货币');
@@ -2011,8 +2224,10 @@
           rowClick: function (r) { PB.go('round', r.slug); },
           rowClass: function (r) {
             var st = roundState(r);
-            if (st === 'up') return '.row-up';
-            if (st === 'down') return '.row-down';
+            var si = streakOf[r.slug];
+            var s5 = si && si.len >= 5 ? '.row-s5' : '';
+            if (st === 'up') return '.row-up' + s5;
+            if (st === 'down') return '.row-down' + s5;
             if (st === 'tie') return '.row-tie';
             if (st === 'live') return '.row-live';
             if (st === 'wait') return '.row-wait';
