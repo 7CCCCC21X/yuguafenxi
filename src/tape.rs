@@ -255,6 +255,7 @@ impl Tape {
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn fill(w: &str, buy: bool, outcome: u8, size: f64, price: f64, ts: i64, tx: &str, taker: bool) -> Fill {
         Fill {
             condition_id: "c".into(),
@@ -276,7 +277,7 @@ mod tests {
         let a = "0x00000000000000000000000000000000000000aa";
         let b = "0x00000000000000000000000000000000000000bb";
         let c = "0x00000000000000000000000000000000000000cc";
-        let fills = vec![
+        let fills = [
             fill(b, true, 1, 100.0, 0.4, 1005, "t1", false),
             fill(a, true, 0, 150.0, 0.6, 1005, "t1", true),
             fill(c, false, 0, 50.0, 0.6, 1005, "t1", false),

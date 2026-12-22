@@ -81,11 +81,9 @@ pub fn legs(tape: &Tape, me: u32) -> Vec<Leg> {
         }
         let mut t_rem: Vec<f64> = takers.iter().map(|&i| g[i].size).collect();
         let mut m_rem: Vec<f64> = makers.iter().map(|&i| g[i].size).collect();
-        // 第一轮: 多吃单同 tx 时优先按折算价格精确一致配对; 第二轮: 兼容价差兜底(含跨档扫单加权均价)
+        // 第一轮: 多吃单同 tx 时优先按折算价格精确一致配对; 第二轮: 兼容价差兜底(含跨档扫单加权均价)。
+        // 只有一个吃单时第一轮就不比价格, 跑完直接 break(见循环末尾), 不会跑第二遍
         for exact_price in [takers.len() > 1, false] {
-            if exact_price == false && takers.len() == 1 {
-                // 单吃单已经在首轮 exact_price=false 匹配完毕, 无需重复
-            }
             for (ti_idx, &gi) in takers.iter().enumerate() {
                 if t_rem[ti_idx] <= 1e-6 {
                     continue;
@@ -512,7 +510,7 @@ mod tests {
     const C: &str = "0x00000000000000000000000000000000000000cc";
 
     fn sample() -> Tape {
-        let fills = vec![
+        let fills = [
             // A 吃单买 Up 150: 吃到 B(买 Down 100 @0.4, 铸造) 和 C(卖 Up 50 @0.6)
             fill(A, true, 0, 150.0, 0.6, "t1", true),
             fill(B, true, 1, 100.0, 0.4, "t1", false),
@@ -588,7 +586,7 @@ mod tests {
     #[test]
     fn legs_multi_taker_and_partial_unmatched() {
         // 同一个 tx 有两笔 taker, 其中 A 只匹配到 B 的 60 份, 剩余 40 份缺对手应吐出 cp=None
-        let fills = vec![
+        let fills = [
             fill(A, true, 0, 100.0, 0.6, "tm", true),
             fill(C, true, 1, 20.0, 0.4, "tm", true),
             fill(B, true, 1, 60.0, 0.4, "tm", false),

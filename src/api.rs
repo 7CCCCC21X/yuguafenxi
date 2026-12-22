@@ -128,7 +128,7 @@ impl Client {
         for attempt in 0..6 {
             Client::wait(if gamma { &self.gamma_bucket } else { &self.data_bucket });
             self.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match self.agent.get(url).header("Accept", "application/json").call() {
+            match self.agent.get(&fresh_url(url)).header("Accept", "application/json").call() {
                 Ok(mut resp) => {
                     let status = resp.status().as_u16();
                     let retry_after = resp
@@ -515,6 +515,16 @@ pub fn parse_event(ev: &Value) -> Option<Round> {
     })
 }
 
+/// 两个接口前面都有 CDN, 同一个地址的结果缓存 5 分钟(`cache-control: public, max-age=300`):
+/// 同样的地址 10 秒问一次, 5 分钟里拿到的都是同一份旧数据(刚结算的还是没结算、最后几笔成交没有)。
+/// 每次带上一个不一样的 `_` 参数(接口不认这个参数, 只是让 CDN 当成新地址), 拿到的就是现在的数据
+fn fresh_url(url: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}_={}.{n}", jiff::Timestamp::now().as_millisecond())
+}
+
 pub fn iso(ts: i64) -> String {
     jiff::Timestamp::from_second(ts).map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_default()
 }
@@ -552,6 +562,15 @@ mod tests {
                 "volume": "24810.76"
             }]
         })
+    }
+
+    #[test]
+    fn fresh_url_adds_a_unique_param() {
+        let a = fresh_url("https://x/events?slug=s");
+        let b = fresh_url("https://x/events?slug=s");
+        assert!(a.starts_with("https://x/events?slug=s&_="), "{a}");
+        assert_ne!(a, b);
+        assert!(fresh_url("https://x/events").starts_with("https://x/events?_="));
     }
 
     #[test]

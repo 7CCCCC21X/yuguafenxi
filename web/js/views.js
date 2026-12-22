@@ -2567,11 +2567,16 @@
       var vol = trades.reduce(function (a, t) { return a + t[4] * t[5]; }, 0);
       var pre = trades.filter(function (t) { return t[0] < r.start_ts; });
       var preVol = pre.reduce(function (a, t) { return a + t[4] * t[5]; }, 0);
+      // 离线模式缓存里没有逐笔成交: 成交额不是 0, 是看不到
+      var noTape = !!d.tape_missing;
       el.appendChild(h('div.stats',
-        ui.stat('吃单成交额', fmt.money(vol, 0), fmt.int(trades.length) + ' 笔吃单(每笔只算一次)'),
+        ui.stat('吃单成交额', noTape ? '–' : fmt.money(vol, 0), noTape ? '缓存里没有逐笔成交' : fmt.int(trades.length) + ' 笔吃单(每笔只算一次)'),
         ui.stat('参与地址', fmt.int(d.participants.length)),
-        ui.stat('盘前成交额', fmt.money(preVol, 0), fmt.int(pre.length) + ' 笔 · 占成交额 ' + ui.prePct(preVol, vol)),
+        ui.stat('盘前成交额', noTape ? '–' : fmt.money(preVol, 0), noTape ? '缓存里没有逐笔成交' : fmt.int(pre.length) + ' 笔 · 占成交额 ' + ui.prePct(preVol, vol)),
         ui.stat('费率', r.fee_rate ? String(r.fee_rate) : '免手续费', '吃单手续费 = 份数 × 费率 × p × (1 − p)')));
+      if (noTape) {
+        el.appendChild(h('div.progress', h('span', '离线模式只看缓存: 这一轮的逐笔成交缓存里没有(还没统计完, 或者是老版本的缓存), 所以成交额、价格走势和逐笔成交都看不到; 联网运行看板就能看到。')));
+      }
       var focusBarSlot = h('div');
       el.appendChild(focusBarSlot);
       function drawFocusBar() {
@@ -2854,7 +2859,7 @@
             ? '筛出 ' + fmt.int(filteredMine.length) + ' / ' + fmt.int(allMine.length) + ' 笔'
             : '共 ' + fmt.int(allMine.length) + ' 笔';
           tradeStat.hidden = !allMine.length && !activeF;
-          tradesBox.appendChild(ui.table(focusTradeCols, filteredMine, { id: 'trades-focus', limit: 200, empty: allMine.length ? '没有符合筛选条件的成交' : '该地址在这一轮没有成交记录' }));
+          tradesBox.appendChild(ui.table(focusTradeCols, filteredMine, { id: 'trades-focus', limit: 200, empty: allMine.length ? '没有符合筛选条件的成交' : (noTape ? '离线模式, 缓存里没有这一轮的逐笔成交' : '该地址在这一轮没有成交记录') }));
           return;
         }
         tradesTitle.textContent = '逐笔成交 (吃单一方; 对手是挂单的)';
@@ -2875,7 +2880,7 @@
         var active = !!(q || tradeSide || onlyPre);
         tradeStat.textContent = active ? '筛出 ' + fmt.int(filtered.length) + ' / ' + fmt.int(list.length) + ' 笔' : '';
         tradeStat.hidden = !active;
-        tradesBox.appendChild(ui.table(tradeCols, filtered, { id: 'trades', limit: 200, empty: active ? '没有符合条件的成交' : '这一轮还没有成交' }));
+        tradesBox.appendChild(ui.table(tradeCols, filtered, { id: 'trades', limit: 200, empty: active ? '没有符合条件的成交' : (noTape ? '离线模式, 缓存里没有这一轮的逐笔成交' : '这一轮还没有成交') }));
       }
       function mkTradeSideSeg() {
         return ui.seg([['', '全部'], ['bu', '买 Up'], ['su', '卖 Up'], ['bd', '买 Down'], ['sd', '卖 Down']], tradeSide, function (v) {

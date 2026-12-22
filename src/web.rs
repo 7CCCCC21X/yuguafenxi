@@ -39,6 +39,11 @@ use crate::store::{Agg, Store};
 use crate::sync::{lock, Engine};
 use crate::versus::Styles;
 
+/// 全部昵称的内存副本: (版本, 读的时间, 地址 → 昵称)
+type NamesCache = (u64, i64, Arc<HashMap<String, String>>);
+/// 全部市场里每个 (市场, 地址) 的合计
+type OverallRows = Arc<Vec<(String, Agg)>>;
+
 const INDEX: &str = include_str!("../web/index.html");
 const LOGIN: &str = include_str!("../web/login.html");
 const LOGIN_CSS: &str = include_str!("../web/login.css");
@@ -298,7 +303,7 @@ struct State {
     boards: Mutex<Memo<BoardData>>,
     overalls: Mutex<Memo<Vec<(String, Agg)>>>,
     /// 全部昵称: (版本, 读的时间, 内容)
-    names: Mutex<Option<(u64, i64, Arc<HashMap<String, String>>)>>,
+    names: Mutex<Option<NamesCache>>,
     /// 登录会话: hmac(pw_id, token) → 过期时间
     sessions: Mutex<HashMap<String, i64>>,
     /// 输错密码: 客户端 IP(IPv6 按 /64 归一) → (次数, 最近一次失败时间)
@@ -1128,7 +1133,7 @@ async fn handle_async(state: &Arc<State>, req: Request<Incoming>, peer: Option<I
         return build_response(secure, 400, "text/plain; charset=utf-8", Bytes::from("Host 头格式不对"), &[]);
     };
     if let Some(list) = &state.allowed_hosts {
-        if !list.iter().any(|a| *a == host) {
+        if !list.contains(&host) {
             crate::log_ts("安全", &format!("拒绝未授权 Host 请求: {host}"));
             return build_response(
                 secure,
@@ -1572,7 +1577,7 @@ fn board_data(state: &State, st: &Store, m: &Market, d1: &str, d2: &str, stamp: 
 }
 
 /// 全部市场每个 (市场, 地址) 的合计(数据没变就复用)
-fn overall_rows(state: &State, st: &Store, d1: &str, d2: &str, stamp: &str) -> Result<Arc<Vec<(String, Agg)>>, (u16, String)> {
+fn overall_rows(state: &State, st: &Store, d1: &str, d2: &str, stamp: &str) -> Result<OverallRows, (u16, String)> {
     let key = format!("{d1}|{d2}");
     if let Some(b) = lock(&state.overalls).get(&key, stamp) {
         return Ok(b);
@@ -1912,9 +1917,14 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             };
             let st = store(state)?;
             let saved = if row.fetched { st.tape(&row.slug).map_err(dbe)? } else { None };
+            // 离线模式缓存里没有逐笔成交(还没统计、老版本缓存、存的数据坏了): 页面要说清楚, 不能当成"没有成交"
+            let mut tape_missing = false;
             let fills = match saved.as_deref().and_then(|b| crate::tape::decode(b, row.start_ts)) {
                 Some(t) => Arc::new(t.to_fills(&row.slug, &row.condition_id)),
-                None if engine.offline => Arc::new(Vec::new()),
+                None if engine.offline => {
+                    tape_missing = true;
+                    Arc::new(Vec::new())
+                }
                 None => {
                     drop(st);
                     engine.round_fills(&row.condition_id, row.pay().is_some()).map_err(|e| ise_log("拉单轮成交失败", e))?
@@ -1925,6 +1935,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             let (prev, next) = round_neighbors(&st, &engine.clock, mk, &row, engine.offline).map_err(dbe)?;
             v["prev"] = json!(prev);
             v["next"] = json!(next);
+            v["tape_missing"] = json!(tape_missing);
             drop(st);
             // 只返回这一轮涉及的地址备注(避免每次发整张大备注表)
             let mut involved: HashSet<String> = HashSet::new();

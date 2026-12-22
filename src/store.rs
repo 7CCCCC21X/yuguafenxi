@@ -14,6 +14,8 @@ use crate::pnl::Pos;
 use crate::tape::Tape;
 
 pub type Result<T> = rusqlite::Result<T>;
+/// 一个市场一段日期的轮次情况: (市场, 轮数, 已结算, 已拉完, 成交额)
+pub type MarketSummary = (String, i64, i64, i64, f64);
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -187,6 +189,9 @@ pub struct DayStatus {
     pub max_end: i64,
     /// 已统计轮次的总成交笔数(用于同秒补抓刷新指纹)
     pub fills_sum: i64,
+    /// 收盘了还没结算的轮次里最早、最晚的收盘时间(没有是 0)
+    pub min_open_end: i64,
+    pub max_open_end: i64,
 }
 
 /// 一个市场某一天里一轮的统计(轮次复盘用)
@@ -342,13 +347,11 @@ impl Store {
 
     pub fn open_opts(path: &Path, clock: &Clock, allow_tz_rewrite: bool) -> Result<Store> {
         if let Some(dir) = path.parent() {
-            if !dir.as_os_str().is_empty() && !dir.exists() {
-                if std::fs::create_dir_all(dir).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-                    }
+            if !dir.as_os_str().is_empty() && !dir.exists() && std::fs::create_dir_all(dir).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
                 }
             }
         }
@@ -742,7 +745,9 @@ impl Store {
         let mut s = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(pay_up IS NOT NULL), 0), COALESCE(SUM(fetched), 0), COALESCE(SUM(end_ts <= ?3), 0),
                     COALESCE(MAX(CASE WHEN fetched = 1 THEN end_ts END), 0), COALESCE(MAX(CASE WHEN pay_up IS NOT NULL THEN end_ts END), 0),
-                    COALESCE(MAX(fetched_at), 0), COALESCE(MAX(end_ts), 0), COALESCE(SUM(CASE WHEN fetched = 1 THEN fills ELSE 0 END), 0)
+                    COALESCE(MAX(fetched_at), 0), COALESCE(MAX(end_ts), 0), COALESCE(SUM(CASE WHEN fetched = 1 THEN fills ELSE 0 END), 0),
+                    COALESCE(MIN(CASE WHEN end_ts <= ?3 AND pay_up IS NULL THEN end_ts END), 0),
+                    COALESCE(MAX(CASE WHEN end_ts <= ?3 AND pay_up IS NULL THEN end_ts END), 0)
              FROM rounds WHERE market = ?1 AND day = ?2",
             params![market, day, now],
             |r| {
@@ -756,6 +761,8 @@ impl Store {
                     fetch_at: r.get(6)?,
                     max_end: r.get(7)?,
                     fills_sum: r.get(8)?,
+                    min_open_end: r.get(9)?,
+                    max_open_end: r.get(10)?,
                     ..DayStatus::default()
                 })
             },
@@ -1038,8 +1045,8 @@ impl Store {
         it.collect()
     }
 
-    /// 每个市场在 [d1, d2] 里的轮次情况: (市场, 轮数, 已结算, 已拉完, 成交额)
-    pub fn market_summary(&self, d1: &str, d2: &str) -> Result<Vec<(String, i64, i64, i64, f64)>> {
+    /// 每个市场在 [d1, d2] 里的轮次情况
+    pub fn market_summary(&self, d1: &str, d2: &str) -> Result<Vec<MarketSummary>> {
         let mut st = self.conn.prepare_cached(
             "SELECT market, COUNT(*), COALESCE(SUM(pay_up IS NOT NULL), 0), COALESCE(SUM(fetched), 0), COALESCE(SUM(volume), 0)
              FROM rounds WHERE day BETWEEN ?1 AND ?2 GROUP BY market",

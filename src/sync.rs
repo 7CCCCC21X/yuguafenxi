@@ -23,6 +23,9 @@ use crate::markets::Market;
 use crate::pnl::{aggregate, RoundInfo};
 use crate::store::{RoundRow, RoundSave, Store};
 
+/// 单轮页现拉的成交(还没统计的轮次): (condition, 拉的时间, 拉的时候结算了没有, 成交)
+type LiveFills = (String, i64, bool, Arc<Vec<Fill>>);
+
 /// 一批最多几轮(接口一次最多 20 个 condition)
 const BATCH_ROUNDS: usize = 20;
 /// 一批的成交额大概到多少就不再往里加(成交多的轮次单独一批)
@@ -43,6 +46,27 @@ const POOL_MAX: usize = 8;
 const HIST_LISTS_PER_CYCLE: usize = 20;
 /// 老缓存升级后补算盘前成交额: 一个事务补几轮(一轮几千条逐笔成交, 一批零点几秒)
 pub const PRE_BATCH: usize = 300;
+
+/// 只看刚收盘还没结算的轮次时, 列表按收盘时间取哪一段: 最早那轮的收盘时间到现在, 前后各留 2 小时
+/// (和整天的列表一样的余量: Gamma 按事件的 endDate 筛, 我们存的收盘时间可能和它差一点), 不超出整天的范围
+fn narrow_window(full: (i64, i64), min_open_end: i64, now: i64) -> (i64, i64) {
+    (full.0.max(min_open_end - 7201), full.1.min(now + 7200))
+}
+
+/// 有收盘了还没结算的轮次时, 隔多久再看一次。`newest` 是其中最晚收盘的那轮的收盘时间:
+/// 刚收盘的一般半分钟到两分钟就结算了, 10 秒看一次; 等了很久的(有争议、新开的股指系列有时要大半天)慢慢放宽;
+/// 这一天最后一轮收盘 6 小时以后十分钟一次
+fn settle_wait(now: i64, last_end: i64, newest: i64) -> i64 {
+    if now > last_end + 6 * 3600 {
+        600
+    } else if now - newest < 300 {
+        10
+    } else if now - newest < 1800 {
+        60
+    } else {
+        300
+    }
+}
 
 /// 锁坏了(拿着锁的线程 panic 了)也接着用: 里面的数据都是能重算的缓存
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -119,7 +143,7 @@ pub struct Engine {
     stop: AtomicBool,
     wake: (Mutex<bool>, std::sync::Condvar),
     stop_wake: (Mutex<bool>, std::sync::Condvar),
-    live_cache: Mutex<VecDeque<(String, i64, bool, Arc<Vec<Fill>>)>>,
+    live_cache: Mutex<VecDeque<LiveFills>>,
     /// 查钱包类型用的 Polygon RPC(None = 不查)
     pub rpc: Option<Rpc>,
     /// 查过的钱包类型(地址 → 类型), 第一次用时从缓存读
@@ -128,6 +152,8 @@ pub struct Engine {
     kind_misses: Mutex<HashMap<String, i64>>,
     /// 拉成交失败的轮次 → (失败几次, 下次什么时候再试)
     round_fails: Mutex<HashMap<String, (u32, i64)>>,
+    /// (市场, 日期) → 上次只看刚收盘那一段轮次的时间(整天的列表照旧按 `days.listed_at`)
+    narrow_at: Mutex<HashMap<(&'static str, String), i64>>,
     pool: Mutex<Vec<Store>>,
     /// 建表、升级做过了没有
     ready: AtomicBool,
@@ -165,6 +191,7 @@ impl Engine {
             kinds: RwLock::new(None),
             kind_misses: Mutex::new(HashMap::new()),
             round_fails: Mutex::new(HashMap::new()),
+            narrow_at: Mutex::new(HashMap::new()),
             pool: Mutex::new(Vec::new()),
             ready: AtomicBool::new(false),
         }
@@ -625,11 +652,16 @@ impl Engine {
                 }
                 // 该列一下: 没列过 / 有已收盘还没结算的 / 这一天的轮次还没全收盘时隔一会儿列一次(新开的轮次)
                 let age = now - st.listed_at;
-                // 收盘 6 小时还没结算的(少见; 新开的股指系列有时要等大半天)不用一直盯着, 改成十分钟问一次
-                let wait = if now > last_end + 6 * 3600 { 600 } else { 10 };
-                // 按日期命名的日涨跌一天一轮, 前一天就挂出来了, 十分钟列一次就够
-                let relist = if m.dated() { 600 } else { 60 };
-                let want_list = st.listed_at == 0 || (unresolved_ended && age >= wait) || (last_end > now && age >= relist);
+                let wait = settle_wait(now, last_end, st.max_open_end);
+                // 整天的列表 5 分钟列一次: 加密货币提前一天就挂出来了, 列整天主要是补上新开的轮次和成交额这些;
+                // 等结算靠下面只看刚收盘那一段的。按日期命名的日涨跌一天一轮, 前一天就挂出来了, 十分钟列一次就够
+                let relist = if m.dated() { 600 } else { 300 };
+                let full_due = st.listed_at == 0 || (last_end > now && age >= relist);
+                // 这一天还没完、只是在等刚收盘的轮次结算: 只列它们前后那一段, 不用每 10 秒把整天都列一遍
+                // (5 分钟的市场整天要 4 页)。整天的列表照旧按上面的间隔, 漏不了新开的轮次; 这一天完了以后还是整天列
+                let narrow = !full_due && unresolved_ended && last_end > now && st.min_open_end > 0;
+                let last_try = if narrow { st.listed_at.max(lock(&self.narrow_at).get(&(m.key, day.clone())).copied().unwrap_or(0)) } else { st.listed_at };
+                let want_list = full_due || (unresolved_ended && now - last_try >= wait);
                 // 历史日子每一圈只列有限几次, 别饿着今天的实时轮次
                 let allow_list = is_today || only_days.is_some() || hist_lists < HIST_LISTS_PER_CYCLE;
                 let need = want_list && allow_list;
@@ -638,9 +670,23 @@ impl Engine {
                         hist_lists += 1;
                     }
                     lock(&self.status).busy = true;
-                    self.set_task(&format!("列出 {} {} 的轮次", m.label, day), m.key, day);
-                    let (end_min, end_max) = m.end_window(ds, de);
+                    let (end_min, end_max) = if narrow {
+                        self.set_task(&format!("看 {} {} 刚收盘的轮次结算了没有", m.label, day), m.key, day);
+                        narrow_window(m.end_window(ds, de), st.min_open_end, now)
+                    } else {
+                        self.set_task(&format!("列出 {} {} 的轮次", m.label, day), m.key, day);
+                        m.end_window(ds, de)
+                    };
                     match self.client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max) {
+                        Ok(rounds) if narrow => {
+                            let rounds: Vec<_> = rounds.into_iter().filter(|r| r.start_ts >= ds && r.start_ts < de).collect();
+                            store.upsert_rounds(m.key, &rounds, &self.clock).map_err(|e| e.to_string())?;
+                            let mut at = lock(&self.narrow_at);
+                            if at.len() > 4096 {
+                                at.retain(|_, t| *t > now - 86_400);
+                            }
+                            at.insert((m.key, day.clone()), now);
+                        }
                         Ok(rounds) => {
                             let rounds: Vec<_> = rounds.into_iter().filter(|r| r.start_ts >= ds && r.start_ts < de).collect();
                             store.upsert_rounds(m.key, &rounds, &self.clock).map_err(|e| e.to_string())?;
@@ -921,6 +967,99 @@ mod tests {
         assert_eq!(got.get(w2).map(String::as_str), Some("safe"));
         assert!(!got.contains_key("not-addr"));
         rm_db(&db);
+    }
+
+    /// 这一天还没完、只差刚收盘的轮次结算时: 只列它们前后那一段, 不动整天列表的时间, 10 秒内不再列
+    #[test]
+    fn unsettled_rounds_list_only_their_window() {
+        let m = crate::markets::find("btc-updown-5m").unwrap();
+        let now = Clock::now();
+        // 挑一个离半夜远的时区, 让刚收盘的几轮和后面一个小时都在今天
+        let clock = ["Asia/Shanghai", "UTC"]
+            .iter()
+            .map(|tz| Clock::new(tz).unwrap())
+            .find(|c| c.bounds(&c.today()).map(|(ds, de)| now - ds > 3600 && de - now > 3600).unwrap_or(false))
+            .unwrap();
+        let today = clock.today();
+        let (ds, de) = clock.bounds(&today).unwrap();
+        let slot = now / 300 * 300;
+        let round = |start: i64| crate::api::Round {
+            slug: format!("btc-updown-5m-{start}"),
+            event_id: start.to_string(),
+            condition_id: format!("0x{start:x}"),
+            title: String::new(),
+            start_ts: start,
+            end_ts: start + 300,
+            pay: None,
+            closed: false,
+            fee_rate: 0.0,
+            fee_exp: 1.0,
+            volume: 0.0,
+            token_up: String::new(),
+            token_down: String::new(),
+        };
+        // 两轮收盘了还没结算, 现在这一轮还开着
+        let (a, b, c) = (slot - 600, slot - 300, slot);
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = ln.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = ln.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = serde_json::json!([{
+                "id": "1", "slug": format!("btc-updown-5m-{a}"), "title": "",
+                "markets": [{"conditionId": format!("0x{a:x}"), "outcomes": "[\"Up\", \"Down\"]", "outcomePrices": "[\"0.5\", \"0.5\"]",
+                             "clobTokenIds": "[\"1\", \"2\"]", "closed": false, "volume": "123"}]
+            }])
+            .to_string();
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            s.write_all(resp.as_bytes()).unwrap();
+            (ln, head)
+        });
+        let path = std::env::temp_dir().join(format!("poly_sync_{}_narrow.db", std::process::id()));
+        rm_db(&path);
+        let client = Arc::new(Client::with_bases(&format!("http://127.0.0.1:{port}"), "http://127.0.0.1:9"));
+        let e = Engine::new(client, path.clone(), clock.clone(), vec![m], 1, 1);
+        {
+            let st = e.open_store().unwrap();
+            st.upsert_rounds(m.key, &[round(a), round(b), round(c)], &clock).unwrap();
+            st.mark_listed(m.key, &today, now - 20, false).unwrap();
+        }
+        e.cycle(Some(std::slice::from_ref(&today))).unwrap();
+        let (ln, head) = srv.join().unwrap();
+        let q = |k: &str| head.split(&format!("{k}=")).nth(1).and_then(|s| s.split(['&', ' ']).next()).unwrap_or("").to_string();
+        // 从最早那轮没结算的收盘时间往前 2 小时, 到现在往后 2 小时; 整天要从 ds 列到 de 后面
+        assert_eq!(q("end_date_min"), crate::api::iso(b - 7200), "{head}");
+        let max: i64 = q("end_date_max").parse::<jiff::Timestamp>().unwrap().as_second();
+        assert!((now + 7200..=now + 7205).contains(&max), "{head}");
+        assert!(max < de + 300 + 7200 && b - 7200 > ds + 300 - 7200);
+        let st = e.open_store().unwrap();
+        // 列到的照样存下来, 整天列表的时间不动(一分钟一次的整天列表照常)
+        assert_eq!(st.rounds_of(m.key, &today).unwrap().iter().find(|r| r.start_ts == a).map(|r| r.volume), Some(123.0));
+        assert_eq!(st.day_status(m.key, &today, now).unwrap().listed_at, now - 20);
+        drop(st);
+        // 刚看过: 10 秒内不再列
+        e.cycle(Some(std::slice::from_ref(&today))).unwrap();
+        ln.set_nonblocking(true).unwrap();
+        assert!(ln.accept().is_err(), "10 秒内又列了一次");
+        rm_db(&path);
+    }
+
+    #[test]
+    fn settle_wait_backs_off_for_long_waits() {
+        let (now, last_end) = (1_800_000_000, 1_800_003_600);
+        // 刚收盘: 10 秒; 收盘 5 分钟还没结算: 1 分钟; 半小时: 5 分钟
+        assert_eq!(settle_wait(now, last_end, now - 30), 10);
+        assert_eq!(settle_wait(now, last_end, now - 299), 10);
+        assert_eq!(settle_wait(now, last_end, now - 300), 60);
+        assert_eq!(settle_wait(now, last_end, now - 1800), 300);
+        // 这一天最后一轮收盘 6 小时以后: 十分钟
+        assert_eq!(settle_wait(now, now - 6 * 3600 - 1, now - 30), 600);
+        // 窗口不超出整天的范围
+        assert_eq!(narrow_window((100, 900_000), 50_000, 60_000), (50_000 - 7201, 67_200));
+        assert_eq!(narrow_window((10_000, 900_000), 12_000, 60_000), (10_000, 67_200));
+        assert_eq!(narrow_window((100, 900_000), 800_000, 899_000), (800_000 - 7201, 900_000));
     }
 
     #[test]
