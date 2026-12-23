@@ -290,9 +290,20 @@
   function stampOf(data) {
     if (!data || data.error) return null;
     if (route.view === 'versus' && route.params.r) return null;   // 单轮的对手方: 结算了就不会再变
-    if (data.progress && data.progress.stamp) return { scope: 'm', v: data.progress.stamp };
+    // 轮次复盘还列着没统计的轮次: 列出了新的、结算了也要刷新
+    if (data.progress && data.progress.stamp) return route.view === 'rounds' ? { scope: 'r', v: data.progress.rounds_stamp } : { scope: 'm', v: data.progress.stamp };
     var all = data.stamp_all || (data.main && data.main.stamp_all);
     return all ? { scope: 'all', v: all } : null;
+  }
+  function stampNow(s) {
+    var scope = current.stamp.scope, p = s.progress;
+    return scope === 'all' ? s.stamp_all : p && (scope === 'r' ? p.rounds_stamp : p.stamp);
+  }
+  // 盈亏没变、只是又列出了几轮、又结算了几轮: 进度那一行就地换掉, 不用整页重画
+  function freshProgress(p) {
+    var old = PB.liveProgress;
+    if (!p || !old || !old.el.isConnected || JSON.stringify(p) === old.json) return;
+    old.el.replaceWith(PB.ui.progress(p, old.label));
   }
   // quiet: 后台刷新(不清空页面、保持滚动位置); scrollTo: 画完滚到哪(返回时用)
   function render(quiet, scrollTo) {
@@ -483,8 +494,9 @@
       }
       applySyncNode();
       if (loading || !current || !current.stamp || current.key !== k || AUTO.indexOf(route.view) < 0) return;
-      var now = current.stamp.scope === 'all' ? s.stamp_all : (p && p.stamp);
-      if (!now || now === current.stamp.v) return;
+      var now = stampNow(s);
+      if (!now) return;
+      if (now === current.stamp.v) { freshProgress(p); return; }
       if (userBusy()) { staleChip(true); return; }
       // 别在用户刚打开时刷; 大页面不要刷太勤
       if (Date.now() - current.at > Math.max(12000, current.took * 4)) render(true);

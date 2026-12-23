@@ -5,6 +5,7 @@
 //! - `poly pnl`  一个(或几个)地址每天的盈亏
 
 mod api;
+mod audit;
 mod chain;
 mod clock;
 mod disk;
@@ -500,8 +501,9 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         eprintln!("拉 {addr} 在 {first} ~ {end} 的成交 ……");
         // 按时间戳命名的轮次一般开盘前 24 小时上架、最长开 24 小时; 保险起见往前多拉两天(以前有提前一天半上架的), 往后多拉一天
         let fills = client.fills(&format!("user={addr}&start={}&end={}", s - 2 * 86_400, e + 86_400)).map_err(|e| e.to_string())?;
+        let mut lost = fills.lost_total();
         let mut by_slug: BTreeMap<String, Vec<api::Fill>> = BTreeMap::new();
-        for f in fills {
+        for f in fills.fills {
             if f.wallet != addr {
                 continue;
             }
@@ -517,8 +519,9 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         }
         for batch in dated_conds.chunks(20) {
             let fills = client.fills(&format!("user={addr}&condition={}", batch.join(","))).map_err(|e| e.to_string())?;
-            for f in fills {
-                if markets::of_slug(&f.slug).is_some_and(|m| wanted.contains_key(m.key)) {
+            lost += fills.lost_total();
+            for f in fills.fills {
+                if f.wallet == addr && markets::of_slug(&f.slug).is_some_and(|m| wanted.contains_key(m.key)) {
                     by_slug.entry(f.slug.clone()).or_default().push(f);
                 }
             }
@@ -644,6 +647,9 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         }
         if open > 0 {
             println!("(另有 {open} 轮还没结算, 没算在内)");
+        }
+        if lost > 0 {
+            println!("注意: 有 {lost} 行成交解不出来, 没算在内, 上面的数字可能不准");
         }
     }
     Ok(())

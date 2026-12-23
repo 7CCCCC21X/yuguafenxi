@@ -56,7 +56,7 @@ fn agg_json(a: &Agg, names: &HashMap<String, String>, style: Option<&(&str, &str
 pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Result<Value> {
     let mut days = Vec::new();
     let (mut total, mut resolved, mut fetched, mut ended) = (0, 0, 0, 0);
-    let (mut last_fetched, mut last_resolved, mut fetch_at, mut fills_sum) = (0, 0, 0, 0);
+    let (mut last_fetched, mut last_resolved, mut flawed) = (0, 0, 0);
     for d in Clock::days_between(d1, d2) {
         let s = store.day_status(m.key, &d, now).map_err(e)?;
         total += s.total;
@@ -65,22 +65,23 @@ pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Resu
         ended += s.ended;
         last_fetched = last_fetched.max(s.last_fetched);
         last_resolved = last_resolved.max(s.last_resolved);
-        fetch_at = fetch_at.max(s.fetch_at);
-        fills_sum += s.fills_sum;
+        flawed += s.flawed;
         days.push(json!({"day": d, "total": s.total, "resolved": s.resolved, "fetched": s.fetched, "ended": s.ended, "listed": s.listed_at > 0, "complete": s.complete}));
     }
-    // stamp: 这个市场这段日期的数据"指纹", 变了页面才需要重画(别的市场、别的日期在同步不算)
+    // stamp: 这个市场这段日期盈亏数据的版本, 变了页面才需要重画(别的市场、别的日期在同步不算); 还有几天没列过轮次也算进去
+    // (列过了才知道是没有轮次, 还是还没查)。轮次复盘还列着没统计的、没对上的轮次, 多看三样: 一共几轮、结算了几轮、几轮没对上
+    let unlisted = days.iter().filter(|d| d["listed"] == json!(false)).count();
+    let rev = format!("{}.{unlisted}", store.rev(Some(m.key), d1, d2).map_err(e)?);
     Ok(json!({
-        "total": total, "resolved": resolved, "fetched": fetched, "ended": ended, "days": days,
+        "total": total, "resolved": resolved, "fetched": fetched, "ended": ended, "flawed": flawed, "days": days,
         "last_fetched": last_fetched, "last_resolved": last_resolved,
-        "stamp": format!("{total}.{resolved}.{fetched}.{last_fetched}.{fetch_at}.{fills_sum}"),
+        "stamp": rev, "rounds_stamp": format!("{rev}.{total}.{resolved}.{flawed}"),
     }))
 }
 
 /// 所有市场这段日期的数据指纹(全部市场、观察列表"全部市场"用)
 pub fn stamp_all(store: &Store, d1: &str, d2: &str) -> Result<String> {
-    let (a, b, c, d, f, fs) = store.span_stamp(d1, d2).map_err(e)?;
-    Ok(format!("{a}.{b}.{c}.{d}.{f}.{fs}"))
+    store.rev(None, d1, d2).map_err(e)
 }
 
 /// 排行榜(命令行用; 看板那边会复用算好的合计, 见 board_json)
@@ -279,6 +280,7 @@ fn round_json(r: &RoundRow, p: &Pos, pnl: f64) -> Value {
         "first_ts": p.first_ts,
         "last_ts": p.last_ts,
         "pnl": r4(pnl),
+        "flaw": r.flaw,
     })
 }
 
@@ -397,7 +399,7 @@ pub fn rounds_day(store: &Store, m: &Market, day: &str) -> Result<Value> {
             json!({
                 "slug": r.slug, "title": r.title, "start_ts": r.start_ts, "end_ts": r.end_ts,
                 "winner": winner_label(r.pay()), "volume": r4(r.volume), "fetched": r.fetched,
-                "fills": r.fills, "traders": r.traders, "fee_rate": r.fee_rate,
+                "fills": r.fills, "traders": r.traders, "fee_rate": r.fee_rate.max(0.0), "flaw": r.flaw,
                 "taker_volume": x.map(|x| r4(x.taker)),
                 "pre_volume": x.map(|x| r4(x.taker_pre)),
                 "best": x.map(|x| json!({"who": named(&x.best.0), "pnl": r4(x.best.1)})),
@@ -478,7 +480,7 @@ pub fn round_detail(store: &Store, r: &RoundRow, fills: &[Fill]) -> Result<Value
     Ok(json!({
         "round": {
             "slug": r.slug, "market": r.market, "title": r.title, "start_ts": r.start_ts, "end_ts": r.end_ts,
-            "winner": winner_label(pay), "volume": r4(r.volume), "fetched": r.fetched, "fee_rate": r.fee_rate,
+            "winner": winner_label(pay), "volume": r4(r.volume), "fetched": r.fetched, "fee_rate": r.fee_rate.max(0.0), "flaw": r.flaw,
             "condition_id": r.condition_id,
         },
         "participants": participants,

@@ -381,17 +381,27 @@
       else if (total > resolved) parts.push('还有 ' + (total - resolved) + ' 轮没开始或没结算');
       if (unlistedDays > 0 && total > 0) parts.push('还有 ' + unlistedDays + ' 天尚未列出轮次，统计暂不完整');
     }
+    if (p.flawed) parts.push(h('span.flawtext', { title: FLAW_TIP }, '其中 ' + p.flawed + ' 轮的成交没对上, 数字可能不准'));
     if (offline) parts.push('离线模式，不自动补拉');
     else if (oldDays > 0) parts.push('超过 90 天前的历史日期不自动补拉');
     var pct = resolved ? Math.round(done * 100 / Math.max(1, resolved)) : 0;
     var busy = !offline && !oldDays && (done < resolved || !listedAll);
     var meta = [PB.dataAt ? '页面数据 ' + fmt.time(PB.dataAt / 1000, false, true) + ' 取' : null, '金额单位 USDC'].filter(Boolean).join(' · ');
-    return h('div.progress' + (busy ? '.busy' : ''), {
+    var node = h('div.progress' + (busy ? '.busy' : ''), {
       title: offline ? '当前处于 --offline 只看缓存模式' : '一轮收盘后要等 Polymarket 结算(一般 1~2 分钟)才能统计; 后台统计好了页面会自己更新'
     }, h('span', label ? label + ': ' : '', parts.map(function (x, i) { return [i ? ' · ' : '', x]; })),
       busy && resolved ? h('div.pbar', h('i', { style: { width: pct + '%' } })) : null,
       h('span.muted.pmeta', meta));
+    // 后台刷新状态时就地更新这一行(见 app.js 的 freshProgress)
+    PB.liveProgress = { el: node, label: label, json: JSON.stringify(p) };
+    return node;
   };
+
+  // 成交没对上的轮次(后台核对见 src/audit.rs)
+  var FLAW_TIP = '拉到的成交要核对过才算数: 每笔撮合两边都在、份数相等, 所有人的盈亏加起来是 0, 总份数不比 Polymarket 记的少。没对上的后台会隔一阵再查(收盘后最多查 3 天)';
+  function flawTag(flaw) {
+    return flaw ? h('span.tag.wait', { title: '成交没对上: ' + flaw + '。\n' + FLAW_TIP }, '没对上') : null;
+  }
 
   // 能排序的表: cols = [{label, key, num, get(row) 排序用, cell(row, i), cls}], opts = {id, limit, rowClick, sortKey, desc, urlSort, onSort}
   // id: 这一页里固定的表名(记排序用, 每个调用的地方都给); urlSort: sortKey 来自地址栏, 以地址栏为准, 不用记住的排序
@@ -1352,7 +1362,7 @@
             h('a.nw', { href: PB.link('round', r.slug, { params: { a: d.wallet } }) }, fmt.time(r.start_ts, ctx.days > 1)),
             mobileRoundSub(r));
         } },
-        { label: '结果', key: 'w', cell: function (r) { return winnerTag(r.winner); } },
+        { label: '结果', key: 'w', cell: function (r) { return h('span.nw', winnerTag(r.winner), flawTag(r.flaw)); } },
         { label: '买入时间', key: 'bt', num: true, cls: 'hide-s',
           tip: '这一轮按买入金额加权的平均买入点(相对开盘时刻); 鼠标停上去看首笔买入与距收盘时间',
           get: buyDtOf,
@@ -1730,6 +1740,7 @@
           var wNm = ui.displayName(r.worst.who[0], r.worst.who[1]) || fmt.addr(r.worst.who[0]);
           hoverTip.appendChild(h('div', '最亏: ', wNm, ' ', h('span.loss', fmt.signed(r.worst.pnl))));
         }
+        if (r.flaw) hoverTip.appendChild(h('div.flawtext', '成交没对上: ' + r.flaw));
         hoverTip.style.display = 'block';
         posTip(e);
       }
@@ -2271,9 +2282,9 @@
               type: 'button',
               title: (si.side === 'Up' ? '连涨 ' : '连跌 ') + si.len + ' 轮 (第 ' + si.pos + '/' + si.len + ' 轮, ' + fmt.time(si.run.start_ts) + '–' + fmt.time(si.run.end_ts) + ')，点击筛选此次连涨跌',
               onclick: function (e) { e.stopPropagation(); selectRun(si.runId); }
-            }, si.pos + '/' + si.len));
+            }, si.pos + '/' + si.len), flawTag(r.flaw));
           }
-          return stateTag(r);
+          return h('span.nw', stateTag(r), flawTag(r.flaw));
         } },
         { label: '市场成交额', key: 'v', num: true, get: function (r) { return r.volume; }, cell: function (r) {
           var v = r.volume || 0;
@@ -2576,6 +2587,9 @@
         ui.stat('费率', r.fee_rate ? String(r.fee_rate) : '免手续费', '吃单手续费 = 份数 × 费率 × p × (1 − p)')));
       if (noTape) {
         el.appendChild(h('div.progress', h('span', '离线模式只看缓存: 这一轮的逐笔成交缓存里没有(还没统计完, 或者是老版本的缓存), 所以成交额、价格走势和逐笔成交都看不到; 联网运行看板就能看到。')));
+      }
+      if (r.flaw) {
+        el.appendChild(h('div.progress', h('span.flawtext', { title: FLAW_TIP }, '这一轮的成交没对上: ' + r.flaw + '。下面的数字可能不准; 后台会隔一阵再查, 对上了会自己更新。')));
       }
       var focusBarSlot = h('div');
       el.appendChild(focusBarSlot);
@@ -3119,6 +3133,7 @@
         h('p', '每一轮、每个地址: 盈亏 = 卖出收到的钱 − 买入花的钱 + 结算时手里的份数 × 每份拿回的钱(赢的一边 1 USDC, 输的 0) − 手续费。'),
         h('p', '成交来自 Polymarket Data API(买卖两边都有, 挂单的、吃单的都算); 拆分(split)、合并(merge)不在成交里, 但它们结算时正好值 1 USDC, 不影响盈亏; 赎回就是把份数换成钱, 已经按结算价算进去了。'),
         h('p', '手续费: Polymarket 只收吃单的, 份数 × 费率 × p × (1 − p); 费率按每一轮写的(BTC 5 / 15 分钟和商品、股指、个股、外汇的日涨跌 0.05, 其余 0.01)。成交接口不直接给手续费, 这里是按公式估的。挂单返佣按天另发, 不在这里。'),
+        h('p', '拉到的成交先核对再算: 每笔撮合的吃单方、挂单方都在, 两边份数相等; 一轮里所有人的盈亏(不算手续费)加起来是 0; 总份数不比 Polymarket 记的少。没对上的先不统计, 过会儿重新拉; 收盘 15 分钟还没对上的先算出来、标上"没对上", 之后隔一阵再查。'),
         h('p', '一轮算在它开盘那一刻(' + PB.meta.tz + ')所在的那一天。只统计已经结算的轮次; 收盘后一般半分钟左右能看到(偶尔有结算很慢的, 最多等 3 天)。'),
         h('p', '商品、股指、个股、外汇只在交易时段 / 交易日开, 周末、节假日没有轮次。它们的日涨跌开盘、收盘时间以 Polymarket 写的为准: 股指、个股美东 9:30–16:00; 外汇从前一天美东 17:00 起, 周一那轮从上周五算起, 72 小时。'))));
       el.appendChild(ui.card('对手方与按成交价位的盈亏', h('div.prose',

@@ -1821,8 +1821,9 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             let st = store(state)?;
             let text = q.get("wallet").cloned().unwrap_or_default();
             let wallet = resolve_wallet(state, &st, &text).ok_or_else(|| bad(format!("找不到这个地址或名字: {text}")))?;
-            let mut v = report::address(&st, &engine.clock, &wallet, m, &d1, &d2).map_err(|e| ise_log("算地址页失败", e))?;
+            // 指纹先读、数据后读(下面几个接口也是): 中间正好有新数据时, 页面至多多刷新一次, 不会拿着旧数据配新指纹、再也不刷新
             let p = progress(&st, m, &d1, &d2)?;
+            let mut v = report::address(&st, &engine.clock, &wallet, m, &d1, &d2).map_err(|e| ise_log("算地址页失败", e))?;
             let bd = board_data(state, &st, m, &d1, &d2, &stamp_of(&p))?;
             let in_board = bd.index.contains_key(&wallet);
             if let Some(&i) = bd.index.get(&wallet) {
@@ -1859,8 +1860,9 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             }
             engine.want(&day, &day);
             let st = store(state)?;
+            let p = progress(&st, m, &day, &day)?;
             let mut v = report::rounds_day(&st, m, &day).map_err(|e| ise_log("读轮次失败", e))?;
-            v["progress"] = progress(&st, m, &day, &day)?;
+            v["progress"] = p;
             Ok(Reply::Json(v))
         }
         (&Method::GET, "/api/round") => {
@@ -2032,8 +2034,8 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                 .map(|w| w.wallet.clone())
                 .collect();
             if all_markets {
-                let per = st.wallets_by_market(&wallets, &d1, &d2).map_err(dbe)?;
                 let stamp = report::stamp_all(&st, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
+                let per = st.wallets_by_market(&wallets, &d1, &d2).map_err(dbe)?;
                 drop(st);
                 let kinds = if check_ws.is_empty() {
                     engine.wallet_kinds()
@@ -2541,8 +2543,8 @@ mod tests {
             };
             store.upsert_rounds("btc-updown-4h", &[r4h], c).unwrap();
             store.upsert_rounds("sol-updown-1d", &[r1d], c).unwrap();
-            store.save_rounds(&[crate::store::RoundSave { slug: "btc-updown-4h-1796619600", pay: (1.0, 0.0), pos: Vec::new(), fills: 0, tape: crate::tape::encode(&[], 1796619600) }], &HashMap::new()).unwrap();
-            store.save_rounds(&[crate::store::RoundSave { slug: "sol-updown-1d-1796490000", pay: (0.0, 1.0), pos: Vec::new(), fills: 0, tape: crate::tape::encode(&[], 1796490000) }], &HashMap::new()).unwrap();
+            store.save_rounds(&[crate::store::RoundSave { slug: "btc-updown-4h-1796619600", pay: (1.0, 0.0), pos: Vec::new(), fills: 0, tape: crate::tape::encode(&[], 1796619600), audit: Default::default() }], &HashMap::new()).unwrap();
+            store.save_rounds(&[crate::store::RoundSave { slug: "sol-updown-1d-1796490000", pay: (0.0, 1.0), pos: Vec::new(), fills: 0, tape: crate::tape::encode(&[], 1796490000), audit: Default::default() }], &HashMap::new()).unwrap();
         }
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
         rt.block_on(async move {

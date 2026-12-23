@@ -158,6 +158,7 @@ code.copy:hover { background: color-mix(in srgb, var(--accent) 12%, var(--surfac
 code.copy::after { content: "复制"; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11px; color: var(--accent); opacity: 0.92; flex-shrink: 0; }
 
 .progress { font-size: 13px; color: var(--text-2); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 7px 12px; margin-bottom: 12px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.flawtext { color: var(--star); }
 .progress.busy { border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
 .pbar { flex: 1; min-width: 120px; max-width: 320px; height: 5px; background: var(--surface-2); border-radius: 3px; overflow: hidden; }
 .pbar i { display: block; height: 100%; background: var(--accent); transition: width 0.4s; }
@@ -581,7 +582,7 @@ svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
 .stylehead { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }
 .keychecks { margin: 6px 0; padding-left: 18px; }
 .keychecks li { margin: 3px 0; }
-.keychecks .tag, .tbl .nw .tag.wait { margin-left: 6px; }
+.keychecks .tag, .tbl .nw .tag + .tag.wait, .tbl .nw .st-badge + .tag.wait { margin-left: 6px; }
 .also { color: var(--text-2); }
 details.fold { margin: 8px 0; }
 details.fold > summary { cursor: pointer; color: var(--accent, #2b6cb0); user-select: none; }

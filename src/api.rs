@@ -5,6 +5,7 @@
 //!
 //! 接口限额是按 IP 算的(Data API v2 `/trades` 每 10 秒 300 次), 这里统一限速, 遇到 429 / 503 按 `Retry-After` 等一下再试。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -27,6 +28,7 @@ pub struct Round {
     /// 结算后每份 Up / Down 拿回多少(1 或 0; 平局 0.5); 没结算是 None
     pub pay: Option<(f64, f64)>,
     pub closed: bool,
+    /// 吃单手续费率; -1 = 收手续费但没写费率(算盈亏时当 0, 这一轮标成没对上)
     pub fee_rate: f64,
     pub fee_exp: f64,
     pub volume: f64,
@@ -106,6 +108,24 @@ impl std::fmt::Display for Retiring {
             write!(f, ", 平台说明: {}", self.note)?;
         }
         Ok(())
+    }
+}
+
+/// 拉下来的成交
+#[derive(Debug, Default)]
+pub struct Trades {
+    pub fills: Vec<Fill>,
+    /// 没算进来的行数, 按轮次(condition; 认不出是哪一轮的记在空字符串下): 解不出来的, 还有只在"吃单"那份里有、全部成交里没有的
+    pub lost: HashMap<String, usize>,
+}
+
+impl Trades {
+    /// 这一轮没算进来的有几行(认不出是哪一轮的也算上: 可能就是它的)
+    pub fn lost_in(&self, condition_id: &str) -> usize {
+        self.lost.get(condition_id).copied().unwrap_or(0) + self.lost.get("").copied().unwrap_or(0)
+    }
+    pub fn lost_total(&self) -> usize {
+        self.lost.values().sum()
     }
 }
 
@@ -362,28 +382,34 @@ impl Client {
     }
 
     /// 拉成交: `query` 是 `condition=…`、`user=…&start=…&end=…` 或 `user=…&condition=…`; 每一行都带上是不是 taker
-    pub fn fills(&self, query: &str) -> Result<Vec<Fill>> {
-        let all = self.trades_raw(query, false)?;
-        if all.is_empty() {
+    pub fn fills(&self, query: &str) -> Result<Trades> {
+        let mut out = self.trades_raw(query, false)?;
+        if out.fills.is_empty() {
             // 一笔都没有就不用再问哪些是吃单
-            return Ok(all);
+            return Ok(out);
         }
         let takers = self.trades_raw(query, true)?;
-        Ok(mark_takers(all, takers))
+        // 吃单那份里解不出来的不用再记: 全部成交里也有它
+        for t in mark_takers(&mut out.fills, takers.fills) {
+            *out.lost.entry(t.condition_id).or_default() += 1;
+        }
+        if out.lost_total() > 0 {
+            crate::log_ts("接口", &format!("{query}: 有 {} 行成交解不出来、对不上, 没算进来", out.lost_total()));
+        }
+        Ok(out)
     }
 
     /// 一轮或几轮(最多 20 个 condition)的全部成交
-    pub fn fills_of_conditions(&self, conditions: &[&str]) -> Result<Vec<Fill>> {
+    pub fn fills_of_conditions(&self, conditions: &[&str]) -> Result<Trades> {
         if conditions.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Trades::default());
         }
         self.fills(&format!("condition={}", conditions.join(",")))
     }
 
-    fn trades_raw(&self, query: &str, taker_only: bool) -> Result<Vec<Fill>> {
-        let mut out = Vec::new();
+    fn trades_raw(&self, query: &str, taker_only: bool) -> Result<Trades> {
+        let mut out = Trades::default();
         let mut cursor: Option<String> = None;
-        let mut bad = 0usize;
         for page_no in 0..=MAX_PAGES {
             if page_no == MAX_PAGES {
                 return Err(ApiError::refused(format!("成交翻了 {MAX_PAGES} 页还没完, 只拿一部分盈亏会算错: {query}")));
@@ -399,24 +425,21 @@ impl Client {
             let v = self.get_json(&url, false)?;
             let page: TradesPage = serde_json::from_value(v)
                 .map_err(|e| ApiError::refused(format!("成交的格式和预期的不一样 ({e}): {url}")))?;
-            // 一行一行解析: 某一行格式怪(比如字段是 null)只丢这一行, 不让整批失败
+            // 一行一行解析: 某一行格式怪(比如字段是 null)只丢这一行, 记下来是哪一轮的, 不让整批失败
             for row in page.data {
-                match serde_json::from_value::<RawTrade>(row) {
-                    Ok(t) => {
-                        if let Some(f) = t.into_fill() {
-                            out.push(f);
-                        }
-                    }
-                    Err(_) => bad += 1,
+                let cond = row.get("condition_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                match serde_json::from_value::<RawTrade>(row).ok().and_then(RawTrade::into_fill) {
+                    Some(f) => out.fills.push(f),
+                    None => *out.lost.entry(cond).or_default() += 1,
                 }
             }
+            let more = page.pagination.as_ref().is_some_and(|p| p.has_more);
             match page.pagination.and_then(|p| p.next_cursor).filter(|c| !c.is_empty()) {
+                None if more => return Err(ApiError::refused(format!("成交说还有下一页, 却没给游标: {url}"))),
+                Some(c) if Some(&c) == cursor.as_ref() => return Err(ApiError::refused(format!("成交的翻页游标不往前走: {url}"))),
                 Some(c) => cursor = Some(c),
                 None => break,
             }
-        }
-        if bad > 0 {
-            eprintln!("[接口] {query}: {bad} 行成交格式不对, 跳过了");
         }
         Ok(out)
     }
@@ -449,7 +472,7 @@ const LEGACY_SECS: i64 = 600;
 
 #[derive(Deserialize)]
 struct TradesPage {
-    #[serde(default, deserialize_with = "nullable")]
+    /// 不给默认值: 字段缺了、是 null(格式变了)要报错, 不能当成"一笔成交也没有"(没有成交时平台给的是空列表)
     data: Vec<Value>,
     #[serde(default)]
     pagination: Option<Pagination>,
@@ -467,6 +490,8 @@ where
 struct Pagination {
     #[serde(default)]
     next_cursor: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    has_more: bool,
 }
 #[derive(Deserialize)]
 struct RawTrade {
@@ -510,7 +535,9 @@ impl RawTrade {
             || !self.size.is_finite()
             || self.size <= 0.0
             || !self.price.is_finite()
-            || !(0.0..=1.0).contains(&self.price)
+            // 真实成交的价格都大于 0; 是 0 说明字段没写或者改名了
+            || self.price <= 0.0
+            || self.price > 1.0
             || self.timestamp <= 0
         {
             return None;
@@ -539,9 +566,9 @@ impl RawTrade {
     }
 }
 
-/// 全部成交里哪些是 taker 那一边: 和 `taker_only=true` 拉到的一行一行对上(同一市场、同一笔交易、同一个地址、同一边、同样的份数和价格)
-pub fn mark_takers(mut all: Vec<Fill>, takers: Vec<Fill>) -> Vec<Fill> {
-    use std::collections::HashMap;
+/// 全部成交里哪些是 taker 那一边: 和 `taker_only=true` 拉到的一行一行对上(同一市场、同一笔交易、同一个地址、同一边、同样的份数和价格);
+/// 返回对不上的吃单(全部成交里没有, 说明全部成交那份没拉全)
+pub fn mark_takers(all: &mut [Fill], takers: Vec<Fill>) -> Vec<Fill> {
     let key = |f: &Fill| {
         (
             f.condition_id.clone(),
@@ -553,19 +580,16 @@ pub fn mark_takers(mut all: Vec<Fill>, takers: Vec<Fill>) -> Vec<Fill> {
             (f.price * 1e9).round() as i64,
         )
     };
-    let mut want: HashMap<_, u32> = HashMap::new();
-    for t in &takers {
-        *want.entry(key(t)).or_default() += 1;
+    let mut want: HashMap<_, Vec<Fill>> = HashMap::new();
+    for t in takers {
+        want.entry(key(&t)).or_default().push(t);
     }
     for f in all.iter_mut() {
-        if let Some(n) = want.get_mut(&key(f)) {
-            if *n > 0 {
-                *n -= 1;
-                f.taker = true;
-            }
+        if want.get_mut(&key(f)).is_some_and(|v| v.pop().is_some()) {
+            f.taker = true;
         }
     }
-    all
+    want.into_values().flatten().collect()
 }
 
 fn parse_json_list(v: Option<&Value>) -> Vec<String> {
@@ -642,15 +666,15 @@ pub fn parse_event(ev: &Value) -> Option<Round> {
     } else {
         None
     };
-    let fees_enabled = m.get("feesEnabled").and_then(Value::as_bool).unwrap_or(false);
     let sched = m.get("feeSchedule");
-    let (fee_rate, fee_exp) = if fees_enabled {
-        (
-            num(sched.and_then(|s| s.get("rate"))).unwrap_or(0.0),
-            num(sched.and_then(|s| s.get("exponent"))).unwrap_or(1.0),
-        )
-    } else {
-        (0.0, 1.0)
+    let rate = num(sched.and_then(|s| s.get("rate"))).filter(|r| *r >= 0.0);
+    let exp = num(sched.and_then(|s| s.get("exponent"))).unwrap_or(1.0);
+    let (fee_rate, fee_exp) = match m.get("feesEnabled").and_then(Value::as_bool) {
+        // 明说收手续费, 费率却没有(格式变了): 不能悄悄当成不收
+        Some(true) => (rate.unwrap_or(-1.0), exp),
+        Some(false) => (0.0, 1.0),
+        // 没写收不收: 有费率就按费率
+        None => rate.map(|r| (r, exp)).unwrap_or((0.0, 1.0)),
     };
     Some(Round {
         event_id: ev.get("id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
@@ -936,6 +960,24 @@ mod tests {
     }
 
     #[test]
+    fn unknown_fee_is_not_free() {
+        let mut ev = event("[\"1\", \"0\"]", "resolved");
+        let fee = |ev: &Value| parse_event(ev).map(|r| (r.fee_rate, r.fee_exp)).unwrap();
+        assert_eq!(fee(&ev), (0.05, 1.0));
+        ev["markets"][0]["feeSchedule"] = json!({"exponent": 1, "takerRate": 0.05});
+        assert_eq!(fee(&ev).0, -1.0);
+        ev["markets"][0]["feeSchedule"] = Value::Null;
+        assert_eq!(fee(&ev).0, -1.0);
+        ev["markets"][0]["feesEnabled"] = json!(false);
+        assert_eq!(fee(&ev), (0.0, 1.0));
+        // 没写收不收: 有费率就按费率, 都没有当不收(老轮次)
+        ev["markets"][0].as_object_mut().unwrap().remove("feesEnabled");
+        assert_eq!(fee(&ev), (0.0, 1.0));
+        ev["markets"][0]["feeSchedule"] = json!({"rate": 0.07, "exponent": 1});
+        assert_eq!(fee(&ev), (0.07, 1.0));
+    }
+
+    #[test]
     fn null_fields_do_not_break_a_page() {
         let a = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
         let b = "0x1111111111111111111111111111111111111111";
@@ -953,6 +995,71 @@ mod tests {
         assert!(rows[3].is_none()); // 格式不对
     }
 
+    /// 解不出来的行、只在"吃单"那份里有的行, 记到它那一轮头上; 格式整个变了、翻页信息自相矛盾要报错, 不能当成没有成交
+    #[test]
+    fn lost_rows_and_broken_pages_are_reported() {
+        let a = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
+        let row = move |cond: &str, tx: &str| json!({"proxy_wallet": a, "side": "BUY", "condition_id": cond, "outcome_index": 0, "size": 2.0, "price": 0.5, "timestamp": 9, "transaction_hash": tx});
+        let f = Fake::start(move |u| {
+            let mut nameless = row("0xB", "t3");
+            nameless["price"] = Value::Null;
+            let taker = param(u, "taker_only") == "true";
+            match param(u, "condition").as_str() {
+                "ok" if taker => Reply::json(json!({"data": [row("0xA", "t1"), row("0xB", "只在这里")]})),
+                "ok" => Reply::json(json!({"data": [row("0xA", "t1"), row("0xA", "t2"), nameless, {"side": "BUY"}], "pagination": {"has_more": false, "next_cursor": null}})),
+                "renamed" => Reply::json(json!({"trades": [row("0xA", "t1")]})),
+                "null" => Reply::json(json!({"data": null})),
+                _ => Reply::json(json!({"data": [row("0xA", "t1")], "pagination": {"has_more": true, "next_cursor": null}})),
+            }
+        });
+        let c = Client::with_bases(&f.base, &f.base);
+        let t = c.fills_of_conditions(&["ok"]).unwrap();
+        assert_eq!((t.fills.len(), t.lost_total()), (2, 3));
+        // 0xa 只摊上那行认不出是哪一轮的; 0xb 另外还有价格是 null 的、只在吃单那份里的
+        assert_eq!((t.lost_in("0xa"), t.lost_in("0xb")), (1, 3));
+        for bad in ["renamed", "null", "more"] {
+            assert_eq!(c.fills_of_conditions(&[bad]).unwrap_err().kind, ErrKind::Refused, "{bad}");
+        }
+    }
+
+    /// 真实成交核对得上(要联网, 平常不跑): 每个市场最近结算的几轮
+    #[test]
+    #[ignore]
+    fn live_trades_add_up() {
+        let c = Client::new();
+        let now = crate::clock::Clock::now();
+        let all = crate::markets::ALL;
+        let (next, bad) = (AtomicU64::new(0), Mutex::new(Vec::new()));
+        let seen = Mutex::new((0usize, 0usize, 0.0f64));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    while let Some(m) = all.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
+                        let back = if m.secs >= 86_400 { 3 * 86_400 } else { (m.secs * 6).min(86_400) };
+                        let list = c.rounds_ending(m.series_id, &m.slug_prefix(), now - 1200 - back, now - 1200).unwrap();
+                        let rounds: Vec<_> = list.rounds.iter().filter(|r| r.pay.is_some()).take(4).collect();
+                        let t = c.fills_of_conditions(&rounds.iter().map(|r| r.condition_id.as_str()).collect::<Vec<_>>()).unwrap();
+                        for r in rounds {
+                            let these: Vec<&Fill> = t.fills.iter().filter(|f| f.condition_id == r.condition_id).collect();
+                            let a = crate::audit::check(&these, r.volume, t.lost_in(&r.condition_id));
+                            let mut s = seen.lock().unwrap();
+                            s.0 += 1;
+                            s.1 += these.len();
+                            if r.volume > 0.0 {
+                                s.2 = s.2.max((r.volume - a.taker_sh).abs());
+                            }
+                            if !a.flaw.is_empty() {
+                                bad.lock().unwrap().push(format!("{}: {}", r.slug, a.flaw));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        println!("{:?} (轮次, 成交行数, 和 Gamma 成交额最多差几份)", seen.lock().unwrap());
+        assert!(bad.lock().unwrap().is_empty(), "{:#?}", bad.lock().unwrap());
+    }
+
     #[test]
     fn taker_marking_is_one_to_one() {
         let f = |w: &str, buy: bool| Fill {
@@ -968,10 +1075,12 @@ mod tests {
             taker: false,
             name: String::new(),
         };
-        let all = vec![f("a", true), f("a", true), f("b", false)];
-        let marked = mark_takers(all, vec![f("a", true)]);
-        assert_eq!(marked.iter().filter(|x| x.taker).count(), 1);
-        assert!(!marked[2].taker);
+        let mut all = vec![f("a", true), f("a", true), f("b", false)];
+        // 多出来的一条吃单(全部成交里没有)要报出来
+        let left = mark_takers(&mut all, vec![f("a", true), f("x", true)]);
+        assert_eq!(all.iter().filter(|x| x.taker).count(), 1);
+        assert!(!all[2].taker);
+        assert_eq!(left, vec![f("x", true)]);
     }
 
     #[test]
@@ -998,7 +1107,7 @@ mod tests {
     #[test]
     fn into_fill_rejects_out_of_range_price_and_ts() {
         let w = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
-        for (price, ts) in [(-0.01, 10), (1.01, 10), (f64::NAN, 10), (0.5, 0), (0.5, -5)] {
+        for (price, ts) in [(-0.01, 10), (0.0, 10), (1.01, 10), (f64::NAN, 10), (0.5, 0), (0.5, -5)] {
             let raw = RawTrade {
                 proxy_wallet: w.into(),
                 side: "BUY".into(),
@@ -1031,8 +1140,9 @@ mod tests {
             taker: false,
             name: String::new(),
         };
-        let marked = mark_takers(vec![f("0xa"), f("0xb")], vec![f("0xb")]);
-        assert!(!marked[0].taker);
-        assert!(marked[1].taker);
+        let mut all = vec![f("0xa"), f("0xb")];
+        assert!(mark_takers(&mut all, vec![f("0xb")]).is_empty());
+        assert!(!all[0].taker);
+        assert!(all[1].taker);
     }
 }
