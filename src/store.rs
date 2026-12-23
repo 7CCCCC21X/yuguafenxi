@@ -96,6 +96,14 @@ PRAGMA cache_size = -4096;
 PRAGMA mmap_size = 67108864;
 "#;
 
+/// 别的连接正在写时, 最多排队等多久
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 主动拒绝的操作(不是 SQLite 自己的错): 给人看的说明放在里面
+fn refused(msg: String) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(msg))
+}
+
 /// 收盘后多久再补抓一次成交(接口偶尔晚几十秒才把最后几笔收进去)
 pub const REFETCH_AFTER: i64 = 600;
 
@@ -203,6 +211,40 @@ pub struct RoundStat {
     /// 成交额(按吃单那一边算, 每笔撮合只算一次)和其中开盘前成交的
     pub taker: f64,
     pub taker_pre: f64,
+}
+
+/// 缓存里现有的一轮(存新列出来的轮次时比一比变了没有)
+struct KnownRound {
+    day: String,
+    info: Round,
+    fetched: bool,
+}
+
+impl KnownRound {
+    /// 已经算好的盈亏还作数吗: 结算价、开收盘时间、费率有一样变了就要重新统计。新列出来的没写结算价的不算变
+    fn stale_result(&self, new: &Round) -> bool {
+        let old = &self.info;
+        let moved = |a: f64, b: f64| (a - b).abs() > 1e-9;
+        let pay = match (old.pay, new.pay) {
+            (Some(a), Some(b)) => moved(a.0, b.0) || moved(a.1, b.1),
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+        pay || (old.start_ts, old.end_ts) != (new.start_ts, new.end_ts) || moved(old.fee_rate, new.fee_rate) || moved(old.fee_exp, new.fee_exp)
+    }
+
+    /// 和新列出来的有没有不一样(要不要写)
+    fn differs(&self, new: &Round, clock: &Clock) -> bool {
+        let mut old = self.info.clone();
+        // 统计过的轮次不会被"没结算"盖掉; 新列出来的没写成交额时留着原来的
+        if self.fetched && new.pay.is_none() {
+            old.pay = None;
+        }
+        if new.volume <= 0.0 {
+            old.volume = new.volume;
+        }
+        old != *new || self.day != clock.day_of(new.start_ts)
+    }
 }
 
 /// 一轮统计好了要存的东西
@@ -340,12 +382,22 @@ fn agg_from(row: &rusqlite::Row<'_>, wallet_at: usize, at: usize) -> Result<Agg>
     })
 }
 
+/// 时区和缓存的不一样时怎么办
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TzRule {
+    /// 把缓存改成现在的时区(看板启动时, 或者命令行明确写了 `--rewrite-tz`)
+    Rewrite,
+    /// 报错, 不动缓存(命令行、只看缓存时)
+    Refuse,
+}
+
 impl Store {
+    #[cfg(test)]
     pub fn open(path: &Path, clock: &Clock) -> Result<Store> {
-        Self::open_opts(path, clock, true)
+        Self::open_opts(path, clock, TzRule::Rewrite)
     }
 
-    pub fn open_opts(path: &Path, clock: &Clock, allow_tz_rewrite: bool) -> Result<Store> {
+    pub fn open_opts(path: &Path, clock: &Clock, tz: TzRule) -> Result<Store> {
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() && !dir.exists() && std::fs::create_dir_all(dir).is_ok() {
                 #[cfg(unix)]
@@ -356,12 +408,16 @@ impl Store {
             }
         }
         let conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.busy_timeout(BUSY_WAIT)?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(PRAGMAS)?;
         let store = Store { conn };
-        store.check_tz(clock, allow_tz_rewrite)?;
+        store.check_tz(clock, tz)?;
         store.migrate()?;
+        let fixed = store.repair_days(clock)?;
+        if fixed > 0 {
+            eprintln!("[缓存] 有 {fixed} 轮记的日期和时区 {} 对不上(以前用别的时区改过这份缓存), 已经改正, 这几天会重新汇总", clock.name);
+        }
         let _ = store.conn.execute_batch("PRAGMA optimize(0x10002);");
         Ok(store)
     }
@@ -369,14 +425,17 @@ impl Store {
     /// 已经用 `open` 打开过一次(建表、升级都做过了): 只连上、设 PRAGMA
     pub fn open_fast(path: &Path) -> Result<Store> {
         let conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.busy_timeout(BUSY_WAIT)?;
         conn.execute_batch(PRAGMAS)?;
         Ok(Store { conn })
     }
 
-    /// 后台空闲时: 把 WAL 写回主库并截短(有人在读就下次再说)
+    /// 后台空闲时、退出时: 把 WAL 写回主库并截短。截短要等正在读的都读完, 等的时候占着写锁, 所以最多等四分之一秒, 等不到就下次再说
     pub fn checkpoint(&self) -> Result<(i64, i64, i64)> {
-        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        self.conn.busy_timeout(std::time::Duration::from_millis(250))?;
+        let r = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        self.conn.busy_timeout(BUSY_WAIT)?;
+        r
     }
 
     /// 忙碌期增量回写 WAL(不阻塞读者)
@@ -389,19 +448,15 @@ impl Store {
         self.conn.execute_batch("PRAGMA optimize")
     }
 
-    /// 在 BEGIN IMMEDIATE 里跑(先拿写锁, 免得读到一半被别的连接改了)
+    /// 在 BEGIN IMMEDIATE 里跑: 先拿写锁(别人在写就排队等)。先读后写的一律用它 —— 普通事务读完再去拿写锁,
+    /// 中间只要有别的连接写过, SQLite 会马上报"锁住了", 等多久都没用
     fn immediate<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        match f() {
-            Ok(v) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(v)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(err)
-            }
+        let r = f().and_then(|v| self.conn.execute_batch("COMMIT").map(|_| v));
+        if r.is_err() && !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
         }
+        r
     }
 
     #[cfg(test)]
@@ -409,7 +464,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         let store = Store { conn };
-        store.check_tz(clock, true)?;
+        store.check_tz(clock, TzRule::Rewrite)?;
         Ok(store)
     }
 
@@ -619,39 +674,33 @@ impl Store {
         })
     }
 
+    /// 缓存是按哪个时区分日期的
+    pub fn tz(&self) -> Result<Option<String>> {
+        self.meta("tz")
+    }
+
     /// 换了时区: 每一轮算在哪一天要重新算
-    fn check_tz(&self, clock: &Clock, allow_rewrite: bool) -> Result<()> {
-        let old: Option<String> =
-            self.conn.query_row("SELECT value FROM meta WHERE key = 'tz'", [], |r| r.get(0)).optional()?;
+    fn check_tz(&self, clock: &Clock, rule: TzRule) -> Result<()> {
+        // 平常(时区一样)不拿写锁
+        let old = self.tz()?;
         if old.as_deref() == Some(clock.name.as_str()) {
             return Ok(());
         }
-        if let Some(old_tz) = &old {
-            if !allow_rewrite {
-                return Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
-                    Some(format!(
-                        "时区不一致: 缓存按 {old_tz} 统计, 当前指定 {}; 只读/--offline 模式禁止自动改写共享缓存",
-                        clock.name
-                    )),
-                ));
-            }
+        if let (Some(old), TzRule::Refuse) = (&old, rule) {
+            return Err(refused(format!(
+                "这份缓存是按 {old} 分日期的, 现在指定的是 {new}; 看板和命令行共用一份缓存, 改了时区两边的日期会算乱, 所以没有动它。\n\
+                 - 想用同一个时区: 去掉 --tz(或把 POLY_TZ 设成 {old})\n\
+                 - 想按 {new} 单独看: 加 --cache-dir 换一个缓存目录\n\
+                 - 确实要把这份缓存改成 {new}: 加 --rewrite-tz(看板也要改成同一个时区再重启)",
+                new = clock.name
+            )));
         }
         self.immediate(|| {
-            let old = self.meta("tz")?;
+            let old = self.tz()?;
             if old.as_deref() == Some(clock.name.as_str()) {
                 return Ok(());
             }
             if let Some(old) = &old {
-                if !allow_rewrite {
-                    return Err(rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
-                        Some(format!(
-                            "时区不一致: 缓存按 {old} 统计, 当前指定 {}; 只读/--offline 模式禁止自动改写共享缓存",
-                            clock.name
-                        )),
-                    ));
-                }
                 eprintln!("注意: 缓存原来按 {old} 时区分日期, 现在改成 {} —— 每一轮算在哪一天要重算(看板和命令行请用同一个时区)", clock.name);
                 let rows: Vec<(String, i64)> = {
                     let mut st = self.conn.prepare("SELECT slug, start_ts FROM rounds")?;
@@ -669,44 +718,96 @@ impl Store {
         })
     }
 
-    /// 存(或更新)轮次; 已经拉过成交的不动成交那部分, 但如果仲裁后结算价发生翻转则重置重算
+    /// 每一轮记的日期要和开盘时间对得上: 以前两个时区不同的程序共用过一份缓存的, 有些轮次会记在错的日期上。
+    /// 先按天看最早、最晚的开盘时间(很快), 有对不上的才逐轮改; 返回改了几轮
+    fn repair_days(&self, clock: &Clock) -> Result<usize> {
+        let bad: Vec<String> = {
+            let mut st = self.conn.prepare("SELECT day, MIN(start_ts), MAX(start_ts) FROM rounds GROUP BY day")?;
+            let it = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
+            let days: Vec<(String, i64, i64)> = it.collect::<Result<_>>()?;
+            days.into_iter().filter(|(d, lo, hi)| clock.day_of(*lo) != *d || clock.day_of(*hi) != *d).map(|(d, _, _)| d).collect()
+        };
+        if bad.is_empty() {
+            return Ok(0);
+        }
+        self.immediate(|| {
+            let mut n = 0;
+            for day in &bad {
+                let rows: Vec<(String, String, i64)> = {
+                    let mut st = self.conn.prepare_cached("SELECT slug, market, start_ts FROM rounds WHERE day = ?1")?;
+                    let it = st.query_map(params![day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                    it.collect::<Result<_>>()?
+                };
+                for (slug, market, ts) in rows {
+                    let right = clock.day_of(ts);
+                    if right != *day {
+                        self.conn.prepare_cached("UPDATE rounds SET day = ?2 WHERE slug = ?1")?.execute(params![slug, right])?;
+                        self.reopen_day(&market, day)?;
+                        self.reopen_day(&market, &right)?;
+                        n += 1;
+                    }
+                }
+            }
+            Ok(n)
+        })
+    }
+
+    /// 这一天的轮次变了(挪进挪出、要重新统计): 汇总作废, 标成没统计完
+    fn reopen_day(&self, market: &str, day: &str) -> Result<()> {
+        self.conn.prepare_cached("DELETE FROM rollups WHERE market = ?1 AND day = ?2")?.execute(params![market, day])?;
+        self.conn.prepare_cached("DELETE FROM wday WHERE market = ?1 AND day = ?2")?.execute(params![market, day])?;
+        self.conn.prepare_cached("UPDATE days SET complete = 0 WHERE market = ?1 AND day = ?2")?.execute(params![market, day])?;
+        Ok(())
+    }
+
+    /// 存(或更新)轮次, 只写有变化的。已经统计过的轮次: 结算价被仲裁翻过来了、开收盘时间或费率更正了, 就重新统计;
+    /// 别的不影响已经算好的数
     pub fn upsert_rounds(&self, market: &str, rounds: &[Round], clock: &Clock) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut cur_st = tx.prepare_cached("SELECT fetched, pay_up, pay_down, day FROM rounds WHERE slug = ?1")?;
-            let mut del_roll = tx.prepare_cached("DELETE FROM rollups WHERE market = ?1 AND day = ?2")?;
-            let mut del_wday = tx.prepare_cached("DELETE FROM wday WHERE market = ?1 AND day = ?2")?;
-            let mut reopen_day = tx.prepare_cached("UPDATE days SET complete = 0 WHERE market = ?1 AND day = ?2")?;
-            let mut reset_st = tx.prepare_cached("UPDATE rounds SET fetched = 0, pay_up = ?2, pay_down = ?3 WHERE slug = ?1")?;
-            let mut st = tx.prepare_cached(
+        // 没有变化的不用拿写锁(整天的列表大多数轮次和上次一样)
+        let mut todo = Vec::new();
+        for r in rounds {
+            if self.known_round(&r.slug)?.is_none_or(|old| old.differs(r, clock)) {
+                todo.push(r);
+            }
+        }
+        if todo.is_empty() {
+            return Ok(());
+        }
+        self.immediate(|| {
+            // 别的程序把缓存改成别的时区了: 不能再按自己的时区往里写日期
+            let tz = self.tz()?.unwrap_or_default();
+            if tz != clock.name {
+                return Err(refused(format!("缓存现在是按 {tz} 分日期的, 和这个程序的时区 {} 不一样, 没有写", clock.name)));
+            }
+            let mut reset = self.conn.prepare_cached("UPDATE rounds SET fetched = 0 WHERE slug = ?1")?;
+            let mut st = self.conn.prepare_cached(
                 "INSERT INTO rounds (slug, market, day, start_ts, end_ts, event_id, condition_id, title, pay_up, pay_down, closed, fee_rate, fee_exp, volume, token_up, token_down)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT (slug) DO UPDATE SET
-                    day = excluded.day, end_ts = excluded.end_ts, event_id = excluded.event_id, condition_id = excluded.condition_id, title = excluded.title,
+                    day = excluded.day, start_ts = excluded.start_ts, end_ts = excluded.end_ts, event_id = excluded.event_id,
+                    condition_id = excluded.condition_id, title = excluded.title,
                     pay_up = CASE WHEN rounds.fetched = 1 THEN rounds.pay_up ELSE excluded.pay_up END,
                     pay_down = CASE WHEN rounds.fetched = 1 THEN rounds.pay_down ELSE excluded.pay_down END,
-                    closed = excluded.closed, fee_rate = excluded.fee_rate, fee_exp = excluded.fee_exp, volume = excluded.volume,
+                    closed = excluded.closed, fee_rate = excluded.fee_rate, fee_exp = excluded.fee_exp,
+                    volume = CASE WHEN excluded.volume > 0 THEN excluded.volume ELSE rounds.volume END,
                     token_up = excluded.token_up, token_down = excluded.token_down",
             )?;
-            for r in rounds {
-                if let Some((nu, nd)) = r.pay {
-                    if let Some((fetched, eu, ed, old_day)) = cur_st
-                        .query_row(params![r.slug], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<f64>>(1)?, row.get::<_, Option<f64>>(2)?, row.get::<_, String>(3)?)))
-                        .optional()?
-                    {
-                        let changed = eu.map(|u| (u - nu).abs() > 1e-9).unwrap_or(true) || ed.map(|d| (d - nd).abs() > 1e-9).unwrap_or(true);
-                        if fetched != 0 && changed {
-                            del_roll.execute(params![market, old_day])?;
-                            del_wday.execute(params![market, old_day])?;
-                            reopen_day.execute(params![market, old_day])?;
-                            reset_st.execute(params![r.slug, nu, nd])?;
-                        }
+            for r in todo {
+                let day = clock.day_of(r.start_ts);
+                if let Some(old) = self.known_round(&r.slug)? {
+                    let redo = old.fetched && old.stale_result(r);
+                    if redo {
+                        reset.execute(params![r.slug])?;
+                    }
+                    if redo || old.day != day {
+                        self.reopen_day(market, &old.day)?;
+                        self.reopen_day(market, &day)?;
                     }
                 }
                 st.execute(params![
                     r.slug,
                     market,
-                    clock.day_of(r.start_ts),
+                    day,
                     r.start_ts,
                     r.end_ts,
                     r.event_id,
@@ -722,8 +823,38 @@ impl Store {
                     r.token_down
                 ])?;
             }
-        }
-        tx.commit()
+            Ok(())
+        })
+    }
+
+    fn known_round(&self, slug: &str) -> Result<Option<KnownRound>> {
+        self.conn
+            .prepare_cached(
+                "SELECT day, start_ts, end_ts, event_id, condition_id, title, pay_up, pay_down, closed, fee_rate, fee_exp, volume, token_up, token_down, fetched
+                 FROM rounds WHERE slug = ?1",
+            )?
+            .query_row(params![slug], |r| {
+                Ok(KnownRound {
+                    day: r.get(0)?,
+                    info: Round {
+                        slug: slug.to_string(),
+                        start_ts: r.get(1)?,
+                        end_ts: r.get(2)?,
+                        event_id: r.get(3)?,
+                        condition_id: r.get(4)?,
+                        title: r.get(5)?,
+                        pay: r.get::<_, Option<f64>>(6)?.zip(r.get(7)?),
+                        closed: r.get::<_, i64>(8)? != 0,
+                        fee_rate: r.get(9)?,
+                        fee_exp: r.get(10)?,
+                        volume: r.get(11)?,
+                        token_up: r.get(12)?,
+                        token_down: r.get(13)?,
+                    },
+                    fetched: r.get::<_, i64>(14)? != 0,
+                })
+            })
+            .optional()
     }
 
     pub fn mark_listed(&self, market: &str, day: &str, at: i64, complete: bool) -> Result<()> {
@@ -1330,24 +1461,173 @@ mod tests {
         assert!(s.board("btc-updown-5m", &day, &day).unwrap().is_empty());
     }
 
+    /// 测试用的缓存文件, 用完连 -wal、-shm 一起删
+    struct TmpDb(std::path::PathBuf);
+    impl TmpDb {
+        fn new(name: &str) -> TmpDb {
+            let t = TmpDb(std::env::temp_dir().join(format!("poly_store_{name}_{}.db", std::process::id())));
+            t.clean();
+            t
+        }
+        fn clean(&self) {
+            for tail in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{tail}", self.0.display()));
+            }
+        }
+    }
+    impl Drop for TmpDb {
+        fn drop(&mut self) {
+            self.clean();
+        }
+    }
+
+    /// 两轮统计好、汇总好的缓存(北京时间 12-07 的 00:15 和 23:55, 按纽约时间分在两天)
+    fn two_rounds(s: &Store, c: &Clock) -> [Round; 2] {
+        let ts = 1_796_573_700; // 2026-12-07 00:15 北京 = 12-06 11:15 纽约
+        let rounds = [round(ts, Some((1.0, 0.0))), round(ts + 85_200, Some((0.0, 1.0)))];
+        s.upsert_rounds("btc-updown-5m", &rounds, c).unwrap();
+        for r in &rounds {
+            s.save_round(&r.slug, r.pay.unwrap(), &[pos(&r.slug, "0xa", 10.0, 6.0)], 1, &HashMap::new(), &[1]).unwrap();
+            let day = c.day_of(r.start_ts);
+            s.mark_listed("btc-updown-5m", &day, ts, true).unwrap();
+            s.build_rollup("btc-updown-5m", &day).unwrap();
+        }
+        rounds
+    }
+
+    /// 缓存里和日期有关的全部内容
+    fn dump_days(s: &Store) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in ["SELECT 'r' || slug || day || fetched FROM rounds ORDER BY slug", "SELECT 'd' || market || day || complete FROM days ORDER BY 1", "SELECT 'w' || market || day || wallet || pnl FROM wday ORDER BY 1", "SELECT 'u' || market || day FROM rollups ORDER BY 1", "SELECT 'm' || value FROM meta WHERE key = 'tz'"] {
+            let mut st = s.conn.prepare(sql).unwrap();
+            let rows: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+            out.extend(rows);
+        }
+        out
+    }
+
+    /// 时区和缓存的不一样: 命令行默认报错、一个字节都不动; 明确要改(看板启动)才改, 改完每一轮的日期都对
     #[test]
-    fn open_opts_respects_allow_tz_rewrite() {
-        let path = std::env::temp_dir().join(format!("poly_store_tz_test_{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let c_sh = Clock::new("Asia/Shanghai").unwrap();
-        let c_ny = Clock::new("America/New_York").unwrap();
-        {
-            let s = Store::open_opts(&path, &c_sh, true).unwrap();
-            assert_eq!(s.meta("tz").unwrap().as_deref(), Some("Asia/Shanghai"));
+    fn other_timezone_refuses_unless_asked() {
+        let (sh, ny) = (clock(), Clock::new("America/New_York").unwrap());
+        let db = TmpDb::new("tz");
+        let before = {
+            let s = Store::open(&db.0, &sh).unwrap();
+            two_rounds(&s, &sh);
+            dump_days(&s)
+        };
+        let err = Store::open_opts(&db.0, &ny, TzRule::Refuse).err().unwrap().to_string();
+        assert!(err.contains("Asia/Shanghai") && err.contains("America/New_York") && err.contains("--rewrite-tz"), "{err}");
+        // 时区一样的照常打开, 内容没变
+        assert_eq!(dump_days(&Store::open_opts(&db.0, &sh, TzRule::Refuse).unwrap()), before);
+        let s = Store::open_opts(&db.0, &ny, TzRule::Rewrite).unwrap();
+        assert_eq!(s.tz().unwrap().as_deref(), Some("America/New_York"));
+        for r in s.conn.prepare("SELECT day, start_ts FROM rounds").unwrap().query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).unwrap() {
+            let (day, ts) = r.unwrap();
+            assert_eq!(day, ny.day_of(ts));
         }
-        assert!(Store::open_opts(&path, &c_ny, false).is_err());
-        {
-            let s = Store::open_opts(&path, &c_ny, true).unwrap();
-            assert_eq!(s.meta("tz").unwrap().as_deref(), Some("America/New_York"));
-        }
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    /// 看板开着的时候, 别的程序把缓存改成了另一个时区: 看板再写轮次要被挡住, 不能把日期写乱
+    #[test]
+    fn writes_are_refused_after_the_timezone_changed() {
+        let (sh, ny) = (clock(), Clock::new("America/New_York").unwrap());
+        let db = TmpDb::new("tz_live");
+        let board = Store::open(&db.0, &sh).unwrap();
+        let rounds = two_rounds(&board, &sh);
+        let other = Store::open_opts(&db.0, &ny, TzRule::Rewrite).unwrap();
+        let before = dump_days(&other);
+        let err = board.upsert_rounds("btc-updown-5m", &[round(rounds[0].start_ts + 600, None)], &sh).unwrap_err().to_string();
+        assert!(err.contains("America/New_York"), "{err}");
+        assert!(board.upsert_rounds("btc-updown-5m", &[Round { end_ts: rounds[0].end_ts + 60, ..rounds[0].clone() }], &sh).is_err());
+        assert_eq!(dump_days(&other), before);
+    }
+
+    /// 以前被改乱过的缓存(时区写着北京, 有的轮次却记在纽约的日期上): 打开时改正, 涉及的两天重新汇总
+    #[test]
+    fn wrong_days_are_repaired_on_open() {
+        let sh = clock();
+        let db = TmpDb::new("tz_repair");
+        let slug = {
+            let s = Store::open(&db.0, &sh).unwrap();
+            let rounds = two_rounds(&s, &sh);
+            s.conn.execute("UPDATE rounds SET day = '2026-12-06' WHERE slug = ?1", params![rounds[0].slug]).unwrap();
+            rounds[0].slug.clone()
+        };
+        let s = Store::open_opts(&db.0, &sh, TzRule::Refuse).unwrap();
+        assert_eq!(s.round(&slug).unwrap().unwrap().day, "2026-12-07");
+        // 这一天的汇总作废了, 现算出来的是两轮
+        assert!(!s.day_status("btc-updown-5m", "2026-12-07", 0).unwrap().complete);
+        assert_eq!(s.board("btc-updown-5m", "2026-12-07", "2026-12-07").unwrap()[0].rounds, 2);
+        assert_eq!(s.repair_days(&sh).unwrap(), 0);
+    }
+
+    /// 没变化的轮次不写; 开收盘时间、费率更正了的重新统计(挪了日期的两天都重新汇总); 新列出来的没写成交额时留着原来的
+    #[test]
+    fn upsert_rewrites_only_what_changed() {
+        let c = clock();
+        let s = Store::memory(&c).unwrap();
+        let rounds = two_rounds(&s, &c);
+        let m = "btc-updown-5m";
+        let complete = |d: &str| s.day_status(m, d, 0).unwrap().complete;
+        let writes = || s.conn.total_changes();
+        let n = writes();
+        s.upsert_rounds(m, &rounds, &c).unwrap();
+        // 统计过的轮次, 新列出来的没写结算价、成交额: 也不算变
+        s.upsert_rounds(m, &[Round { pay: None, volume: 0.0, ..rounds[0].clone() }], &c).unwrap();
+        assert_eq!(writes(), n);
+        assert_eq!(s.round(&rounds[0].slug).unwrap().unwrap().volume, 10.0);
+        // 成交额变了: 只更新这一项, 统计结果、汇总都留着
+        s.upsert_rounds(m, &[Round { volume: 25.0, ..rounds[0].clone() }], &c).unwrap();
+        let r = s.round(&rounds[0].slug).unwrap().unwrap();
+        assert!(r.fetched && r.volume == 25.0 && complete("2026-12-07"));
+        // 费率更正了: 重新统计
+        s.upsert_rounds(m, &[Round { fee_rate: 0.07, ..rounds[0].clone() }], &c).unwrap();
+        let r = s.round(&rounds[0].slug).unwrap().unwrap();
+        assert!(!r.fetched && r.fee_rate == 0.07 && !complete("2026-12-07"));
+        // 开盘时间更正到前一天: 开盘时间、日期一起改, 两天都要重新汇总
+        two_rounds(&s, &c);
+        s.mark_listed(m, "2026-12-06", 1, true).unwrap();
+        let moved = Round { start_ts: rounds[0].start_ts - 3600, ..rounds[0].clone() };
+        s.upsert_rounds(m, &[moved], &c).unwrap();
+        let r = s.round(&rounds[0].slug).unwrap().unwrap();
+        assert_eq!((r.day.as_str(), r.start_ts, r.fetched), ("2026-12-06", rounds[0].start_ts - 3600, false));
+        assert!(!complete("2026-12-06") && !complete("2026-12-07"));
+    }
+
+    /// 看板在读的时候列轮次也能写; 有人在写时排队等, 不会马上报"锁住了"
+    #[test]
+    fn upsert_waits_for_another_writer() {
+        let c = clock();
+        let db = TmpDb::new("lock");
+        let (a, b) = (Store::open(&db.0, &c).unwrap(), Store::open(&db.0, &c).unwrap());
+        let ts = 1_796_573_700;
+        b.conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO names (wallet, name) VALUES ('0xa', 'x')").unwrap();
+        std::thread::scope(|scope| {
+            let h = scope.spawn(move || a.upsert_rounds("btc-updown-5m", &[round(ts, None)], &clock()));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            b.conn.execute_batch("COMMIT").unwrap();
+            h.join().unwrap().unwrap();
+        });
+        assert_eq!(b.rounds_of("btc-updown-5m", "2026-12-07").unwrap().len(), 1);
+    }
+
+    /// 写回 WAL: 有人在读时不能占着写锁干等, 不到一秒就放弃; 读完了下次就能截短
+    #[test]
+    fn checkpoint_gives_up_quickly_when_someone_reads() {
+        let c = clock();
+        let db = TmpDb::new("ckpt");
+        let (a, b) = (Store::open(&db.0, &c).unwrap(), Store::open(&db.0, &c).unwrap());
+        two_rounds(&a, &c);
+        b.conn.execute_batch("BEGIN; SELECT COUNT(*) FROM rounds;").unwrap();
+        a.upsert_rounds("btc-updown-5m", &[round(1_796_573_700 + 600, None)], &c).unwrap();
+        let t = std::time::Instant::now();
+        let busy = a.checkpoint().map(|r| r.0).unwrap_or(1);
+        assert_eq!(busy, 1);
+        assert!(t.elapsed().as_secs_f64() < 2.0, "{:?}", t.elapsed());
+        b.conn.execute_batch("COMMIT").unwrap();
+        assert_eq!(a.checkpoint().unwrap().0, 0);
+        assert_eq!(std::fs::metadata(format!("{}-wal", db.0.display())).unwrap().len(), 0);
     }
 
     #[test]

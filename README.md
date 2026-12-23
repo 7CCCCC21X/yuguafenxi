@@ -273,7 +273,7 @@ BTC / ETH / SOL / XRP 那 20 个市场一天一百多万条, 二三十 MB; 后�
 | | `POLY_COOKIE_SECURE` | 否 | 强制给登录 Cookie 加 `Secure` 标志并下发 HSTS(HTTPS 反代下推荐) |
 | `--series` | `POLY_SERIES` | 全部 | 全局参数, 管哪些市场 |
 | `--cache-dir` | `POLY_CACHE_DIR` | `cache` | 全局参数 |
-| `--tz` | `POLY_TZ` | `Asia/Shanghai` | 全局参数, 按哪个时区划分每一天; 换时区后已缓存的轮次会按新时区重新归到每一天 |
+| `--tz` | `POLY_TZ` | `Asia/Shanghai` | 全局参数, 按哪个时区划分每一天。看板和命令行共用一份缓存, 要用同一个时区: 看板换了时区重启, 会把缓存按新时区重新归到每一天; `rank` / `pnl` 的时区和缓存的不一样时直接报错、不动缓存(想单独按别的时区看, 用 `--cache-dir` 换个目录; 确实要改这份缓存加 `--rewrite-tz`, 看板也要跟着改) |
 
 全局参数写在命令名前面: `poly --tz UTC web`。
 

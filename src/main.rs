@@ -28,6 +28,7 @@ use clap::{Args, Parser, Subcommand};
 use crate::api::Client;
 use crate::clock::Clock;
 use crate::markets::Market;
+use crate::store::TzRule;
 use crate::sync::Engine;
 
 #[derive(Parser)]
@@ -137,6 +138,9 @@ struct RankArgs {
     /// 只看缓存, 不联网
     #[arg(long, default_value_t = false)]
     offline: bool,
+    /// 缓存是按别的时区分日期的时, 把它改成 --tz 的时区(看板也要改成同一个时区再重启); 不写就报错、不动缓存
+    #[arg(long, default_value_t = false)]
+    rewrite_tz: bool,
 }
 
 #[derive(Args)]
@@ -150,6 +154,17 @@ struct PnlArgs {
     /// 到哪一天为止(默认今天)
     #[arg(long)]
     end: Option<String>,
+    /// 缓存是按别的时区分日期的时, 把它改成 --tz 的时区(看板也要改成同一个时区再重启); 不写就报错、不动缓存
+    #[arg(long, default_value_t = false)]
+    rewrite_tz: bool,
+}
+
+fn tz_rule(rewrite: bool) -> TzRule {
+    if rewrite {
+        TzRule::Rewrite
+    } else {
+        TzRule::Refuse
+    }
 }
 
 pub fn log_ts(tag: &str, msg: &str) {
@@ -351,6 +366,7 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
     let days = Clock::days_between(&first, &end);
     let mut engine = Engine::new(client, db, clock, vec![m], 1, 4);
     engine.offline = a.offline;
+    engine.tz_rule = tz_rule(a.rewrite_tz);
     if !a.offline {
         eprintln!("同步 {} {first} ~ {end} ……", m.label);
         let n = engine.sync_until_done(&days, true)?;
@@ -447,7 +463,7 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
     let first = Clock::first_day(&end, a.days.clamp(1, 400)).ok_or("日期写得不对")?;
     let (s, _) = clock.bounds(&first).ok_or("日期写得不对")?;
     let (_, e) = clock.bounds(&end).ok_or("日期写得不对")?;
-    let store = store::Store::open(&db, &clock).map_err(|e| e.to_string())?;
+    let store = store::Store::open_opts(&db, &clock, tz_rule(a.rewrite_tz)).map_err(|e| e.to_string())?;
     let wanted: HashMap<&str, &Market> = list.iter().map(|m| (m.key, *m)).collect();
     for addr in a.address.split(',').map(|x| x.trim()) {
         if !addr.is_empty() && !web::is_address(&addr.to_ascii_lowercase()) {

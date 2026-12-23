@@ -21,7 +21,7 @@ use crate::chain::Rpc;
 use crate::clock::Clock;
 use crate::markets::Market;
 use crate::pnl::{aggregate, RoundInfo};
-use crate::store::{RoundRow, RoundSave, Store};
+use crate::store::{RoundRow, RoundSave, Store, TzRule};
 
 /// 单轮页现拉的成交(还没统计的轮次): (condition, 拉的时间, 拉的时候结算了没有, 成交)
 type LiveFills = (String, i64, bool, Arc<Vec<Fill>>);
@@ -143,8 +143,12 @@ pub struct Engine {
     pub backfill: u32,
     /// 只留最近几天的数据(0 = 都留着)
     pub keep_days: u32,
-    /// 只看缓存(离线模式禁止自动改写共享缓存时区)
+    /// 只看缓存
     pub offline: bool,
+    /// 缓存的时区和现在的不一样时怎么办(看板启动时改缓存; 命令行默认报错)
+    pub tz_rule: TzRule,
+    /// 别的程序把缓存改成了另一个时区(记着是哪个): 停止同步, 页面上提示
+    other_tz: Mutex<Option<String>>,
     /// 页面上要看的别的日期 → 最后一次有人看的时间
     extra_days: Mutex<BTreeMap<String, i64>>,
     status: Mutex<EngineStatus>,
@@ -189,6 +193,8 @@ impl Engine {
             backfill: backfill.max(1),
             keep_days: 0,
             offline: false,
+            tz_rule: TzRule::Rewrite,
+            other_tz: Mutex::new(None),
             extra_days: Mutex::new(BTreeMap::new()),
             status: Mutex::new(EngineStatus::default()),
             workers: workers.clamp(1, 16),
@@ -214,7 +220,8 @@ impl Engine {
         let s = if self.ready.load(Ordering::Acquire) {
             Store::open_fast(&self.db_path)
         } else {
-            let s = Store::open_opts(&self.db_path, &self.clock, !self.offline);
+            let rule = if self.offline { TzRule::Refuse } else { self.tz_rule };
+            let s = Store::open_opts(&self.db_path, &self.clock, rule);
             if s.is_ok() {
                 self.ready.store(true, Ordering::Release);
             }
@@ -233,7 +240,29 @@ impl Engine {
 
     /// 现在要在页面上提示的事
     pub fn notices(&self) -> Vec<Notice> {
-        self.client.retiring().iter().map(|r| Notice { level: "warn", text: format!("{r}。停用以后看板会停更, 请留意更新程序。") }).collect()
+        let mut out = Vec::new();
+        if let Some(tz) = lock(&self.other_tz).as_ref() {
+            out.push(Notice {
+                level: "bad",
+                text: format!("缓存被别的程序改成按 {tz} 分日期了, 这个看板按 {} 算, 日期对不上, 已经停止同步。重启看板会自动改回来; 命令行请用和看板一样的时区。", self.clock.name),
+            });
+        }
+        out.extend(self.client.retiring().iter().map(|r| Notice { level: "warn", text: format!("{r}。停用以后看板会停更, 请留意更新程序。") }));
+        out
+    }
+
+    /// 缓存还是不是按这个程序的时区分日期的; 不是就停止同步(再写进去日期会乱), 页面上提示
+    fn same_tz(&self, store: &Store) -> Result<bool, String> {
+        let tz = store.tz().map_err(|e| e.to_string())?;
+        let other = tz.filter(|t| *t != self.clock.name);
+        let mut seen = lock(&self.other_tz);
+        if *seen != other {
+            if let Some(t) = &other {
+                crate::log_ts("缓存", &format!("缓存被别的程序改成按 {t} 分日期了, 和这个程序的时区 {} 不一样: 停止同步, 重启看板会改回来", self.clock.name));
+            }
+            *seen = other;
+        }
+        Ok(seen.is_none())
     }
 
     fn set_task(&self, task: &str, market: &str, day: &str) {
@@ -382,6 +411,7 @@ impl Engine {
             }
             let r = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
                 let st = self.open_store()?;
+                let same_tz = self.same_tz(&st)?;
                 let now = Clock::now();
                 let mut built = 0;
                 for (m, d) in st.rollups_missing(4).map_err(|e| e.to_string())? {
@@ -407,7 +437,7 @@ impl Engine {
                 }
                 if now - last_hourly >= 3600 {
                     last_hourly = now;
-                    if self.keep_days > 0 {
+                    if self.keep_days > 0 && same_tz {
                         let today = self.clock.today();
                         if let Some(first) = Clock::first_day(&today, self.keep_days) {
                             let n = st.prune_before(&first, &self.days()).map_err(|e| e.to_string())?;
@@ -639,6 +669,9 @@ impl Engine {
     /// 一圈; 返回这一圈拉了几轮
     fn cycle(&self, only_days: Option<&[String]>) -> Result<usize, String> {
         let store = self.open_store()?;
+        if !self.same_tz(&store)? {
+            return Ok(0);
+        }
         let now = Clock::now();
         let today = self.clock.today();
         let days = match only_days {
@@ -1042,6 +1075,27 @@ mod tests {
         e.cycle(Some(std::slice::from_ref(&today))).unwrap();
         assert_eq!(f.seen().len(), 1, "10 秒内又列了一次");
         rm_db(&path);
+    }
+
+    /// 看板开着时缓存被别的程序改了时区: 停止同步(一个请求也不发)、页面上提示; 改回来就接着同步
+    #[test]
+    fn stops_syncing_when_the_timezone_changes() {
+        let f = Fake::start(|_| Reply::json(json!({"events": []})));
+        let db = std::env::temp_dir().join(format!("poly_sync_{}_tz.db", std::process::id()));
+        rm_db(&db);
+        let m = crate::markets::find("btc-updown-5m").unwrap();
+        let clock = Clock::new("Asia/Shanghai").unwrap();
+        let e = Engine::new(Arc::new(Client::with_bases(&f.base, &f.base)), db.clone(), clock.clone(), vec![m], 1, 1);
+        drop(e.open_store().unwrap());
+        drop(Store::open(&db, &Clock::new("UTC").unwrap()).unwrap());
+        assert_eq!(e.cycle(None).unwrap(), 0);
+        assert!(f.seen().is_empty());
+        let n = e.notices();
+        assert!(n.len() == 1 && n[0].level == "bad" && n[0].text.contains("UTC"), "{n:?}");
+        drop(Store::open(&db, &clock).unwrap());
+        e.cycle(None).unwrap();
+        assert!(!f.seen().is_empty() && e.notices().is_empty());
+        rm_db(&db);
     }
 
     #[test]
