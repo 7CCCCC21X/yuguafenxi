@@ -3,7 +3,7 @@
 //! 一个线程管安排: 看一遍缓存, 把该干的活按先后排好; 几个线程(`POLY_WORKERS`)从前往后领着干, 干完了叫醒它重新安排,
 //! 平时没事也隔几秒看一次。活有三种:
 //! - 按名字问: 收盘了还没结算的轮次, 不分市场、不管哪天开盘的, 一次问几十轮。收盘 15 秒开始问, 头两分钟 3 秒问一次, 之后慢慢放宽;
-//!   收盘 10 分钟时再问一次成交额, 和存的对得上就不用再补抓;
+//!   收盘 90 秒、10 分钟时各再问一次成交额: 比存的多就马上重新拉, 10 分钟那次对得上就不用再补抓;
 //! - 列轮次: 一个市场的一天(挨着的几天能一次列完的一起列)。今天的半小时列一次(页面上在看的 5 分钟), 这一天全收盘以后再列最后一次,
 //!   对得上才算做完;
 //! - 拉成交: 结算了还没统计的轮次, 成交少的几个市场的放在一起拉。
@@ -24,6 +24,9 @@ use crate::store::CONFIRM_AFTER;
 
 /// 收盘后多久开始问结算了没有(实测最快 17 秒, 一般 23 到 37 秒, 最慢 55 秒)
 const SETTLE_FROM: i64 = 15;
+/// 收盘后、平台关盘前还能成交, 拉得早的偶尔差最后一两笔: 收盘这么久先看一眼成交额, 多了就马上重新拉, 不用等到 CONFIRM_AFTER
+/// (实测成交接口几秒就有, Gamma 记的份数收盘 45 秒内到最终值)
+const PEEK_AFTER: i64 = 90;
 /// 结算了还没统计的轮次, 收盘这么久以内的不管哪天开盘的都补上(更早的, 页面上在看那一天才补)
 const RECENT_SECS: i64 = 4 * 86_400;
 /// 今天的轮次隔多久重列一次: 只为补上新开的轮次(一般提前一天就挂出来了), 等结算、核对成交额都不靠它;
@@ -422,7 +425,7 @@ impl Engine {
         Ok(s.fetched < s.resolved)
     }
 
-    /// 按名字问(到时间的一起问, 不分市场): 收盘了还没结算的; 收盘 10 分钟了、成交额还没核对过的
+    /// 按名字问(到时间的一起问, 不分市场): 收盘了还没结算的; 统计得早、收盘 90 秒和 10 分钟该核对成交额的
     fn plan_ask(&self, st: &Store, only: Option<&[String]>, now: i64, p: &mut Plan) -> rusqlite::Result<()> {
         // 平台说过多久以后再来: 到时候再问
         let until = self.ask_after.load(Ordering::Relaxed);
@@ -435,7 +438,7 @@ impl Engine {
             p.next = p.next.min(end + SETTLE_FROM);
         }
         let open = st.unsettled(now - GIVE_UP_SECS, now - SETTLE_FROM)?;
-        let unsure = st.unsure_between(now - REFETCH_AFTER, now - CONFIRM_AFTER)?;
+        let unsure = st.unsure_between(now - REFETCH_AFTER, now - PEEK_AFTER)?;
         let mut due: Vec<(String, &'static Market)> = Vec::new();
         {
             let at = lock(&self.asked_at);
@@ -451,8 +454,9 @@ impl Engine {
                 }
             }
             for (slug, mk, day, end) in unsure {
-                // 这时候成交额已经定了, 问一次就够; 对不上的到 15 分钟时补抓
-                if let Some(m) = ours(&mk, &day).filter(|_| gone(&slug) > now - end - CONFIRM_AFTER) {
+                // 两个时候各问一次: 比存的多的马上重新拉(见 upsert_rounds); 10 分钟时成交额早定了, 还没确认的到 15 分钟补抓
+                let from = if now - end < CONFIRM_AFTER { PEEK_AFTER } else { CONFIRM_AFTER };
+                if let Some(m) = ours(&mk, &day).filter(|_| gone(&slug) > now - end - from) {
                     due.push((slug, m));
                 }
             }
@@ -1115,7 +1119,7 @@ mod tests {
         rm(&db);
     }
 
-    /// 收盘 10 分钟后按名字问一次成交额; 问过了就不再问, 没确认的到 15 分钟补抓
+    /// 收盘 90 秒、10 分钟时各按名字问一次成交额; 问过了就不再问, 没确认的到 15 分钟补抓
     #[test]
     fn volume_is_checked_once_by_name() {
         let (e, st, db) = planner("volume", &["btc-updown-5m"]);
@@ -1128,12 +1132,17 @@ mod tests {
         let only = [e.clock.day_of(r.start_ts)];
         st.set_listed(m, &only, now).unwrap();
         let plan = |t: i64| words(&e.plan(&st, Some(&only), r.end_ts + t).unwrap().jobs).into_iter().filter(|w| !w.starts_with('L')).collect::<Vec<_>>();
-        assert!(plan(CONFIRM_AFTER - 1).is_empty());
+        // 等结算时问过的不算, 到了时候以后问过的才算
+        let asked = |t: i64| lock(&e.asked_at).insert(r.slug.clone(), r.end_ts + t);
+        asked(PEEK_AFTER - 1);
+        assert!(plan(PEEK_AFTER - 1).is_empty());
+        assert_eq!((plan(PEEK_AFTER), plan(PEEK_AFTER + 200)), (vec!["S1".to_string()], vec!["S1".to_string()]));
+        asked(PEEK_AFTER);
+        assert!(plan(PEEK_AFTER + 5).is_empty() && plan(CONFIRM_AFTER - 1).is_empty());
         assert_eq!(plan(CONFIRM_AFTER), ["S1"]);
-        // 等结算时问过的不算, 收盘 10 分钟以后问过的才算
-        lock(&e.asked_at).insert(r.slug.clone(), r.end_ts + 40);
+        asked(CONFIRM_AFTER - 1);
         assert_eq!(plan(CONFIRM_AFTER + 100), ["S1"]);
-        lock(&e.asked_at).insert(r.slug.clone(), r.end_ts + CONFIRM_AFTER + 100);
+        asked(CONFIRM_AFTER + 100);
         assert!(plan(CONFIRM_AFTER + 110).is_empty());
         assert_eq!(plan(REFETCH_AFTER), ["R1"]);
         st.confirm_by_volume(std::slice::from_ref(&r), r.end_ts + CONFIRM_AFTER).unwrap();

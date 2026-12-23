@@ -1452,6 +1452,37 @@ mod tests {
         assert!(e.open_store().unwrap().refetch_due("btc-updown-5m", &today[0], start + 10_000).unwrap().is_empty());
     }
 
+    /// 收盘后、平台关盘前又成交了, 拉得早的没赶上: 收盘 90 秒按名字问成交额时发现多了, 马上重新拉(不等重列, 也不等收盘 10 分钟那次)
+    #[test]
+    fn late_trades_are_picked_up_early() {
+        // 收盘了一分半到六分半的一轮
+        let start = (Clock::now() - 95) / 300 * 300 - 300;
+        let slug = slug5(start);
+        let late = Arc::new(AtomicBool::new(false));
+        let (l1, l2, s1, s2) = (late.clone(), late.clone(), slug.clone(), slug.clone());
+        let (e, f, _db, today) = small_engine(
+            "early",
+            move || vec![event(&s1, Some(true), if l1.load(Ordering::Relaxed) { 200.0 } else { 100.0 })],
+            move || {
+                let mut rows = trades_of(&s2, start + 30);
+                if l2.load(Ordering::Relaxed) {
+                    rows.extend(trades_of(&s2, start + 340));
+                }
+                rows
+            },
+        );
+        assert_eq!((run(&e, Some(&today)), row(&e, &slug).fills), (1, 3));
+        late.store(true, Ordering::Relaxed);
+        // 上次问是收盘 30 秒等结算的时候
+        lock(&e.asked_at).insert(slug.clone(), start + 330);
+        let n = f.count("/events/keyset");
+        assert_eq!(run(&e, Some(&today)), 1);
+        let r = row(&e, &slug);
+        assert!(r.fills == 6 && r.volume == 200.0 && r.flaw.is_empty(), "{r:?}");
+        // 只多问了一次; 10 分钟以前不再问
+        assert_eq!((run(&e, Some(&today)), f.count("/events/keyset")), (0, n + 1));
+    }
+
     /// 单轮页现拉: 只问一次, 核对结果带出来(比 Gamma 记的少一份都要说)
     #[test]
     fn round_page_pulls_and_checks_fills() {
