@@ -546,8 +546,11 @@ impl Client {
         }
         let takers = self.trades_raw(query, true, b)?;
         // 吃单那份里解不出来的不用再记: 全部成交里也有它
+        let everything = !query.contains("condition=");
         for t in mark_takers(&mut out.fills, takers.fills) {
-            *out.lost.entry(t.condition_id).or_default() += 1;
+            if !(everything && other_market(&t.slug, 0)) {
+                *out.lost.entry(t.condition_id).or_default() += 1;
+            }
         }
         if out.lost_total() > 0 {
             crate::log_ts("接口", &format!("{}: 有 {} 行成交解不出来、对不上, 没算进来", brief(query), out.lost_total()));
@@ -565,6 +568,8 @@ impl Client {
 
     fn trades_raw(&self, query: &str, taker_only: bool, b: &Budget) -> Result<Trades> {
         let mut out = Trades::default();
+        // 按地址拉的什么市场都有: 解不出来的是别的市场的, 不算漏(本来就不要)
+        let everything = !query.contains("condition=");
         let mut cursor: Option<String> = None;
         for page_no in 0..=MAX_PAGES {
             if page_no == MAX_PAGES {
@@ -584,8 +589,10 @@ impl Client {
             // 一行一行解析: 某一行格式怪(比如字段是 null)只丢这一行, 记下来是哪一轮的, 不让整批失败
             for row in page.data {
                 let cond = row.get("condition_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                let other = everything && other_market(row["slug"].as_str().unwrap_or(""), row["outcome_index"].as_i64().unwrap_or(0));
                 match serde_json::from_value::<RawTrade>(row).ok().and_then(RawTrade::into_fill) {
                     Some(f) => out.fills.push(f),
+                    None if other => {}
                     None => *out.lost.entry(cond).or_default() += 1,
                 }
             }
@@ -598,6 +605,16 @@ impl Client {
             }
         }
         Ok(out)
+    }
+}
+
+/// 一行成交肯定不是涨跌市场的: slug 是别的市场, 或者是串关(几个市场绑在一起的组合单, 平台给的 slug 是空的、outcome_index 是 999)。
+/// slug 是空的又不是串关, 可能是字段改名了: 不能当成别的市场
+fn other_market(slug: &str, outcome_index: i64) -> bool {
+    if slug.is_empty() {
+        outcome_index == 999
+    } else {
+        crate::markets::of_slug(slug).is_none()
     }
 }
 
@@ -1296,6 +1313,31 @@ mod tests {
         for bad in ["renamed", "null", "more"] {
             assert_eq!(c.fills_of_conditions(&[bad], &quick()).unwrap_err().kind, ErrKind::Refused, "{bad}");
         }
+    }
+
+    /// 按地址拉(poly pnl): 串关、别的市场里解不出来的不算漏; 涨跌市场的、认不出是什么的才算
+    #[test]
+    fn other_markets_are_not_lost_rows() {
+        let a = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
+        let row = move |slug: &str, tx: &str, outcome: i64| json!({"proxy_wallet": a, "side": "BUY", "condition_id": "0xC", "slug": slug, "outcome_index": outcome, "size": 2.0, "price": 0.5, "timestamp": 9, "transaction_hash": tx});
+        let f = Fake::start(move |u| {
+            let taker = param(u, "taker_only") == "true";
+            let mut rows = vec![row("btc-updown-5m-1796573700", "t1", 0), row("will-it-rain", "t2", 1)];
+            if taker {
+                rows.push(row("will-it-rain", "只在这里", 0));
+            } else {
+                rows.extend([row("", "串关", 999), row("will-it-rain", "怪的", 7)]);
+                if param(u, "user") == "bad" {
+                    rows.extend([row("btc-updown-5m-1796573700", "坏的", 7), row("", "没有名字", 7)]);
+                }
+            }
+            Reply::json(json!({"data": rows}))
+        });
+        let c = Client::with_bases(&f.base, &f.base);
+        let n = |q: &str| c.fills(q, &quick()).map(|t| (t.fills.len(), t.lost_total())).unwrap();
+        assert_eq!((n("user=ok&start=1&end=9"), n("user=bad&start=1&end=9")), ((2, 0), (2, 2)));
+        // 按轮次拉的, 什么都不该有解不出来的
+        assert_eq!(n("user=ok&condition=0xc"), (2, 3));
     }
 
     /// 真实成交核对得上(要联网, 平常不跑): 每个市场最近结算的几轮
