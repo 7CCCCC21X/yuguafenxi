@@ -348,7 +348,10 @@
     title: '对手方',
     load: function (ctx) {
       if (!ctx.arg) return Promise.resolve(null);
-      return PB.api('/api/versus?' + PB.qs({ wallet: ctx.arg, market: ctx.market, end: ctx.end, days: ctx.days, slug: ctx.params.r || '' }), { signal: ctx.signal }).catch(function (e) { return { error: e.message }; });
+      return PB.api('/api/versus?' + PB.qs({ wallet: ctx.arg, market: ctx.market, end: ctx.end, days: ctx.days, slug: ctx.params.r || '' }), { signal: ctx.signal }).catch(function (e) {
+        if (!PB.badAsk(e)) throw e;
+        return { error: e.message };
+      });
     },
     render: function (ctx, d, el) {
       el.appendChild(ui.lookupForm('versus', ctx.arg, '查对手方'));

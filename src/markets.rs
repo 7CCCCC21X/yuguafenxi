@@ -13,7 +13,7 @@
 //!   商品、股指、个股、外汇的日涨跌是这种, 只在交易日开; 开盘、收盘时间每一轮以 Gamma 上的为准
 //!   (美股 9:30–16:00 ET 是 6.5 小时; 外汇 17:00 ET 到第二天 17:00 ET, 周一那轮从上周五算起, 72 小时)。
 //!
-//! 列某一天有哪些轮次用 Gamma 的 `/events?series_id=…`。
+//! 列某一天有哪些轮次用 Gamma 的 `/events/keyset?series_id=…`。
 
 use serde::Serialize;
 
@@ -55,6 +55,12 @@ impl Market {
         } else {
             format!("{}-", self.key)
         }
+    }
+
+    /// [ds, de) 里应该开盘几轮: 加密货币全天都开, 算得出来(4 小时的在美国夏令时切换前后会多一两轮或少一轮);
+    /// 别的只在交易时段开, 不知道
+    pub fn rounds_in(&self, ds: i64, de: i64) -> Option<i64> {
+        (self.kind == "加密货币").then(|| (de - ds) / self.secs)
     }
 
     /// 列在 [ds, de) 之间开盘的轮次时, 问 Gamma 收盘时间落在 (end_min, end_max] 的(拿回来再按开盘时间筛一遍)。
@@ -386,6 +392,9 @@ mod tests {
     #[test]
     fn list_windows() {
         let btc = find("btc-updown-5m").unwrap();
+        let n = |k: &str, secs: i64| find(k).unwrap().rounds_in(1000, 1000 + secs);
+        assert_eq!([n("btc-updown-5m", 86_400), n("eth-updown-4h", 86_400), n("sol-updown-1d", 86_400), n("sol-updown-1d", 23 * 3600)], [Some(288), Some(6), Some(1), Some(0)]);
+        assert_eq!([n("nvda-updown-15m", 86_400), n("eurusd-updown-1d", 86_400)], [None, None]);
         assert_eq!(btc.end_window(1000, 2000), (1300 - 7201, 2300 + 7200));
         assert_eq!(btc.last_end(2000, 0), 2300);
         // 列出来的轮次有收盘更晚的(夏令时切换那天的日涨跌)

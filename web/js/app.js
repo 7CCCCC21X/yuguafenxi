@@ -24,6 +24,7 @@
   var nodes = {};
   var token = 0;
   var current = null;   // 当前画着的页: {key, at, took, stamp}
+  var failed = null;    // 没打开的页: {key, at}, 连上以后自动再打开
   // 返回时接着看: 每个地址栏位置的滚动高度; 最近取过的数据(60 秒内返回直接用, 不再等加载)
   var scrollMemo = {};
   var dataCache = {}, cacheOrder = [];
@@ -377,22 +378,43 @@
         while (cacheOrder.length > 4) delete dataCache[cacheOrder.shift()];
       }
       current = { key: newKey, at: Date.now(), took: hit ? (current ? current.took : 500) : Date.now() - started, stamp: stampOf(data) };
+      failed = null;
+      showNotices({ page: null });
       staleChip(false);
     }).catch(function (e) {
       if (my !== token) return;
       loading = false;
       if (PB.aborted(e)) return;
+      var why = (e && e.message) || String(e);
+      // 后台刷新没成功: 原来的内容留着, 说清楚是几点的数据, 过一会儿自动再试
+      if (quiet && current && current.key === key) {
+        current.at = Date.now();
+        current.retry = true;
+        showNotices({ page: { key: 'refresh', level: 'bad', text: '刚才没刷新成功(' + why + '), 页面上还是 ' + fmt.time(PB.dataAt / 1000, false, true) + ' 的数据, 会自动再试。' } });
+        return;
+      }
+      failed = PB.badAsk(e) ? null : { key: key, at: Date.now() };
+      showNotices({ page: null });
       runCleanups();
       main.innerHTML = '';
-      main.appendChild(PB.ui.error(e));
+      main.appendChild(h('div.card', PB.ui.error(e),
+        h('p', h('button.primary', { type: 'button', onclick: function () { render(); } }, '再试一次'),
+          failed ? h('span.muted', ' 连上以后会自动打开') : null)));
     });
   }
-  // 顶栏下面的提示条(后台给的: 停更、磁盘快满、接口要停用 ……)。提醒类的点"知道了"一天内不再出现, 停更这类关不掉
-  var noticeKey = '';
+  // 顶栏下面的提示条: 连不上看板(link)、这一页没刷新成功(page)、后台给的(server: 停更、磁盘快满、接口要停用 ……)
+  var notices = { link: null, page: null, server: [] };
+  function showNotices(patch) {
+    Object.assign(notices, patch);
+    // 连不上看板时, 没刷新成功是一回事, 不用说两遍
+    drawNotices([notices.link || notices.page].concat(notices.server).filter(Boolean));
+  }
+  // 提醒类的点"知道了"一天内不再出现, 停更这类关不掉
+  var noticeKey = '[]';
   function drawNotices(list) {
     if (!nodes.notices) return;
     var seen = PB.store.get('noticeSeen', {}) || {}, now = Date.now();
-    var show = (list || []).filter(function (n) { return n.level === 'bad' || !(now - (seen[n.key] || 0) < 86400000); });
+    var show = list.filter(function (n) { return n.level === 'bad' || !(now - (seen[n.key] || 0) < 86400000); });
     var key = JSON.stringify(show);
     if (key === noticeKey) return;
     noticeKey = key;
@@ -473,38 +495,68 @@
     var c = ctx(), k = cacheKey(c);
     polling = Date.now();
     // 轮次复盘只看最后一天
-    PB.api('/api/status?' + PB.qs({ market: c.market, end: c.end, days: route.view === 'rounds' ? 1 : c.days })).then(function (s) {
+    PB.api('/api/status?' + PB.qs({ market: c.market, end: c.end, days: route.view === 'rounds' ? 1 : c.days }), { wait: 25 }).then(function (s) {
       polling = 0;
+      linkFails = 0;
+      showNotices({ link: null });
       // 请求期间换页了: 这是上一页的状态, 不用
       if (k !== cacheKey(ctx())) return;
-      var e = s.engine, p = s.progress;
-      drawNotices(e.notices);
-      if (PB.meta.offline) {
-        lastSync = { text: '只看缓存 (离线)', cls: 'sync', title: '当前以 --offline 模式运行，仅展示本地缓存数据' };
-      } else {
-        var cross = route.view === 'all' || (route.view === 'watch' && PB.watchScope && PB.watchScope(route.params) === 'all');
-        var mine = e.task_market && (cross || e.task_market === c.market) && e.task_day >= c.d1 && e.task_day <= c.d2;
-        var unlisted = (p.days || []).some(function (d) { return !d.listed; });
-        lastSync = {
-          text: e.busy ? (mine ? '同步中 · ' + (e.task || '') : '后台在补别的数据, 不影响当前页 · ' + (e.task || ''))
-            : (p.fetched < p.resolved ? '等待同步' : (unlisted ? '等待列出轮次' : '已是最新')),
-          cls: 'sync' + (e.busy && mine ? ' busy' : '') + (e.last_error && Date.now() / 1000 - e.last_error_at < 120 ? ' bad' : ''),
-          title: e.last_error ? '最近一次出错: ' + e.last_error : (e.task || '')
-        };
-      }
+      showNotices({ server: (s.engine.notices || []).concat(marketTrouble(s, c)) });
+      lastSync = syncState(s, c);
       applySyncNode();
-      if (loading || !current || !current.stamp || current.key !== k || AUTO.indexOf(route.view) < 0) return;
-      var now = stampNow(s);
-      if (!now) return;
-      if (now === current.stamp.v) { freshProgress(p); return; }
+      // 刚才没打开的页: 连上了, 自动再打开
+      if (failed && failed.key === k && !loading && Date.now() - failed.at > 5000) { render(); return; }
+      if (loading || !current || current.key !== k) return;
+      // 上次没刷新成功的: 数据变没变都再取一次, 成功了提示才收起来
+      var again = current.retry && Date.now() - current.at > 10000;
+      var now = current.stamp && AUTO.indexOf(route.view) >= 0 ? stampNow(s) : null;
+      if (!again) {
+        if (!now) return;
+        if (now === current.stamp.v) { freshProgress(s.progress); return; }
+      }
       if (userBusy()) { staleChip(true); return; }
       // 别在用户刚打开时刷; 大页面不要刷太勤
-      if (Date.now() - current.at > Math.max(12000, current.took * 4)) render(true);
-    }, function () {
+      if (again || Date.now() - current.at > Math.max(12000, current.took * 4)) render(true);
+    }, function (e) {
       polling = 0;
-      lastSync = { text: '连不上看板服务', cls: 'sync bad', title: '' };
+      lastSync = { text: '连不上看板服务', cls: 'sync bad', title: e.message };
       applySyncNode();
+      // 偶尔一次不算; 连着两次才提示(手机上看不到上面那个状态)
+      if (++linkFails < 2 || PB.badAsk(e)) return;
+      if (linkFails === 2) linkSince = Date.now();
+      showNotices({ link: { key: 'link', level: 'bad', text: '从 ' + fmt.time(linkSince / 1000, false, true) + ' 起连不上看板服务(' + e.message + ')'
+        + (PB.dataAt ? ', 页面上的数停在 ' + fmt.time(PB.dataAt / 1000, false, true) : '') + '。连上以后会自动更新。' } });
     });
+  }
+  var linkFails = 0, linkSince = 0;
+  // 看的是一个市场的页面(全部市场、说明页不算)
+  function oneMarket() {
+    return route.view !== 'all' && route.view !== 'help' && !(route.view === 'watch' && PB.watchScope && PB.watchScope(route.params) === 'all');
+  }
+  // 当前市场的轮次一直列不出来(别的市场正常): 单独说一声; 整个接口都不通时后台已经给了提示, 不重复
+  function marketTrouble(s, c) {
+    var t = s.trouble;
+    if (!t || !oneMarket() || (s.engine.notices || []).some(function (n) { return n.key === 'list-down'; })) return [];
+    return [{ key: 'trouble', level: 'bad', text: '从 ' + fmt.time(t.since, true) + ' 起列不出 ' + PB.ui.marketLabel(c.market) + ' 的轮次, 新收盘的先进不来; 后台会一直重试。最近一次出错: ' + t.err }];
+  }
+  // 顶栏右边那句: 当前页的数据同步到哪一步了
+  function syncState(s, c) {
+    if (PB.meta.offline) return { text: '只看缓存 (离线)', cls: 'sync', title: '当前以 --offline 模式运行，仅展示本地缓存数据' };
+    var e = s.engine, p = s.progress, tasks = e.tasks || [];
+    var mine = tasks.filter(function (t) { return (!oneMarket() || t.markets.indexOf(c.market) >= 0) && t.d1 <= c.d2 && t.d2 >= c.d1; })[0];
+    var other = tasks.length ? tasks[0].text : '';
+    var stalled = (e.notices || []).some(function (n) { return n.level === 'bad'; });
+    var unlisted = (p.days || []).some(function (d) { return !d.listed; });
+    var waiting = p.fetched < p.resolved ? '等待同步' : (unlisted ? '等待列出轮次' : '');
+    var text = mine ? '同步中 · ' + mine.text
+      : stalled ? '停更了, 原因见上面的提示'
+        : waiting ? waiting + (other ? ' · 正在' + other : '')
+          : other ? '后台在补别的数据, 不影响当前页 · ' + other : '已是最新';
+    return {
+      text: text,
+      cls: 'sync' + (mine ? ' busy' : '') + (stalled || (e.last_error && Date.now() / 1000 - e.last_error_at < 120) ? ' bad' : ''),
+      title: e.last_error ? '最近一次出错(' + fmt.time(e.last_error_at, true) + '): ' + e.last_error : text
+    };
   }
 
   function onKey(e) {
@@ -545,7 +597,11 @@
       if (resizeRaf) return;
       resizeRaf = requestAnimationFrame(function () { resizeRaf = 0; syncTopHeight(); PB.syncTableFits(); });
     });
-    PB.api('/api/meta').then(function (meta) {
+    boot();
+  }
+
+  function boot() {
+    PB.api('/api/meta', { wait: 25 }).then(function (meta) {
       PB.meta = meta;
       metaAt = Date.now();
       if (meta.offline) {
@@ -563,38 +619,46 @@
       span = { end: parsed.end && parsed.end < meta.today ? parsed.end : null, days: parsed.days };
       writeHash(true);
       drawHeader();
-      return PB.reloadLists();
-    }).then(function () {
-      render();
-      window.addEventListener('hashchange', function () {
-        var p = parseHash();
-        var prevHash = hashFor(route.view, route.arg, route.params);
-        if (window.location.hash === prevHash) return;
-        // 记下离开的那一页滚到哪了; 回到看过的页(浏览器返回)接着看, 新页从顶上开始
-        scrollMemo[prevHash] = window.scrollY;
-        route = { view: p.view, arg: p.arg, params: p.params };
-        span = { end: p.end && p.end < PB.meta.today ? p.end : null, days: p.days };
-        if (p.market) market = p.market; else market = PB.meta.markets[0].key;
-        if (p.badMarket) {
-          PB.toast('未找到市场 "' + p.badMarket + '"，已切换到 ' + (PB.ui && PB.ui.marketLabel ? PB.ui.marketLabel(market) : market), true);
-          writeHash(true);
-        }
-        PB.store.set('market', market);
-        var nextHash = hashFor(route.view, route.arg, route.params);
-        var targetY = scrollMemo[nextHash] != null ? scrollMemo[nextHash] : (scrollMemo[window.location.hash] || 0);
-        drawHeader();
-        render(false, targetY);
-      });
-      document.addEventListener('keydown', onKey);
-      ['pointerdown', 'keydown', 'input'].forEach(function (t) { nodes.main.addEventListener(t, function () { lastInteract = Date.now(); }, true); });
-      setInterval(poll, 6000);
-      // 标签页切回来: 马上问一次(在后台时不问)
-      document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(); });
-      poll();
+      return PB.reloadLists().then(listen);
+    }, function (e) {
+      // 看板服务还没起来 / 网络断了: 隔几秒自动再试, 不用手动刷新
+      nodes.main.innerHTML = '';
+      nodes.main.appendChild(h('div.card', PB.ui.error(e), h('p.muted', '5 秒后自动再试 ……')));
+      if (!PB.badAsk(e)) setTimeout(boot, 5000);
     }).catch(function (e) {
       nodes.main.innerHTML = '';
       nodes.main.appendChild(PB.ui.error(e));
     });
+  }
+
+  // 画第一页, 开始听地址栏、键盘, 定时问后台
+  function listen() {
+    render();
+    window.addEventListener('hashchange', function () {
+      var p = parseHash();
+      var prevHash = hashFor(route.view, route.arg, route.params);
+      if (window.location.hash === prevHash) return;
+      // 记下离开的那一页滚到哪了; 回到看过的页(浏览器返回)接着看, 新页从顶上开始
+      scrollMemo[prevHash] = window.scrollY;
+      route = { view: p.view, arg: p.arg, params: p.params };
+      span = { end: p.end && p.end < PB.meta.today ? p.end : null, days: p.days };
+      if (p.market) market = p.market; else market = PB.meta.markets[0].key;
+      if (p.badMarket) {
+        PB.toast('未找到市场 "' + p.badMarket + '"，已切换到 ' + (PB.ui && PB.ui.marketLabel ? PB.ui.marketLabel(market) : market), true);
+        writeHash(true);
+      }
+      PB.store.set('market', market);
+      var nextHash = hashFor(route.view, route.arg, route.params);
+      var targetY = scrollMemo[nextHash] != null ? scrollMemo[nextHash] : (scrollMemo[window.location.hash] || 0);
+      drawHeader();
+      render(false, targetY);
+    });
+    document.addEventListener('keydown', onKey);
+    ['pointerdown', 'keydown', 'input'].forEach(function (t) { nodes.main.addEventListener(t, function () { lastInteract = Date.now(); }, true); });
+    setInterval(poll, 6000);
+    // 标签页切回来: 马上问一次(在后台时不问)
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(); });
+    poll();
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();

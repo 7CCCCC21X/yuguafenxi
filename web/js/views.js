@@ -794,7 +794,10 @@
     keepsParams: true,
     load: function (ctx) {
       var main = PB.api('/api/overall?' + PB.qs({ end: ctx.end, days: ctx.days }), { signal: ctx.signal });
-      var one = ctx.params.a ? PB.api('/api/overall?' + PB.qs({ end: ctx.end, days: ctx.days, address: ctx.params.a }), { signal: ctx.signal }).catch(function (e) { return { error: e.message }; }) : Promise.resolve(null);
+      var one = ctx.params.a ? PB.api('/api/overall?' + PB.qs({ end: ctx.end, days: ctx.days, address: ctx.params.a }), { signal: ctx.signal }).catch(function (e) {
+        if (!PB.badAsk(e)) throw e;
+        return { error: e.message };
+      }) : Promise.resolve(null);
       return Promise.all([main, one]).then(function (x) { return { main: x[0], one: x[1] }; });
     },
     render: function (ctx, data, el) {
@@ -1089,8 +1092,11 @@
     title: '地址',
     load: function (ctx) {
       if (!ctx.arg) return Promise.resolve(null);
-      // 找不到也照样画页面(留着查找框), 不整页换成一行报错
-      return PB.api('/api/address?' + PB.qs({ wallet: ctx.arg, market: ctx.market, end: ctx.end, days: ctx.days }), { signal: ctx.signal }).catch(function (e) { return { error: e.message }; });
+      // 找不到也照样画页面(留着查找框), 不整页换成一行报错; 网络断了、服务器忙的照常报错, 由 app.js 留着旧内容再试
+      return PB.api('/api/address?' + PB.qs({ wallet: ctx.arg, market: ctx.market, end: ctx.end, days: ctx.days }), { signal: ctx.signal }).catch(function (e) {
+        if (!PB.badAsk(e)) throw e;
+        return { error: e.message };
+      });
     },
     render: function (ctx, d, el) {
       el.appendChild(ui.lookupForm('address', ctx.arg, '查看'));
@@ -2502,8 +2508,8 @@
     load: function (ctx) {
       if (!ctx.arg) return Promise.resolve(null);
       return PB.api('/api/round?' + PB.qs({ slug: ctx.arg }), { signal: ctx.signal }).catch(function (e) {
-        if (PB.aborted(e)) throw e;
-        return { error: (e && e.message) || String(e) };
+        if (!PB.badAsk(e)) throw e;
+        return { error: e.message };
       });
     },
     render: function (ctx, d, el) {
@@ -3125,8 +3131,9 @@
       (e.days || []).forEach(function (d, i) { if (i) dayNodes.push('、'); dayNodes.push(h('span.nw', d)); });
       el.appendChild(h('div.pagehead', h('h2', '说明'), h('div.pagesub', 'poly ' + PB.meta.version + ' · 时区 ' + PB.meta.tz + (PB.meta.offline ? ' · 离线只看缓存' : ''))));
       el.appendChild(ui.card('后台同步', h('div',
-        h('p', PB.meta.offline ? '当前以 --offline 离线模式运行，仅展示本地缓存数据，不会请求外部接口。' : (e.busy ? '正在: ' + (e.task || '同步') : '空闲(每隔几秒看一次有没有新收盘的轮次)')),
-        h('p.muted', '跟着的日期: ', dayNodes, ' · 已用接口请求 ' + e.requests + ' 次'),
+        h('p', PB.meta.offline ? '当前以 --offline 离线模式运行，仅展示本地缓存数据，不会请求外部接口。' : (e.tasks || []).length ? '正在: ' + e.tasks.map(function (t) { return t.text; }).join('; ') : '空闲(每隔几秒看一次有没有新收盘的轮次)'),
+        h('p.muted', '跟着的日期: ', dayNodes, ' · 已用接口请求 ' + e.requests + ' 次',
+          e.lists_ok_at ? ' · 轮次接口最近一次通: ' + fmt.time(e.lists_ok_at, true, true) : '', e.trades_ok_at ? ' · 成交接口最近一次通: ' + fmt.time(e.trades_ok_at, true, true) : ''),
         e.disk ? h('p.muted', '缓存占 ' + fmt.bytes(e.disk.db) + ' · 磁盘还剩 ' + fmt.bytes(e.disk.free) + '(共 ' + fmt.bytes(e.disk.total) + ')') : null,
         e.last_error ? h('p.error', '最近一次出错(' + fmt.time(e.last_error_at, true) + '): ' + e.last_error) : null)));
       el.appendChild(ui.card('盈亏怎么算', h('div.prose',

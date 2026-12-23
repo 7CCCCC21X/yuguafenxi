@@ -3,15 +3,18 @@
 //!   (老的 `/events` 平台标了 2026-05-01 停用, 只在新接口用不了时顶一下);
 //! - Data API v2 `https://data-api.polymarket.com/v2/trades`: 一轮(或一个地址)的全部成交, 带着双方(maker / taker)。
 //!
-//! 接口限额是按 IP 算的(Data API v2 `/trades` 每 10 秒 300 次), 这里统一限速, 遇到 429 / 503 按 `Retry-After` 等一下再试。
+//! 接口限额是按 IP 算的(Data API v2 `/trades` 每 10 秒 300 次), 这里统一限速, 遇到 429 / 503 按 `Retry-After` 等一下再试;
+//! 试几次、一共等多久由调用的人定(见 `Budget`): 后台同步试两三次就放手, 过会儿再来; 页面上有人等着的更快放手。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::sync::lock;
 
 pub const GAMMA: &str = "https://gamma-api.polymarket.com";
 pub const DATA: &str = "https://data-api.polymarket.com";
@@ -61,20 +64,96 @@ pub enum ErrKind {
     Busy,
     /// 平台不认这个请求(400、404、422 ……)或者返回的格式变了: 原样再试也一样
     Refused,
+    /// 程序正在退出, 没有问
+    Stopped,
 }
 
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub msg: String,
     pub kind: ErrKind,
+    /// 平台让等多久再来(`Retry-After`, 秒; 没说是 0)
+    pub wait: i64,
 }
 impl ApiError {
     fn busy(msg: impl Into<String>) -> ApiError {
-        ApiError { msg: msg.into(), kind: ErrKind::Busy }
+        ApiError { msg: msg.into(), kind: ErrKind::Busy, wait: 0 }
     }
     fn refused(msg: impl Into<String>) -> ApiError {
-        ApiError { msg: msg.into(), kind: ErrKind::Refused }
+        ApiError { msg: msg.into(), kind: ErrKind::Refused, wait: 0 }
     }
+    fn stopped() -> ApiError {
+        ApiError { msg: "正在退出".into(), kind: ErrKind::Stopped, wait: 0 }
+    }
+}
+
+/// 一件事(列一次轮次、拉一批成交)的请求可以试几次、等多久
+#[derive(Debug, Clone, Copy)]
+pub struct Budget {
+    /// 同一个请求最多试几次
+    pub tries: u32,
+    /// 一次请求从连上到收完最多多久
+    pub each: Duration,
+    /// 两次之间最多等多久; 平台让等得更久的就先放手
+    pub nap: Duration,
+    /// 整件事(翻几页、中间等的都算上)最晚到什么时候
+    pub until: Option<Instant>,
+}
+
+impl Budget {
+    /// 后台同步: 试 3 次不行就放手, 先干别的、过会儿再来, 不占着线程干等
+    pub fn sync() -> Budget {
+        Budget { tries: 3, each: Duration::from_secs(20), nap: Duration::from_secs(5), until: None }
+    }
+    /// 命令行: 跑一次就要结果, 多试几次
+    pub fn patient() -> Budget {
+        Budget { tries: 6, each: Duration::from_secs(40), nap: Duration::from_secs(60), until: None }
+    }
+    /// 有人在页面上等着: 一共最多 20 秒
+    pub fn page() -> Budget {
+        Budget { tries: 2, each: Duration::from_secs(8), nap: Duration::from_secs(2), until: Some(Instant::now() + Duration::from_secs(20)) }
+    }
+}
+
+/// 一个接口最近通不通(按"一件事"算, 不是按每一次请求)
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Health {
+    /// 最近一次成功的时间(0 = 启动以来还没成功过)
+    pub ok_at: i64,
+    /// 从什么时候起一直失败(0 = 最近一次是成功的)
+    pub bad_since: i64,
+    /// 连着失败了几次、最近一次为什么
+    pub fails: u32,
+    pub err: String,
+}
+
+impl Health {
+    fn note(&mut self, now: i64, err: Option<&str>) {
+        match err {
+            None => *self = Health { ok_at: now, ..Health::default() },
+            Some(e) => {
+                if self.fails == 0 {
+                    self.bad_since = now;
+                }
+                self.fails += 1;
+                self.err = e.to_string();
+            }
+        }
+    }
+
+    /// 一直失败这么久(秒)了没有(只失败过一次的不算)
+    pub fn down(&self, now: i64, secs: i64) -> bool {
+        self.fails >= 2 && now - self.bad_since >= secs
+    }
+}
+
+/// 一次请求没拿到结果
+struct Miss {
+    msg: String,
+    /// 值得再试
+    again: bool,
+    /// 平台让等多久(`Retry-After`)
+    after: Option<Duration>,
 }
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -156,6 +235,12 @@ pub struct Client {
     legacy_until: AtomicI64,
     /// 平台说要停用的接口
     retiring: Mutex<Vec<Retiring>>,
+    /// 列轮次(Gamma)、拉成交(Data API)最近通不通
+    lists: Mutex<Health>,
+    trades: Mutex<Health>,
+    /// 程序在退出: 不再问, 正在等着重试的马上醒
+    stop: AtomicBool,
+    stop_wake: (Mutex<()>, Condvar),
 }
 
 impl Client {
@@ -166,7 +251,11 @@ impl Client {
     pub fn with_bases(gamma: &str, data: &str) -> Client {
         let https_only = gamma.starts_with("https://") && data.starts_with("https://");
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            // 每次请求另按 Budget::each 设
             .timeout_global(Some(Duration::from_secs(40)))
+            // 同时在拉的最多 16 个线程: 空闲连接多留几个, 不然每次都要重新握手
+            .max_idle_connections(24)
+            .max_idle_connections_per_host(12)
             .http_status_as_error(false)
             .max_redirects(0)
             .https_only(https_only)
@@ -183,13 +272,56 @@ impl Client {
             requests: AtomicU64::new(0),
             legacy_until: AtomicI64::new(0),
             retiring: Mutex::new(Vec::new()),
+            lists: Mutex::default(),
+            trades: Mutex::default(),
+            stop: AtomicBool::new(false),
+            stop_wake: (Mutex::new(()), Condvar::new()),
         }
+    }
+
+    /// 程序要退出了: 之后的请求直接返回 `ErrKind::Stopped`, 等着重试的马上醒
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        let _g = lock(&self.stop_wake.0);
+        self.stop_wake.1.notify_all();
+    }
+
+    /// 等一会儿; 中间程序要退出了返回 false
+    fn nap(&self, d: Duration) -> bool {
+        let until = Instant::now() + d;
+        let mut g = lock(&self.stop_wake.0);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            if left.is_zero() {
+                return true;
+            }
+            g = self.stop_wake.1.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// 最近列轮次、拉成交通不通
+    pub fn health(&self) -> (Health, Health) {
+        (lock(&self.lists).clone(), lock(&self.trades).clone())
+    }
+
+    /// 一件事干完了: 记下成没成(在退出、没问的不算)
+    fn note<T>(which: &Mutex<Health>, r: Result<T>) -> Result<T> {
+        let err = match &r {
+            Ok(_) => None,
+            Err(e) if e.kind == ErrKind::Stopped => return r,
+            Err(e) => Some(e.msg.as_str()),
+        };
+        lock(which).note(crate::clock::Clock::now(), err);
+        r
     }
 
     /// 最近一天里看到的、平台说要停用的接口(页面上提示)
     pub fn retiring(&self) -> Vec<Retiring> {
         let now = crate::clock::Clock::now();
-        crate::sync::lock(&self.retiring).iter().filter(|r| now - r.seen_at < 86_400).cloned().collect()
+        lock(&self.retiring).iter().filter(|r| now - r.seen_at < 86_400).cloned().collect()
     }
 
     /// 响应头里写着这个接口要停用: 记下来, 一天写一次日志
@@ -203,7 +335,7 @@ impl Client {
         let path = url_path(url).to_string();
         // 日期认不出来就照原文
         let sunset = jiff::fmt::rfc2822::parse(&sunset).map(|z| z.date().to_string()).unwrap_or(sunset);
-        let mut list = crate::sync::lock(&self.retiring);
+        let mut list = lock(&self.retiring);
         let r = match list.iter_mut().position(|r| r.path == path) {
             Some(i) => &mut list[i],
             None => {
@@ -221,100 +353,111 @@ impl Client {
         }
     }
 
-    fn wait(bucket: &Mutex<Bucket>) {
+    /// 排队拿一个令牌; 程序要退出了返回 false
+    fn wait(&self, bucket: &Mutex<Bucket>) -> bool {
         loop {
             let pause = {
-                let mut b = bucket.lock().unwrap();
+                let mut b = lock(bucket);
                 let now = Instant::now();
                 let gained = now.duration_since(b.last).as_secs_f64() * b.rate;
                 b.tokens = (b.tokens + gained).min(b.rate);
                 b.last = now;
                 if b.tokens >= 1.0 {
                     b.tokens -= 1.0;
-                    return;
+                    return !self.stop.load(Ordering::Acquire);
                 }
                 Duration::from_secs_f64((1.0 - b.tokens) / b.rate)
             };
-            std::thread::sleep(pause);
+            if !self.nap(pause) {
+                return false;
+            }
         }
     }
 
-    /// GET 一个地址拿 JSON; 网络错误、429、5xx 最多试 6 次
-    fn get_json(&self, url: &str, gamma: bool) -> Result<Value> {
+    /// GET 一个地址拿 JSON; 网络错误、429、5xx 等一下再试, 试几次、等多久看 `b`
+    fn get_json(&self, url: &str, gamma: bool, b: &Budget) -> Result<Value> {
         let mut delay = Duration::from_millis(500);
-        let mut last_err = String::new();
-        for attempt in 0..6 {
-            Client::wait(if gamma { &self.gamma_bucket } else { &self.data_bucket });
-            self.requests.fetch_add(1, Ordering::Relaxed);
-            match self.agent.get(&fresh_url(url)).header("Accept", "application/json").call() {
-                Ok(mut resp) => {
-                    let status = resp.status().as_u16();
-                    self.note_retiring(url, resp.headers());
-                    let retry_after = resp
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.trim().parse::<f64>().ok());
-                    let body = match resp.body_mut().with_config().limit(32 * 1024 * 1024).read_to_string() {
-                        Ok(b) => b,
-                        Err(e) => {
-                            last_err = format!("读取接口响应失败: {e}");
-                            if attempt < 5 {
-                                std::thread::sleep(delay);
-                                delay = (delay * 2).min(Duration::from_secs(20));
-                            }
-                            continue;
-                        }
-                    };
-                    if status == 200 {
-                        match serde_json::from_str(&body) {
-                            Ok(v) => return Ok(v),
-                            // 偶尔会回一半(连接断了)或者回一个错误页: 等一下再试
-                            Err(e) => {
-                                last_err = format!("接口返回的不是 JSON ({e})");
-                                if attempt < 5 {
-                                    std::thread::sleep(delay);
-                                    delay = (delay * 2).min(Duration::from_secs(20));
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    last_err = format!("HTTP {status}: {}", body.chars().take(300).collect::<String>());
-                    if status == 429 || status >= 500 {
-                        // Retry-After 可能是 nan / inf 这种怪值: 不认就按自己的退避
-                        let wait = retry_after.filter(|s| s.is_finite()).map(|s| Duration::from_secs_f64(s.clamp(0.2, 60.0))).unwrap_or(delay);
-                        std::thread::sleep(wait);
-                        delay = (delay * 2).min(Duration::from_secs(20));
-                        continue;
-                    }
-                    return Err(ApiError::refused(format!("{last_err} ({url})")));
-                }
-                Err(e) => {
-                    last_err = format!("网络错误: {e}");
-                    if attempt < 5 {
-                        std::thread::sleep(delay);
-                        delay = (delay * 2).min(Duration::from_secs(20));
-                    }
-                }
+        let mut tried = 0;
+        loop {
+            if !self.wait(if gamma { &self.gamma_bucket } else { &self.data_bucket }) {
+                return Err(ApiError::stopped());
+            }
+            let left = b.until.map_or(b.each, |t| t.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return Err(ApiError::busy(format!("等了太久, 先不等了 ({})", brief(url))));
+            }
+            let miss = match self.ask(url, left.min(b.each)) {
+                Ok(v) => return Ok(v),
+                Err(m) => m,
+            };
+            tried += 1;
+            let msg = format!("{} ({})", miss.msg, brief(url));
+            if !miss.again {
+                return Err(ApiError::refused(msg));
+            }
+            let wait = miss.after.unwrap_or(delay);
+            // 最后一次也没成、平台让等很久、等完就过了最晚的时间: 不等了
+            if tried >= b.tries || wait > b.nap || b.until.is_some_and(|t| Instant::now() + wait >= t) {
+                return Err(ApiError { wait: miss.after.map_or(0, |d| d.as_secs_f64().ceil() as i64), ..ApiError::busy(msg) });
+            }
+            if !self.nap(wait) {
+                return Err(ApiError::stopped());
+            }
+            delay = (delay * 2).min(Duration::from_secs(20));
+        }
+    }
+
+    /// 问一次
+    fn ask(&self, url: &str, timeout: Duration) -> std::result::Result<Value, Miss> {
+        let again = |msg: String| Miss { msg, again: true, after: None };
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let mut resp = self
+            .agent
+            .get(&fresh_url(url))
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|e| again(format!("网络错误: {e}")))?;
+        let status = resp.status().as_u16();
+        self.note_retiring(url, resp.headers());
+        // Retry-After 可能是 nan / inf 这种怪值: 不认就按自己的退避
+        let after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite())
+            .map(|s| Duration::from_secs_f64(s.clamp(0.2, 600.0)));
+        let body = resp.body_mut().with_config().limit(32 * 1024 * 1024).read_to_string().map_err(|e| again(format!("读取接口响应失败: {e}")))?;
+        match status {
+            // 偶尔会回一半(连接断了)或者回一个错误页: 等一下再试
+            200 => serde_json::from_str(&body).map_err(|e| again(format!("接口返回的不是 JSON ({e})"))),
+            _ => {
+                let busy = status == 429 || status >= 500;
+                Err(Miss { msg: format!("HTTP {status}: {}", body.chars().take(300).collect::<String>()), again: busy, after: after.filter(|_| busy) })
             }
         }
-        Err(ApiError::busy(format!("{last_err} ({url})")))
     }
 
     /// 某个系列里, 收盘时间落在 (end_min, end_max] 的全部轮次
-    pub fn rounds_ending(&self, series_id: u32, prefix: &str, end_min: i64, end_max: i64) -> Result<Listing> {
+    pub fn rounds_ending(&self, series_id: u32, prefix: &str, end_min: i64, end_max: i64, b: &Budget) -> Result<Listing> {
+        Client::note(&self.lists, self.list_ending(series_id, prefix, end_min, end_max, b))
+    }
+
+    fn list_ending(&self, series_id: u32, prefix: &str, end_min: i64, end_max: i64, b: &Budget) -> Result<Listing> {
         let filter = format!(
             "series_id={series_id}&end_date_min={}&end_date_max={}&order=endDate&ascending=true",
             iso(end_min + 1),
             iso(end_max)
         );
-        let mut out = self.events(&filter, prefix)?;
+        let mut out = self.events(&filter, &|s| s.starts_with(prefix), b)?;
         if out.rounds.is_empty() && out.broken > 0 {
-            return Err(ApiError::refused(format!("Gamma 返回了 {} 轮, 一轮也解不出来(格式变了?): {filter}", out.broken)));
+            return Err(ApiError::refused(format!("Gamma 返回了 {} 轮, 一轮也解不出来(格式变了?): {}", out.broken, brief(&filter))));
         }
         if out.broken > 0 {
-            crate::log_ts("接口", &format!("Gamma 返回的 {} 轮里有 {} 轮解不出来: {filter}", out.rounds.len() + out.broken, out.broken));
+            crate::log_ts("接口", &format!("Gamma 返回的 {} 轮里有 {} 轮解不出来: {}", out.rounds.len() + out.broken, out.broken, brief(&filter)));
         }
         let mut seen = std::collections::HashSet::new();
         out.rounds.retain(|r| seen.insert(r.slug.clone()));
@@ -323,21 +466,30 @@ impl Client {
     }
 
     /// 按 slug 查一轮
-    pub fn round_by_slug(&self, slug: &str) -> Result<Option<Round>> {
-        Ok(self.events(&format!("slug={}", enc(slug)), slug)?.rounds.into_iter().find(|r| r.slug == slug))
+    pub fn round_by_slug(&self, slug: &str, b: &Budget) -> Result<Option<Round>> {
+        Ok(self.rounds_by_slug(&[slug], b)?.pop())
     }
 
-    /// 列事件, 翻到底。`filter` 是筛选条件(不带翻页参数), 只要 slug 以 `prefix` 开头的。
+    /// 按 slug 查几轮(不分市场, 一次最多 `SLUGS_PER_ASK` 轮); Polymarket 上没有的、解不出来的不在结果里
+    pub fn rounds_by_slug(&self, slugs: &[&str], b: &Budget) -> Result<Vec<Round>> {
+        if slugs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filter = slugs.iter().map(|s| format!("slug={}", enc(s))).collect::<Vec<_>>().join("&");
+        Client::note(&self.lists, self.events(&filter, &|s| slugs.contains(&s), b)).map(|l| l.rounds)
+    }
+
+    /// 列事件, 翻到底。`filter` 是筛选条件(不带翻页参数), 只要 slug 合 `keep` 的。
     /// 先用 `/events/keyset`; 它不认了(不是一时连不上)就换老的 `/events` 顶十分钟, 再回来试
-    fn events(&self, filter: &str, prefix: &str) -> Result<Listing> {
+    fn events(&self, filter: &str, keep: Keep, b: &Budget) -> Result<Listing> {
         let now = crate::clock::Clock::now();
         if now < self.legacy_until.load(Ordering::Relaxed) {
-            return self.events_by_offset(filter, prefix);
+            return self.events_by_offset(filter, keep, b);
         }
-        match self.events_by_cursor(filter, prefix) {
+        match self.events_by_cursor(filter, keep, b) {
             Err(e) if e.kind == ErrKind::Refused => {
                 // 老接口也不行就按新接口的错报
-                let v = self.events_by_offset(filter, prefix).map_err(|_| e.clone())?;
+                let v = self.events_by_offset(filter, keep, b).map_err(|_| e.clone())?;
                 if self.legacy_until.swap(now + LEGACY_SECS, Ordering::Relaxed) <= now {
                     crate::log_ts("接口", &format!("Gamma 的新接口用不了, 先用老接口 {} 分钟: {e}", LEGACY_SECS / 60));
                 }
@@ -348,71 +500,75 @@ impl Client {
     }
 
     /// 新接口: 一页给一个游标, 没给就是最后一页
-    fn events_by_cursor(&self, filter: &str, prefix: &str) -> Result<Listing> {
+    fn events_by_cursor(&self, filter: &str, keep: Keep, b: &Budget) -> Result<Listing> {
         let mut out = Listing::default();
         let mut cursor = String::new();
         for _ in 0..MAX_EVENT_PAGES {
             let at = if cursor.is_empty() { String::new() } else { format!("&after_cursor={}", enc(&cursor)) };
             let url = format!("{}/events/keyset?{filter}&limit=100{at}", self.gamma);
-            let v = self.get_json(&url, true)?;
-            let page = v.get("events").and_then(Value::as_array).ok_or_else(|| ApiError::refused(format!("Gamma 返回的格式和预期的不一样: {url}")))?;
-            out.take(page, prefix);
+            let v = self.get_json(&url, true, b)?;
+            let page = v.get("events").and_then(Value::as_array).ok_or_else(|| ApiError::refused(format!("Gamma 返回的格式和预期的不一样: {}", brief(&url))))?;
+            out.take(page, keep);
             match v.get("next_cursor").and_then(Value::as_str).filter(|c| !c.is_empty()) {
                 None => return Ok(out),
-                Some(c) if c == cursor => return Err(ApiError::refused(format!("Gamma 的翻页游标不往前走: {url}"))),
+                Some(c) if c == cursor => return Err(ApiError::refused(format!("Gamma 的翻页游标不往前走: {}", brief(&url)))),
                 Some(c) => cursor = c.to_string(),
             }
         }
-        Err(ApiError::refused(format!("Gamma 列表翻了 {MAX_EVENT_PAGES} 页还没完, 只拿一部分会漏轮次: {filter}")))
+        Err(ApiError::refused(format!("Gamma 列表翻了 {MAX_EVENT_PAGES} 页还没完, 只拿一部分会漏轮次: {}", brief(filter))))
     }
 
     /// 老接口(平台标了停用): 按条数翻页, 不满一页就是最后一页
-    fn events_by_offset(&self, filter: &str, prefix: &str) -> Result<Listing> {
+    fn events_by_offset(&self, filter: &str, keep: Keep, b: &Budget) -> Result<Listing> {
         let mut out = Listing::default();
         for page_no in 0..MAX_EVENT_PAGES {
             let url = format!("{}/events?{filter}&limit=100&offset={}", self.gamma, page_no * 100);
-            let v = self.get_json(&url, true)?;
-            let page = v.as_array().ok_or_else(|| ApiError::refused(format!("Gamma 返回的不是列表: {url}")))?;
-            out.take(page, prefix);
+            let v = self.get_json(&url, true, b)?;
+            let page = v.as_array().ok_or_else(|| ApiError::refused(format!("Gamma 返回的不是列表: {}", brief(&url))))?;
+            out.take(page, keep);
             if page.len() < 100 {
                 return Ok(out);
             }
         }
-        Err(ApiError::refused(format!("Gamma 列表翻了 {MAX_EVENT_PAGES} 页还没完, 只拿一部分会漏轮次: {filter}")))
+        Err(ApiError::refused(format!("Gamma 列表翻了 {MAX_EVENT_PAGES} 页还没完, 只拿一部分会漏轮次: {}", brief(filter))))
     }
 
     /// 拉成交: `query` 是 `condition=…`、`user=…&start=…&end=…` 或 `user=…&condition=…`; 每一行都带上是不是 taker
-    pub fn fills(&self, query: &str) -> Result<Trades> {
-        let mut out = self.trades_raw(query, false)?;
+    pub fn fills(&self, query: &str, b: &Budget) -> Result<Trades> {
+        Client::note(&self.trades, self.both_sides(query, b))
+    }
+
+    fn both_sides(&self, query: &str, b: &Budget) -> Result<Trades> {
+        let mut out = self.trades_raw(query, false, b)?;
         if out.fills.is_empty() {
             // 一笔都没有就不用再问哪些是吃单
             return Ok(out);
         }
-        let takers = self.trades_raw(query, true)?;
+        let takers = self.trades_raw(query, true, b)?;
         // 吃单那份里解不出来的不用再记: 全部成交里也有它
         for t in mark_takers(&mut out.fills, takers.fills) {
             *out.lost.entry(t.condition_id).or_default() += 1;
         }
         if out.lost_total() > 0 {
-            crate::log_ts("接口", &format!("{query}: 有 {} 行成交解不出来、对不上, 没算进来", out.lost_total()));
+            crate::log_ts("接口", &format!("{}: 有 {} 行成交解不出来、对不上, 没算进来", brief(query), out.lost_total()));
         }
         Ok(out)
     }
 
     /// 一轮或几轮(最多 20 个 condition)的全部成交
-    pub fn fills_of_conditions(&self, conditions: &[&str]) -> Result<Trades> {
+    pub fn fills_of_conditions(&self, conditions: &[&str], b: &Budget) -> Result<Trades> {
         if conditions.is_empty() {
             return Ok(Trades::default());
         }
-        self.fills(&format!("condition={}", conditions.join(",")))
+        self.fills(&format!("condition={}", conditions.join(",")), b)
     }
 
-    fn trades_raw(&self, query: &str, taker_only: bool) -> Result<Trades> {
+    fn trades_raw(&self, query: &str, taker_only: bool, b: &Budget) -> Result<Trades> {
         let mut out = Trades::default();
         let mut cursor: Option<String> = None;
         for page_no in 0..=MAX_PAGES {
             if page_no == MAX_PAGES {
-                return Err(ApiError::refused(format!("成交翻了 {MAX_PAGES} 页还没完, 只拿一部分盈亏会算错: {query}")));
+                return Err(ApiError::refused(format!("成交翻了 {MAX_PAGES} 页还没完, 只拿一部分盈亏会算错: {}", brief(query))));
             }
             let url = match &cursor {
                 None => format!("{}/v2/trades?{query}&taker_only={taker_only}&filter_amount=0&limit=1000", self.data),
@@ -422,9 +578,9 @@ impl Client {
                     enc(c)
                 ),
             };
-            let v = self.get_json(&url, false)?;
+            let v = self.get_json(&url, false, b)?;
             let page: TradesPage = serde_json::from_value(v)
-                .map_err(|e| ApiError::refused(format!("成交的格式和预期的不一样 ({e}): {url}")))?;
+                .map_err(|e| ApiError::refused(format!("成交的格式和预期的不一样 ({e}): {}", brief(&url))))?;
             // 一行一行解析: 某一行格式怪(比如字段是 null)只丢这一行, 记下来是哪一轮的, 不让整批失败
             for row in page.data {
                 let cond = row.get("condition_id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
@@ -435,13 +591,22 @@ impl Client {
             }
             let more = page.pagination.as_ref().is_some_and(|p| p.has_more);
             match page.pagination.and_then(|p| p.next_cursor).filter(|c| !c.is_empty()) {
-                None if more => return Err(ApiError::refused(format!("成交说还有下一页, 却没给游标: {url}"))),
-                Some(c) if Some(&c) == cursor.as_ref() => return Err(ApiError::refused(format!("成交的翻页游标不往前走: {url}"))),
+                None if more => return Err(ApiError::refused(format!("成交说还有下一页, 却没给游标: {}", brief(&url)))),
+                Some(c) if Some(&c) == cursor.as_ref() => return Err(ApiError::refused(format!("成交的翻页游标不往前走: {}", brief(&url)))),
                 Some(c) => cursor = Some(c),
                 None => break,
             }
         }
         Ok(out)
+    }
+}
+
+/// 出错信息里的地址、参数: 一次问几十轮的很长, 只留前面一段
+fn brief(url: &str) -> std::borrow::Cow<'_, str> {
+    const MAX: usize = 200;
+    match url.char_indices().nth(MAX) {
+        Some((i, _)) => format!("{}…(共 {} 字)", &url[..i], url.chars().count()).into(),
+        None => url.into(),
     }
 }
 
@@ -453,8 +618,8 @@ impl Default for Client {
 
 impl Listing {
     /// 收下一页里 slug 对得上的
-    fn take(&mut self, page: &[Value], prefix: &str) {
-        for ev in page.iter().filter(|ev| ev.get("slug").and_then(Value::as_str).is_some_and(|s| s.starts_with(prefix))) {
+    fn take(&mut self, page: &[Value], keep: Keep) {
+        for ev in page.iter().filter(|ev| ev.get("slug").and_then(Value::as_str).is_some_and(keep)) {
             match parse_event(ev) {
                 Some(r) => self.rounds.push(r),
                 None => self.broken += 1,
@@ -463,6 +628,11 @@ impl Listing {
     }
 }
 
+/// 列出来的事件里要哪些(看 slug)
+type Keep<'a> = &'a dyn Fn(&str) -> bool;
+
+/// 按 slug 一次最多问几轮(地址别太长; 实测一次 60 轮没问题)
+pub const SLUGS_PER_ASK: usize = 50;
 /// 成交最多翻几页(每页 1000 行)
 const MAX_PAGES: usize = 5000;
 /// 轮次列表最多翻几页(每页 100 轮; 一个市场一天最多 288 轮)
@@ -750,6 +920,11 @@ mod tests {
         })
     }
 
+    /// 测试用: 试 2 次, 中间最多等 1 秒
+    fn quick() -> Budget {
+        Budget { tries: 2, each: Duration::from_secs(5), nap: Duration::from_secs(1), until: None }
+    }
+
     /// 第 i 轮(5 分钟一轮)的事件
     fn event_no(i: i64) -> Value {
         let mut ev = event("[\"0.5\", \"0.5\"]", "");
@@ -764,7 +939,7 @@ mod tests {
         Reply::json(v)
     }
     fn list(f: &Fake) -> Result<Listing> {
-        Client::with_bases(&f.base, &f.base).rounds_ending(1, "btc-updown-5m-", 1_796_613_300, 1_796_699_700)
+        Client::with_bases(&f.base, &f.base).rounds_ending(1, "btc-updown-5m-", 1_796_613_300, 1_796_699_700, &quick())
     }
     fn starts(l: &Listing) -> Vec<i64> {
         l.rounds.iter().map(|r| (r.start_ts - 1_796_613_300) / 300).collect()
@@ -786,8 +961,8 @@ mod tests {
         assert_eq!((param(u, "limit").as_str(), param(u, "order").as_str(), param(u, "offset").as_str()), ("100", "endDate", ""), "{u}");
         // 按 slug 查一轮; 没有这一轮是 None
         let c = Client::with_bases(&f.base, &f.base);
-        assert_eq!(c.round_by_slug("btc-updown-5m-1796613300").unwrap().map(|r| r.start_ts), Some(1_796_613_300));
-        assert_eq!(c.round_by_slug("btc-updown-5m-1796699700").unwrap(), None);
+        assert_eq!(c.round_by_slug("btc-updown-5m-1796613300", &quick()).unwrap().map(|r| r.start_ts), Some(1_796_613_300));
+        assert_eq!(c.round_by_slug("btc-updown-5m-1796699700", &quick()).unwrap(), None);
     }
 
     /// 游标不往前走、格式变了、有的轮次解不出来: 报错或者说清楚, 不能当成列完了
@@ -825,7 +1000,7 @@ mod tests {
         let c = Client::with_bases(&f.base, &f.base);
         assert!(c.retiring().is_empty());
         for _ in 0..2 {
-            let l = c.rounds_ending(1, "btc-updown-5m-", 1_796_613_300, 1_796_699_700).unwrap();
+            let l = c.rounds_ending(1, "btc-updown-5m-", 1_796_613_300, 1_796_699_700, &quick()).unwrap();
             assert_eq!(starts(&l), (0..130).collect::<Vec<_>>());
         }
         assert_eq!((f.count("/events/keyset"), f.count("/events")), (1, 4));
@@ -834,6 +1009,106 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].path.as_str(), r[0].sunset.as_str()), ("/events", "2026-05-01"));
         assert_eq!(r[0].to_string(), "Polymarket 标明接口 /events 要停用(停用日 2026-05-01), 平台说明: use /events/keyset");
+    }
+
+    /// 试够了次数、平台让等很久、过了最晚的时间: 马上放手, 不干等; 平台让等多久带在错误里
+    #[test]
+    fn gives_up_without_waiting() {
+        let f = Fake::start(|u| match u.split('?').next().unwrap() {
+            "/v2/trades" if u.contains("condition=long") => Reply::status(429).header("Retry-After", "90"),
+            "/v2/trades" if u.contains("condition=soon") => Reply::status(429).header("Retry-After", "0.2"),
+            _ => Reply::status(500),
+        });
+        let c = Client::with_bases(&f.base, &f.base);
+        let ask = |cond: &str, b: Budget| {
+            let (n, t) = (f.seen().len(), Instant::now());
+            let e = c.fills_of_conditions(&[cond], &b).unwrap_err();
+            (f.seen().len() - n, t.elapsed(), e)
+        };
+        // 让等 90 秒: 问一次就放手
+        let (n, took, e) = ask("long", Budget::sync());
+        assert!(n == 1 && took < Duration::from_secs(1) && e.wait == 90 && e.kind == ErrKind::Busy, "{n} {took:?} {e:?}");
+        // 让等一下就等一下, 试够 3 次
+        let (n, took, e) = ask("soon", Budget::sync());
+        assert!(n == 3 && took < Duration::from_secs(2) && e.wait == 1, "{n} {took:?} {e:?}");
+        // 最后一次失败以后不再等: 试 2 次中间只等 0.5 秒
+        let (n, took, e) = ask("x", quick());
+        assert!(n == 2 && took < Duration::from_millis(1400) && e.wait == 0, "{n} {took:?} {e:?}");
+        // 等完就过点了: 不等
+        let (n, took, _) = ask("x", Budget { until: Some(Instant::now() + Duration::from_millis(300)), ..Budget::patient() });
+        assert!(n == 1 && took < Duration::from_millis(400), "{n} {took:?}");
+        let (n, _, e) = ask("x", Budget { until: Some(Instant::now()), ..Budget::patient() });
+        assert!(n == 0 && e.msg.contains("等了太久"), "{n} {e:?}");
+        assert_eq!(c.health().1.fails, 5);
+    }
+
+    /// 退出时: 正在等着重试的马上醒, 之后的请求不再发; 不算接口出错
+    #[test]
+    fn shutdown_wakes_waiting_requests() {
+        let f = Fake::start(|_| Reply::status(503).header("Retry-After", "30"));
+        let c = Client::with_bases(&f.base, &f.base);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| c.fills_of_conditions(&["x"], &Budget::patient()));
+            while f.seen().is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let t = Instant::now();
+            c.shutdown();
+            assert_eq!(h.join().unwrap().unwrap_err().kind, ErrKind::Stopped);
+            assert!(t.elapsed() < Duration::from_secs(1));
+        });
+        assert_eq!(c.round_by_slug("btc-updown-5m-1796613300", &quick()).unwrap_err().kind, ErrKind::Stopped);
+        assert_eq!((f.seen().len(), c.health()), (1, Default::default()));
+    }
+
+    /// 一直失败才算停了: 只失败一次的不算, 成功一次就恢复
+    #[test]
+    fn health_remembers_since_when() {
+        let mut h = Health::default();
+        h.note(1000, None);
+        h.note(1010, Some("HTTP 500"));
+        assert!(h.ok_at == 1000 && h.bad_since == 1010 && !h.down(2000, 180));
+        h.note(1100, Some("HTTP 502"));
+        assert!(h.bad_since == 1010 && h.err == "HTTP 502" && !h.down(1189, 180) && h.down(1190, 180));
+        h.note(1200, None);
+        assert_eq!(h, Health { ok_at: 1200, ..Health::default() });
+    }
+
+    /// 一次问几轮: 每一轮一个 slug 参数, 别的市场的也行; 没有的不在结果里
+    #[test]
+    fn asks_several_rounds_at_once() {
+        let f = Fake::start(|u| {
+            let want: Vec<&str> = u.split(['?', '&']).filter_map(|p| p.strip_prefix("slug=")).collect();
+            page([event_no(0), event_no(1), event("[\"1\", \"0\"]", "resolved")].into_iter().filter(|e| want.contains(&e["slug"].as_str().unwrap())).collect(), None)
+        });
+        let c = Client::with_bases(&f.base, &f.base);
+        let got = c.rounds_by_slug(&["btc-updown-5m-1796613600", "btc-updown-15m-1796613300", "eth-updown-5m-1796613300"], &quick()).unwrap();
+        let mut slugs: Vec<_> = got.iter().map(|r| (r.slug.as_str(), r.pay.is_some())).collect();
+        slugs.sort();
+        assert_eq!(slugs, [("btc-updown-15m-1796613300", true), ("btc-updown-5m-1796613600", false)]);
+        assert_eq!(f.seen().len(), 1);
+        assert!(c.rounds_by_slug(&[], &quick()).unwrap().is_empty());
+        assert_eq!(f.seen().len(), 1);
+    }
+
+    /// 真实接口: 一次问几十轮(几个市场混着)和按系列列出来的一样。要联网: `cargo test live_ -- --ignored`
+    #[test]
+    #[ignore]
+    fn live_ask_by_slug_agrees_with_listing() {
+        let c = Client::new();
+        let now = crate::clock::Clock::now();
+        let mut want: Vec<Round> = Vec::new();
+        for m in ["btc-updown-5m", "xrp-updown-15m", "xau-updown-15m", "nvda-updown-1h", "eurusd-updown-1d", "btc-updown-4h"] {
+            let m = crate::markets::find(m).unwrap();
+            want.extend(c.rounds_ending(m.series_id, &m.slug_prefix(), now - 86_400, now - 3600, &Budget::patient()).unwrap().rounds.into_iter().rev().take(9));
+        }
+        want.sort_by(|a, b| a.slug.cmp(&b.slug));
+        let slugs: Vec<&str> = want.iter().map(|r| r.slug.as_str()).collect();
+        let mut got = c.rounds_by_slug(&slugs, &Budget::patient()).unwrap();
+        got.sort_by(|a, b| a.slug.cmp(&b.slug));
+        println!("{} 轮", want.len());
+        assert!(want.len() > 20 && got == want);
     }
 
     #[test]
@@ -855,14 +1130,15 @@ mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     while let Some(m) = all.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
+                        let prefix = m.slug_prefix();
                         let filter = format!("series_id={}&end_date_min={}&end_date_max={}&order=endDate&ascending=true", m.series_id, iso(now - 2 * 86_400), iso(now + 3600));
                         let key = |l: Listing| {
                             let mut v: Vec<_> = l.rounds.into_iter().map(|r| (r.start_ts, r.end_ts, r.slug, r.condition_id, r.fee_rate, r.pay.is_some())).collect();
                             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
                             (v, l.broken)
                         };
-                        let new = key(c.events_by_cursor(&filter, &m.slug_prefix()).unwrap());
-                        let old = key(c.events_by_offset(&filter, &m.slug_prefix()).unwrap());
+                        let new = key(c.events_by_cursor(&filter, &|s| s.starts_with(&prefix), &Budget::patient()).unwrap());
+                        let old = key(c.events_by_offset(&filter, &|s| s.starts_with(&prefix), &Budget::patient()).unwrap());
                         total.fetch_add(new.0.len() as u64, Ordering::Relaxed);
                         if new != old || new.1 > 0 {
                             bad.lock().unwrap().push(format!("{}: 新 {} 轮, 老 {} 轮, 解不出来 {} 轮", m.key, new.0.len(), old.0.len(), new.1));
@@ -1013,12 +1289,12 @@ mod tests {
             }
         });
         let c = Client::with_bases(&f.base, &f.base);
-        let t = c.fills_of_conditions(&["ok"]).unwrap();
+        let t = c.fills_of_conditions(&["ok"], &quick()).unwrap();
         assert_eq!((t.fills.len(), t.lost_total()), (2, 3));
         // 0xa 只摊上那行认不出是哪一轮的; 0xb 另外还有价格是 null 的、只在吃单那份里的
         assert_eq!((t.lost_in("0xa"), t.lost_in("0xb")), (1, 3));
         for bad in ["renamed", "null", "more"] {
-            assert_eq!(c.fills_of_conditions(&[bad]).unwrap_err().kind, ErrKind::Refused, "{bad}");
+            assert_eq!(c.fills_of_conditions(&[bad], &quick()).unwrap_err().kind, ErrKind::Refused, "{bad}");
         }
     }
 
@@ -1036,9 +1312,9 @@ mod tests {
                 scope.spawn(|| {
                     while let Some(m) = all.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
                         let back = if m.secs >= 86_400 { 3 * 86_400 } else { (m.secs * 6).min(86_400) };
-                        let list = c.rounds_ending(m.series_id, &m.slug_prefix(), now - 1200 - back, now - 1200).unwrap();
+                        let list = c.rounds_ending(m.series_id, &m.slug_prefix(), now - 1200 - back, now - 1200, &Budget::patient()).unwrap();
                         let rounds: Vec<_> = list.rounds.iter().filter(|r| r.pay.is_some()).take(4).collect();
-                        let t = c.fills_of_conditions(&rounds.iter().map(|r| r.condition_id.as_str()).collect::<Vec<_>>()).unwrap();
+                        let t = c.fills_of_conditions(&rounds.iter().map(|r| r.condition_id.as_str()).collect::<Vec<_>>(), &Budget::patient()).unwrap();
                         for r in rounds {
                             let these: Vec<&Fill> = t.fills.iter().filter(|f| f.condition_id == r.condition_id).collect();
                             let a = crate::audit::check(&these, r.volume, t.lost_in(&r.condition_id));

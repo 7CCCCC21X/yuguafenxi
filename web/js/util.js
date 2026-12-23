@@ -190,21 +190,39 @@
   // 请求是被我们自己取消的(换页了): 不算出错, 不用提示
   PB.aborted = function (e) { return !!e && e.name === 'AbortError'; };
 
-  // 取数据。opts.signal: 换页时取消还没回来的请求(app.js 每画一页给一个)
+  // 出错时说人话; status: HTTP 状态码, 0 = 没连上 / 等太久
+  function apiError(msg, status) { var e = new Error(msg); e.status = status; return e; }
+  // 是"填的东西不对"(找不到这个地址、日期不对 ……), 不是服务器忙、网络断: 这种再试也一样
+  PB.badAsk = function (e) { return !!e && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429; };
+
+  // 取数据。opts.signal: 换页时取消还没回来的请求(app.js 每画一页给一个); opts.wait: 最多等几秒(默认 60), 网络半通不通时不会一直转圈
   PB.api = function (path, opts) {
     opts = opts || {};
     var method = opts.method || 'GET';
     var init = { method: method, headers: {}, credentials: 'same-origin' };
     // 改东西的请求一律发 JSON(后台要求 Content-Type: application/json)
     if (opts.body !== undefined || method !== 'GET') { init.body = JSON.stringify(opts.body === undefined ? {} : opts.body); init.headers['Content-Type'] = 'application/json'; }
-    if (opts.signal) init.signal = opts.signal;
+    var wait = opts.wait || 60, late = false, timer = 0, giveUp = null;
+    if (typeof AbortController !== 'undefined') {
+      var ctl = new AbortController();
+      giveUp = function () { ctl.abort(); };
+      if (opts.signal) { if (opts.signal.aborted) giveUp(); else opts.signal.addEventListener('abort', giveUp); }
+      init.signal = ctl.signal;
+      timer = setTimeout(function () { late = true; giveUp(); }, wait * 1000);
+    }
+    function done() { clearTimeout(timer); if (opts.signal && giveUp) opts.signal.removeEventListener('abort', giveUp); }
     return fetch(path, init).then(function (r) {
-      if (r.status === 401) { window.location.href = '/login'; throw new Error('需要登录'); }
+      if (r.status === 401) { window.location.href = '/login'; throw apiError('需要登录', 401); }
       return r.json().catch(function (e) { if (PB.aborted(e)) throw e; return { error: '接口返回的不是 JSON (HTTP ' + r.status + ')' }; }).then(function (j) {
-        if (!r.ok || (j && j.error)) throw new Error((j && j.error) || ('HTTP ' + r.status));
+        if (!r.ok || (j && j.error)) throw apiError((j && j.error) || ('HTTP ' + r.status), r.status);
         collectKinds(j, 0);
         return j;
       });
+    }).then(function (j) { done(); return j; }, function (e) {
+      done();
+      if (late) throw apiError('等了 ' + wait + ' 秒没有回应', 0);
+      if (PB.aborted(e) || e.status != null) throw e;
+      throw apiError('连不上看板服务', 0);
     });
   };
   PB.qs = function (obj) {

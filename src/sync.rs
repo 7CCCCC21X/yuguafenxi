@@ -1,23 +1,24 @@
 //! 后台同步: 把新结束、已经结算的轮次的成交拉下来, 算好每个地址的盈亏存进缓存。
 //!
-//! 每一圈: 对要看的每一天(默认今天和昨天, 页面上看了别的日期就加上那一天)、每个市场,
-//! 先向 Gamma 列这一天的轮次(拿结算结果、费率), 再把已经结算还没拉过的轮次分批拉成交。
-//! 常用的市场、今天的轮次排在前面; 一圈最多处理一定数量的批次, 好让新收盘的轮次不用等补拉完。
+//! 先干什么、后干什么、谁来干在 `sync/plan.rs`: 一个线程看着缓存安排, 几个线程领着干。跟着的是今天和昨天, 加上页面上在看的日子。
+//! 这个文件里是每一件活具体怎么干(拉一批成交、核对、存下来), 还有给页面看的状态和提示。
 //!
 //! 另外两个后台线程: 查钱包类型(kinds_forever)、维护缓存(maintain_forever: 清理老数据、按天汇总、写回 WAL)。
 //! 磁盘剩得不多时不补以前的日子, 快写满时停止同步(见 disk.rs)。
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+mod plan;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::api::{Client, Fill};
+use crate::api::{Budget, Client, Fill};
 use crate::audit::Audit;
 use crate::chain::Rpc;
 use crate::clock::Clock;
@@ -25,6 +26,8 @@ use crate::disk::{Disk, Room};
 use crate::markets::Market;
 use crate::pnl::{aggregate, RoundInfo};
 use crate::store::{RoundRow, RoundSave, Store, TzRule, REFETCH_AFTER};
+
+use plan::{Batch, Fail, ListFail, Queue, Retry, Work};
 
 /// 单轮页现拉的成交(还没统计的轮次): (condition, 拉的时间, 拉的时候结算了没有, 成交)
 type LiveFills = (String, i64, bool, Arc<Vec<Fill>>);
@@ -39,49 +42,36 @@ const GRACE_SECS: i64 = 20;
 const HOLD_SECS: i64 = 900;
 /// 刚收盘就一笔成交都没有: 可能是真没人交易, 也可能是接口还没收进去, 等到收盘这么久再认
 const EMPTY_WAIT: i64 = 120;
-/// 一圈最多重查几轮没对上的
-const RECHECK_PER_CYCLE: usize = 20;
+/// 一次最多重查几轮没对上的
+const RECHECK_AT_ONCE: usize = 20;
 /// 老缓存升级后核对以前的成交: 一次查几轮
 const AUDIT_BATCH: usize = 200;
-/// 收盘这么久还没结算的轮次不再等, 这一天算完
+/// 收盘这么久还没结算的轮次不再一直问(页面上看那一天时, 隔几小时会再列一次)
 const GIVE_UP_SECS: i64 = 3 * 86_400;
-/// 一圈最多处理几批
-const BATCHES_PER_CYCLE: usize = 40;
 /// 后台一次最多查几个地址的钱包类型
 const KIND_SCAN: usize = 500;
-/// 页面上看过的别的日期, 多久没人看就不再跟着
-const EXTRA_TTL: i64 = 1800;
+/// 页面上看过的日期, 多久没人看就不再跟着; 最多记几个(市场, 日期)
+const VIEW_TTL: i64 = 1800;
+const VIEW_MAX: usize = 400;
+/// 接口一直不通多久、缓存一直写不进去多久、后台多久没有动静, 要在页面上提示
+const DOWN_SECS: i64 = 180;
+const SAVE_DOWN_SECS: i64 = 60;
+const STUCK_SECS: i64 = 300;
+/// 同一个原因的错, 一分钟最多写几条日志
+const ERROR_LINES: usize = 3;
 /// 连接池里最多留几个连接
 const POOL_MAX: usize = 8;
-/// 每圈最多向 Gamma 列举几个历史天(保证今天 5 分钟实时轮次不被历史 30 天补拉饿死)
-const HIST_LISTS_PER_CYCLE: usize = 20;
 /// 老缓存升级后补算盘前成交额: 一个事务补几轮(一轮几千条逐笔成交, 一批零点几秒)
 pub const PRE_BATCH: usize = 300;
-
-/// 只看刚收盘还没结算的轮次时, 列表按收盘时间取哪一段: 最早那轮的收盘时间到现在, 前后各留 2 小时
-/// (和整天的列表一样的余量: Gamma 按事件的 endDate 筛, 我们存的收盘时间可能和它差一点), 不超出整天的范围
-fn narrow_window(full: (i64, i64), min_open_end: i64, now: i64) -> (i64, i64) {
-    (full.0.max(min_open_end - 7201), full.1.min(now + 7200))
-}
-
-/// 有收盘了还没结算的轮次时, 隔多久再看一次。`newest` 是其中最晚收盘的那轮的收盘时间:
-/// 刚收盘的一般半分钟到两分钟就结算了, 10 秒看一次; 等了很久的(有争议、新开的股指系列有时要大半天)慢慢放宽;
-/// 这一天最后一轮收盘 6 小时以后十分钟一次
-fn settle_wait(now: i64, last_end: i64, newest: i64) -> i64 {
-    if now > last_end + 6 * 3600 {
-        600
-    } else if now - newest < 300 {
-        10
-    } else if now - newest < 1800 {
-        60
-    } else {
-        300
-    }
-}
 
 /// 锁坏了(拿着锁的线程 panic 了)也接着用: 里面的数据都是能重算的缓存
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 出错信息去掉后面括号里的请求地址(页面上显示用; 日志里是全的)
+pub fn short_error(msg: &str) -> &str {
+    msg.split(" (http").next().unwrap_or(msg).trim()
 }
 
 /// panic 的内容(记日志用)
@@ -102,20 +92,49 @@ pub struct Notice {
 /// 看磁盘还剩多少的函数(测试时换成假的)
 type SpaceFn = Box<dyn Fn(&std::path::Path) -> Option<(u64, u64)> + Send + Sync>;
 
+/// 后台正在做的一件事(页面顶上"同步中 · ……")
+#[derive(Debug, Clone, Serialize)]
+pub struct Task {
+    #[serde(skip)]
+    id: u64,
+    pub text: String,
+    /// 是哪些市场、哪几天的(页面据此说清"同步的是不是当前页")
+    pub markets: Vec<String>,
+    pub d1: String,
+    pub d2: String,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct EngineStatus {
+    /// 有活在干、在排着(按名字问结算了没有的不算)
     pub busy: bool,
+    pub tasks: Vec<Task>,
+    /// 正在做的第一件事(老字段)
     pub task: String,
-    /// 正在同步的市场、日期(页面据此说清"同步的是不是当前页")
     pub task_market: String,
     pub task_day: String,
     pub last_error: Option<String>,
     pub last_error_at: i64,
+    /// 最近一次安排同步的时间
     pub last_cycle_at: i64,
+    /// 列轮次、拉成交的接口最近一次成功的时间
+    pub lists_ok_at: i64,
+    pub trades_ok_at: i64,
     pub requests: u64,
     pub days: Vec<String>,
     pub notices: Vec<Notice>,
     pub disk: Option<Disk>,
+}
+
+/// 命令行同步完的情况
+#[derive(Debug, Default)]
+pub struct Synced {
+    /// 拉了几轮的成交
+    pub rounds: usize,
+    /// 没同步成的, 一条一句
+    pub failed: Vec<String>,
+    /// 刚收盘、成交还没对上的几轮(先不算数)
+    pub held: usize,
 }
 
 /// 从连接池借的连接, 用完自动还回去
@@ -162,6 +181,8 @@ pub struct Engine {
     pub keep_days: u32,
     /// 只看缓存
     pub offline: bool,
+    /// 命令行: 接口不通时多试几次(后台同步试几次不行先干别的, 过会儿再来)
+    pub patient: bool,
     /// 缓存的时区和现在的不一样时怎么办(看板启动时改缓存; 命令行默认报错)
     pub tz_rule: TzRule,
     /// 别的程序把缓存改成了另一个时区(记着是哪个): 停止同步, 页面上提示
@@ -169,9 +190,19 @@ pub struct Engine {
     /// 磁盘还剩多少(同步前、维护时各看一次)
     disk: Mutex<Option<Disk>>,
     space: SpaceFn,
-    /// 页面上要看的别的日期 → 最后一次有人看的时间
-    extra_days: Mutex<BTreeMap<String, i64>>,
-    status: Mutex<EngineStatus>,
+    /// 页面上在看的(市场, 日期) → 最后一次有人看的时间; 市场是空的 = "全部市场"页
+    views: Mutex<BTreeMap<(&'static str, String), i64>>,
+    /// 正在做的事、下一件的编号
+    tasks: Mutex<Vec<Task>>,
+    task_seq: AtomicU64,
+    /// 最近一次出错(时间, 说明)
+    last_error: Mutex<Option<(i64, String)>>,
+    /// 出错的原因 → (这一分钟从什么时候算起, 出了几次): 同样的错不一直写日志
+    error_log: Mutex<HashMap<String, (i64, usize)>>,
+    /// 缓存从什么时候起一直写不进去(0 = 写得进去)、为什么
+    save_health: Mutex<(i64, String)>,
+    /// 最近一次安排同步的时间(0 = 后台没在跑)
+    planned_at: AtomicI64,
     workers: usize,
     stop: AtomicBool,
     wake: (Mutex<bool>, std::sync::Condvar),
@@ -183,21 +214,20 @@ pub struct Engine {
     kinds: RwLock<Option<Arc<HashMap<String, String>>>>,
     /// 页面上现查没查出来的地址 → 时间(10 分钟内不再现查)
     kind_misses: Mutex<HashMap<String, i64>>,
-    /// 拉成交失败、拉到了但没对上的轮次 → (几次了, 下次什么时候再试)
-    round_fails: Mutex<HashMap<String, (u32, i64)>>,
-    /// (市场, 日期) → 上次只看刚收盘那一段轮次的时间(整天的列表照旧按 `days.listed_at`)
-    narrow_at: Mutex<HashMap<(&'static str, String), i64>>,
+    /// 排好的活(见 plan.rs)
+    queue: Queue,
+    /// 拉成交失败、拉到了但没对上的轮次, 没列成的(市场, 日期): 什么时候再试
+    round_fails: Mutex<HashMap<String, Retry>>,
+    list_fails: Mutex<HashMap<(&'static str, String), ListFail>>,
+    /// 按名字问过的轮次(结算了没有、成交额) → 上次问的时间
+    asked_at: Mutex<HashMap<String, i64>>,
+    /// 页面上在看的以前的日子, 现在没活可干的 → 什么时候再看
+    quiet: Mutex<HashMap<(&'static str, String), i64>>,
+    /// 说过"轮次比平常少"的(市场 日期), 不重复写日志
+    said: Mutex<HashSet<String>>,
     pool: Mutex<Vec<Store>>,
     /// 建表、升级做过了没有
     ready: AtomicBool,
-}
-
-struct Batch {
-    market: &'static Market,
-    today: bool,
-    /// 补抓(已经统计过, 收盘一阵子后再拉一次核对; 没对上的过一阵再查一遍)
-    refetch: bool,
-    rounds: Vec<RoundRow>,
 }
 
 /// 拉一批的结果
@@ -221,12 +251,18 @@ impl Engine {
             backfill: backfill.max(1),
             keep_days: 0,
             offline: false,
+            patient: false,
             tz_rule: TzRule::Rewrite,
             other_tz: Mutex::new(None),
             disk: Mutex::new(None),
             space: Box::new(crate::disk::space),
-            extra_days: Mutex::new(BTreeMap::new()),
-            status: Mutex::new(EngineStatus::default()),
+            views: Mutex::default(),
+            tasks: Mutex::default(),
+            task_seq: AtomicU64::new(1),
+            last_error: Mutex::default(),
+            error_log: Mutex::default(),
+            save_health: Mutex::default(),
+            planned_at: AtomicI64::new(0),
             workers: workers.clamp(1, 16),
             stop: AtomicBool::new(false),
             wake: (Mutex::new(false), std::sync::Condvar::new()),
@@ -235,8 +271,12 @@ impl Engine {
             rpc: None,
             kinds: RwLock::new(None),
             kind_misses: Mutex::new(HashMap::new()),
-            round_fails: Mutex::new(HashMap::new()),
-            narrow_at: Mutex::new(HashMap::new()),
+            queue: Queue::default(),
+            round_fails: Mutex::default(),
+            list_fails: Mutex::default(),
+            asked_at: Mutex::default(),
+            quiet: Mutex::default(),
+            said: Mutex::default(),
             pool: Mutex::new(Vec::new()),
             ready: AtomicBool::new(false),
         }
@@ -261,12 +301,37 @@ impl Engine {
     }
 
     pub fn status(&self) -> EngineStatus {
-        let mut s = lock(&self.status).clone();
-        s.requests = self.client.requests.load(Ordering::Relaxed);
-        s.days = self.days();
-        s.notices = self.notices();
-        s.disk = *lock(&self.disk);
-        s
+        let tasks = lock(&self.tasks).clone();
+        let first = tasks.first().cloned();
+        let (lists, trades) = self.client.health();
+        let err = lock(&self.last_error).clone();
+        EngineStatus {
+            busy: self.queue.busy(),
+            task: first.as_ref().map(|t| t.text.clone()).unwrap_or_default(),
+            task_market: first.as_ref().and_then(|t| t.markets.first().cloned()).unwrap_or_default(),
+            task_day: first.map(|t| t.d2).unwrap_or_default(),
+            tasks,
+            last_error_at: err.as_ref().map_or(0, |e| e.0),
+            last_error: err.map(|e| e.1),
+            last_cycle_at: self.planned_at.load(Ordering::Relaxed),
+            lists_ok_at: lists.ok_at,
+            trades_ok_at: trades.ok_at,
+            requests: self.client.requests.load(Ordering::Relaxed),
+            days: self.days(),
+            notices: self.notices(),
+            disk: *lock(&self.disk),
+        }
+    }
+
+    /// 看板管的市场里叫这个名字的
+    pub fn market(&self, key: &str) -> Option<&'static Market> {
+        self.markets.iter().copied().find(|m| m.key == key)
+    }
+
+    /// 这个市场在 [d1, d2] 里有哪天一直列不出轮次: (从什么时候起, 为什么)
+    pub fn list_trouble(&self, market: &str, d1: &str, d2: &str) -> Option<(i64, String)> {
+        let f = lock(&self.list_fails);
+        f.iter().filter(|((m, d), x)| *m == market && x.n >= 2 && (d1..=d2).contains(&d.as_str())).map(|(_, x)| (x.since, x.err.clone())).min()
     }
 
     /// 现在要在页面上提示的事
@@ -295,12 +360,47 @@ impl Engine {
                 out.push(Notice { key: key.into(), level, text: format!("{}: {what}{tip}", d.describe()) });
             }
         }
+        if !self.offline {
+            out.extend(self.stalled(Clock::now()));
+        }
         out.extend(self.client.retiring().iter().map(|r| Notice {
             key: format!("retiring {}", r.path),
             level: "warn",
             text: format!("{r}。停用以后看板会停更, 请留意更新程序。"),
         }));
         out
+    }
+
+    /// 数据停更了没有: 接口一直不通、缓存写不进去、后台没有动静
+    fn stalled(&self, now: i64) -> Vec<Notice> {
+        let bad = |key: &str, text: String| Notice { key: key.into(), level: "bad", text };
+        let mut out = Vec::new();
+        let (lists, trades) = self.client.health();
+        for (h, key, what, so) in [
+            (&lists, "list-down", "列轮次、查结算的接口", "新收盘的轮次进不来"),
+            (&trades, "trades-down", "成交接口", "新结算的轮次统计不了"),
+        ] {
+            if h.down(now, DOWN_SECS) {
+                let at = self.clock.short(h.bad_since);
+                out.push(bad(key, format!("从 {at} 起 Polymarket 的{what}一直没拿到数据, {so}, 页面上的数停在那前后。后台会一直重试, 通了自动补上。最近一次出错: {}", short_error(&h.err))));
+            }
+        }
+        let (since, err) = lock(&self.save_health).clone();
+        if since > 0 && now - since >= SAVE_DOWN_SECS {
+            out.push(bad("save-down", format!("从 {} 起新数据一直存不进缓存, 页面上的数停在那前后。后台会一直重试。最近一次出错: {err}", self.clock.short(since))));
+        }
+        let at = self.planned_at.load(Ordering::Relaxed);
+        if at > 0 && now - at >= STUCK_SECS && !self.stop.load(Ordering::Acquire) {
+            let why = lock(&self.last_error).as_ref().filter(|e| e.0 >= at).map(|e| format!("最近一次出错: {}。", e.1)).unwrap_or_default();
+            out.push(bad("sync-stuck", format!("后台同步从 {} 起没有动静, 页面上的数可能停在那前后。{why}一直这样的话请重启看板。", self.clock.short(at))));
+        }
+        out
+    }
+
+    /// 测试用: 装作停更了(缓存被别的时区的程序改过)
+    #[cfg(test)]
+    pub fn fake_stall(&self, on: bool) {
+        *lock(&self.other_tz) = on.then(|| "UTC".to_string());
     }
 
     /// 看一眼磁盘还剩多少, 记下来给页面用; 看不到的系统按够用算
@@ -337,53 +437,157 @@ impl Engine {
         Ok(seen.is_none())
     }
 
-    fn set_task(&self, task: &str, market: &str, day: &str) {
-        let mut s = lock(&self.status);
-        s.task = task.to_string();
-        s.task_market = market.to_string();
-        s.task_day = day.to_string();
+    /// 开始干一件活: 记下来给页面看, 返回编号(按名字问的一直都有, 不显示)
+    fn start_task(&self, w: &Work, text: &str) -> u64 {
+        let (markets, days): (BTreeSet<&str>, BTreeSet<&str>) = match w {
+            Work::Ask(_) => return 0,
+            Work::List { market, days } => ([market.key].into(), days.iter().map(String::as_str).collect()),
+            Work::Fetch(b) => b.rounds.iter().map(|r| (r.market.as_str(), r.day.as_str())).unzip(),
+        };
+        let id = self.task_seq.fetch_add(1, Ordering::Relaxed);
+        lock(&self.tasks).push(Task {
+            id,
+            text: text.to_string(),
+            markets: markets.iter().map(|m| m.to_string()).collect(),
+            d1: days.first().map(|d| d.to_string()).unwrap_or_default(),
+            d2: days.last().map(|d| d.to_string()).unwrap_or_default(),
+        });
+        id
     }
 
-    fn set_error(&self, err: &str) {
-        eprintln!("[同步] {err}");
-        let mut s = lock(&self.status);
-        s.last_error = Some(err.to_string());
-        s.last_error_at = Clock::now();
+    fn end_task(&self, id: u64) {
+        lock(&self.tasks).retain(|t| t.id != id);
+    }
+
+    /// 出错了: 页面上显示最近一次, 写日志。同一个原因一分钟最多写 `ERROR_LINES` 条(接口不通时每个市场都会报一遍), 多出来的只记个数
+    fn set_error(&self, what: &str, why: &str) {
+        let now = Clock::now();
+        let brief = short_error(why);
+        *lock(&self.last_error) = Some((now, format!("{what}: {brief}")));
+        let more = {
+            let mut seen = lock(&self.error_log);
+            if seen.len() > 1000 {
+                seen.retain(|_, (at, _)| now - *at < 600);
+            }
+            let (at, n) = seen.entry(brief.to_string()).or_insert((now, 0));
+            let more = if now - *at >= 60 {
+                let more = n.saturating_sub(ERROR_LINES);
+                (*at, *n) = (now, 0);
+                more
+            } else {
+                0
+            };
+            *n += 1;
+            if *n > ERROR_LINES {
+                return;
+            }
+            more
+        };
+        let tail = if more > 0 { format!("; 同样的错之前还有 {more} 次没写出来") } else { String::new() };
+        crate::log_ts("同步", &format!("{what}: {why}{tail}"));
+    }
+
+    /// 写缓存成没成都记下来(一直写不进去要在页面上提示), 错误写成文字
+    fn saved<T>(&self, r: rusqlite::Result<T>) -> Result<T, String> {
+        let mut h = lock(&self.save_health);
+        match r {
+            Ok(v) => {
+                *h = (0, String::new());
+                Ok(v)
+            }
+            Err(e) => {
+                if h.0 == 0 {
+                    h.0 = Clock::now();
+                }
+                h.1 = e.to_string();
+                Err(format!("写缓存出错: {e}"))
+            }
+        }
+    }
+
+    /// 后台、命令行的请求试几次、等多久
+    fn budget(&self) -> Budget {
+        if self.patient {
+            Budget::patient()
+        } else {
+            Budget::sync()
+        }
+    }
+
+    /// 往回看 n 天的, 不超过缓存要留的天数(再早的拉了也会被清理掉)
+    fn kept(&self, n: u32) -> u32 {
+        if self.keep_days > 0 {
+            n.min(self.keep_days)
+        } else {
+            n
+        }
     }
 
     /// 要跟着的日期: 今天往前 backfill 天, 加上页面上最近半小时看过的(新的在前)
     pub fn days(&self) -> Vec<String> {
         let today = self.clock.today();
-        let first = Clock::first_day(&today, self.backfill).unwrap_or_else(|| today.clone());
-        let mut set: std::collections::BTreeSet<String> = Clock::days_between(&first, &today).into_iter().collect();
+        let first = Clock::first_day(&today, self.kept(self.backfill)).unwrap_or_else(|| today.clone());
+        let mut set: BTreeSet<String> = Clock::days_between(&first, &today).into_iter().collect();
         let now = Clock::now();
-        set.extend(lock(&self.extra_days).iter().filter(|(_, at)| now - **at < EXTRA_TTL).map(|(d, _)| d.clone()));
+        set.extend(lock(&self.views).iter().filter(|(_, at)| now - **at < VIEW_TTL).map(|((_, d), _)| d.clone()));
         set.into_iter().rev().collect()
     }
 
-    /// 页面要看 [d1, d2]: 没在跟着的日期加上(半小时没人看就不跟了; 只自动补拉最近 90 天), 叫醒后台
-    pub fn want(&self, d1: &str, d2: &str) {
+    /// 页面要看 `market`(None = 全部市场)的 [d1, d2]: 记下来, 后台把没统计的补上(半小时没人看就不补了; 只自动补最近 90 天、缓存要留的那几天)
+    pub fn want(&self, market: Option<&'static Market>, d1: &str, d2: &str) {
         let today = self.clock.today();
-        let floor = Clock::first_day(&today, 90).unwrap_or_else(|| today.clone());
+        let floor = Clock::first_day(&today, self.kept(90)).unwrap_or_else(|| today.clone());
         let now = Clock::now();
+        let key = market.map_or("", |m| m.key);
         let mut added = false;
         {
-            let mut extra = lock(&self.extra_days);
-            extra.retain(|_, at| now - *at < EXTRA_TTL);
+            let mut v = lock(&self.views);
+            v.retain(|_, at| now - *at < VIEW_TTL);
             for d in Clock::days_between(d1, d2) {
-                if d.as_str() >= floor.as_str() && d.as_str() <= today.as_str() && extra.insert(d, now).is_none() {
+                if (floor.as_str()..=today.as_str()).contains(&d.as_str()) && v.insert((key, d), now).is_none() {
                     added = true;
                 }
             }
             // 别越攒越多: 先丢最久没人看的
-            while extra.len() > 60 {
-                let oldest = extra.iter().min_by_key(|(_, at)| **at).map(|(d, _)| d.clone()).unwrap();
-                extra.remove(&oldest);
+            if v.len() > VIEW_MAX {
+                let mut at: Vec<i64> = v.values().copied().collect();
+                at.sort_unstable();
+                let keep = at[at.len() - VIEW_MAX];
+                v.retain(|_, t| *t >= keep);
             }
         }
         if added {
             self.poke();
         }
+    }
+
+    /// 页面上在看的(市场, 日期): 专门在看的市场在前, 再是"全部市场"页的; 都是新的日子在前
+    fn viewed(&self, now: i64) -> Vec<(&'static Market, String)> {
+        let v = lock(&self.views);
+        let mut one: Vec<(&'static Market, String)> = Vec::new();
+        let mut all: Vec<&String> = Vec::new();
+        for ((key, day), _) in v.iter().filter(|(_, at)| now - **at < VIEW_TTL) {
+            if key.is_empty() {
+                all.push(day);
+            } else {
+                one.extend(self.market(key).map(|m| (m, day.clone())));
+            }
+        }
+        one.sort_by(|a, b| b.1.cmp(&a.1));
+        for d in all.iter().rev() {
+            one.extend(self.markets.iter().map(|m| (*m, d.to_string())));
+        }
+        one
+    }
+
+    fn is_viewed(&self, m: &Market, day: &str, now: i64) -> bool {
+        let v = lock(&self.views);
+        [m.key, ""].iter().any(|k| v.get(&(*k, day.to_string())).is_some_and(|at| now - at < VIEW_TTL))
+    }
+
+    /// 页面上专门在看的市场(不含"全部市场"页)
+    fn markets_in_view(&self, now: i64) -> HashSet<&'static str> {
+        lock(&self.views).iter().filter(|((k, _), at)| !k.is_empty() && now - **at < VIEW_TTL).map(|((k, _), _)| *k).collect()
     }
 
     pub fn poke(&self) {
@@ -392,8 +596,11 @@ impl Engine {
         cv.notify_all();
     }
 
+    /// 收工: 在等重试的请求马上醒, 干着的活干完手上这一步就停
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
+        self.client.shutdown();
+        self.queue.close();
         self.poke();
         let (lk, cv) = &self.stop_wake;
         *lock(lk) = true;
@@ -404,10 +611,6 @@ impl Engine {
         if let Ok(st) = self.open_store() {
             let _ = st.checkpoint();
         }
-    }
-
-    pub fn pending_fail_count(&self) -> usize {
-        lock(&self.round_fails).len()
     }
 
     fn sleep(&self, secs: u64) {
@@ -431,48 +634,6 @@ impl Engine {
         !self.stop.load(Ordering::Acquire) && !*stopped
     }
 
-    /// 后台一直跑
-    pub fn run_forever(self: Arc<Self>) {
-        let kinds_handle = self.rpc.as_ref().map(|_| {
-            let me = self.clone();
-            std::thread::spawn(move || me.kinds_forever())
-        });
-        loop {
-            if self.stop.load(Ordering::Acquire) {
-                break;
-            }
-            // 出了意外(panic)也不能让后台同步就此停掉
-            let worked = match catch_unwind(AssertUnwindSafe(|| self.cycle(None))) {
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => {
-                    self.set_error(&e);
-                    0
-                }
-                Err(p) => {
-                    self.set_error(&format!("同步出了意外(已恢复, 稍后接着同步): {}", panic_text(&*p)));
-                    self.sleep(5);
-                    0
-                }
-            };
-            {
-                let mut s = lock(&self.status);
-                s.busy = false;
-                s.task.clear();
-                s.last_cycle_at = Clock::now();
-            }
-            if self.stop.load(Ordering::Acquire) {
-                break;
-            }
-            // 有活就马上接着干, 没活隔几秒看一次(新的一轮收盘后半分钟内能看到结果)
-            if worked == 0 {
-                self.sleep(8);
-            }
-        }
-        if let Some(h) = kinds_handle {
-            let _ = h.join();
-        }
-    }
-
     /// 维护缓存(单独一个线程; 只看缓存时也跑): 清理老数据、统计完的日子按天汇总、老缓存升级后补算盘前成交额、空闲时把 WAL 写回主库。
     /// 每一步单独算: 一步出错不耽误后面的。清理排在最前面, 磁盘快满时靠它腾地方
     pub fn maintain_forever(self: Arc<Self>) {
@@ -492,7 +653,8 @@ impl Engine {
                 room = self.check_disk(st);
                 Ok(())
             });
-            if hourly && self.keep_days > 0 {
+            // 只看缓存时不删: 删了也没法再拉回来
+            if hourly && self.keep_days > 0 && !self.offline {
                 ok &= self.upkeep("清理老数据", |st| self.prune(st));
             }
             let mut more = false;
@@ -524,7 +686,7 @@ impl Engine {
                     Ok(())
                 });
             }
-            let idle = !lock(&self.status).busy;
+            let idle = !self.queue.busy();
             if now - last_ckpt >= if idle { 60 } else { 120 } {
                 last_ckpt = now;
                 // 有人在读时写不回来很平常, 下次再说
@@ -559,13 +721,14 @@ impl Engine {
         false
     }
 
-    /// 只留最近 keep_days 天(页面正在看的不删)
+    /// 只留最近 keep_days 天(页面正在看的、还有轮次没收盘的不删)
     fn prune(&self, st: &Store) -> Result<(), String> {
         if !self.same_tz(st)? {
             return Ok(());
         }
         let Some(first) = Clock::first_day(&self.clock.today(), self.keep_days) else { return Ok(()) };
-        let n = st.prune_before(&first, &self.days(), &|| self.stop.load(Ordering::Acquire)).map_err(|e| e.to_string())?;
+        let Some((opened, _)) = self.clock.bounds(&first) else { return Ok(()) };
+        let n = st.prune_before(&first, opened, &self.days(), &|| self.stop.load(Ordering::Acquire)).map_err(|e| e.to_string())?;
         if n > 0 {
             crate::log_ts("缓存", &format!("删掉了 {first} 以前的 {n} 天(只留 {} 天)", self.keep_days));
             self.version.fetch_add(1, Ordering::Relaxed);
@@ -644,13 +807,13 @@ impl Engine {
                 }
                 Ok(Err(e)) => {
                     fails += 1;
-                    eprintln!("[钱包类型] {e}");
+                    crate::log_ts("钱包类型", &e);
                     (30 * fails as u64).min(600)
                 }
                 Err(p) => {
                     fails += 1;
                     queue.clear();
-                    eprintln!("[钱包类型] 出了意外(已恢复): {}", panic_text(&*p));
+                    crate::log_ts("钱包类型", &format!("出了意外(已恢复): {}", panic_text(&*p)));
                     (30 * fails as u64).min(600)
                 }
             };
@@ -680,7 +843,7 @@ impl Engine {
         if let Some(e) = err {
             // 节点出错: 查出来的先存下, 没查的放回去, 歇一会儿再来
             self.remember_kinds(&store, &found)?;
-            let done: std::collections::HashSet<&str> = found.iter().map(|(w, _)| w.as_str()).collect();
+            let done: HashSet<&str> = found.iter().map(|(w, _)| w.as_str()).collect();
             for w in chunk.iter().rev().filter(|w| !done.contains(w.as_str())) {
                 queue.push_front(w.clone());
             }
@@ -694,7 +857,7 @@ impl Engine {
             return Err(format!("RPC 一个地址也没查出来({n} 个)"));
         }
         // 答了但这几个地址没结果: 记成 error, 一小时后再查(不然它们一直排在最前面挡着别的)
-        let done: std::collections::HashSet<&str> = found.iter().map(|(w, _)| w.as_str()).collect();
+        let done: HashSet<&str> = found.iter().map(|(w, _)| w.as_str()).collect();
         let mut all = found.clone();
         all.extend(chunk.iter().filter(|w| !done.contains(w.as_str())).map(|w| (w.clone(), "error")));
         self.remember_kinds(&store, &all)
@@ -710,7 +873,7 @@ impl Engine {
             if miss.len() >= 5000 {
                 miss.retain(|_, at| now - *at < 600);
             }
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
             let mut out = Vec::new();
             for w in wallets {
                 if !crate::web::is_address(w) {
@@ -734,10 +897,10 @@ impl Engine {
         drop(known);
         let (found, err) = rpc.kinds(&todo, true);
         if let Some(e) = err {
-            eprintln!("[钱包类型] 现查失败: {e}");
+            crate::log_ts("钱包类型", &format!("现查失败: {e}"));
         }
         {
-            let got: std::collections::HashSet<&str> = found.iter().map(|(w, _)| w.as_str()).collect();
+            let got: HashSet<&str> = found.iter().map(|(w, _)| w.as_str()).collect();
             let mut miss = lock(&self.kind_misses);
             if miss.len() >= 5000 {
                 miss.retain(|_, at| now - *at < 600);
@@ -754,264 +917,44 @@ impl Engine {
             return self.wallet_kinds();
         }
         if let Err(e) = self.open_store().and_then(|st| self.remember_kinds(&st, &found)) {
-            eprintln!("[钱包类型] {e}");
+            crate::log_ts("钱包类型", &e);
         }
         self.wallet_kinds()
     }
 
-    /// 只同步某些天、某些市场, 做完为止(命令行用); 返回拉了多少轮
-    pub fn sync_until_done(&self, days: &[String], progress: bool) -> Result<usize, String> {
-        let mut total = 0;
-        loop {
-            let n = self.cycle(Some(days))?;
-            total += n;
-            if progress && n > 0 {
-                eprintln!("  已拉 {total} 轮 ……");
+    /// 只同步某些天、某些市场, 做完为止(命令行用)
+    pub fn sync_until_done(&self, days: &[String], progress: bool) -> Result<Synced, String> {
+        let said = Mutex::new(Instant::now());
+        let rounds = self.drain(Some(days), &|n| {
+            let mut at = lock(&said);
+            if progress && at.elapsed() >= Duration::from_secs(1) {
+                *at = Instant::now();
+                eprintln!("  已拉 {n} 轮 ……");
             }
-            if n == 0 {
-                return Ok(total);
-            }
+        })?;
+        let mut out = Synced { rounds, ..Synced::default() };
+        let mut lists: BTreeMap<&str, (usize, String)> = BTreeMap::new();
+        for ((m, _), f) in lock(&self.list_fails).iter() {
+            let x = lists.entry(m).or_insert((0, f.err.clone()));
+            x.0 += 1;
         }
-    }
-
-    /// 失败过的轮次: 退避时间还没到就先不拉
-    fn may_try(&self, slug: &str, now: i64) -> bool {
-        lock(&self.round_fails).get(slug).map(|(_, next)| now >= *next).unwrap_or(true)
-    }
-
-    fn failed_before(&self, slug: &str) -> bool {
-        lock(&self.round_fails).contains_key(slug)
-    }
-
-    /// 没拉成、没对上的轮次过会儿再试: 1 分钟、2 分钟、4 分钟 …… 最多 1 小时
-    fn try_later<'a>(&self, slugs: impl Iterator<Item = &'a str>) {
-        let now = Clock::now();
-        let mut f = lock(&self.round_fails);
-        if f.len() >= 2000 {
-            f.retain(|_, (_, next)| *next >= now - 86_400);
+        for (m, (n, err)) in lists {
+            out.failed.push(format!("{} 有 {n} 天的轮次没列出来: {err}", self.market(m).map_or(m, |m| m.label)));
         }
-        for s in slugs {
-            let e = f.entry(s.to_string()).or_insert((0, 0));
-            e.0 += 1;
-            e.1 = now + (30i64 << e.0.min(7)).min(3600);
+        let f = lock(&self.round_fails);
+        out.held = f.values().filter(|r| r.held).count();
+        let lost = f.len() - out.held;
+        if lost > 0 {
+            let why = lock(&self.last_error).as_ref().map(|e| format!("(最近一次出错: {})", e.1)).unwrap_or_default();
+            out.failed.push(format!("{lost} 轮的成交没拉下来{why}"));
         }
-    }
-
-    /// 一圈; 返回这一圈拉了几轮
-    fn cycle(&self, only_days: Option<&[String]>) -> Result<usize, String> {
-        let store = self.open_store()?;
-        if !self.same_tz(&store)? {
-            return Ok(0);
-        }
-        let now = Clock::now();
-        let today = self.clock.today();
-        let room = self.check_disk(&store);
-        if room == Room::Full {
-            return match only_days {
-                Some(_) => Err(format!("没有同步, 磁盘快写满了: {}", lock(&self.disk).map(|d| d.describe()).unwrap_or_default())),
-                None => Ok(0),
-            };
-        }
-        let mut days = match only_days {
-            Some(d) => d.to_vec(),
-            None => self.days(),
-        };
-        if room == Room::Tight && only_days.is_none() {
-            // 以前的日子先不补, 地方留给今天、昨天
-            let yesterday = Clock::first_day(&today, 2).unwrap_or_else(|| today.clone());
-            days.retain(|d| *d >= yesterday);
-        }
-        let mut hist_lists = 0usize;
-        let mut batches: Vec<Batch> = Vec::new();
-        for day in &days {
-            let Some((ds, de)) = self.clock.bounds(day) else { continue };
-            if ds > now {
-                continue;
-            }
-            let is_today = *day == today;
-            for m in &self.markets {
-                if self.stop.load(Ordering::Acquire) {
-                    return Ok(0);
-                }
-                let st = store.day_status(m.key, day, now).map_err(|e| e.to_string())?;
-                // 这一天开盘的轮次最晚什么时候收盘: 按时间戳命名的是 de + 一轮; 按日期命名的(日涨跌长短不一)看列出来的轮次
-                let unresolved_ended = st.ended > st.resolved;
-                let last_end = m.last_end(de, st.max_end);
-                // 算完的日子跳过。老版本收盘 6 小时就不再等没结算的轮次, 这种 3 天以内的再等等
-                if st.complete && !(unresolved_ended && now <= last_end + GIVE_UP_SECS) {
-                    continue;
-                }
-                // 该列一下: 没列过 / 有已收盘还没结算的 / 这一天的轮次还没全收盘时隔一会儿列一次(新开的轮次)
-                let age = now - st.listed_at;
-                let wait = settle_wait(now, last_end, st.max_open_end);
-                // 整天的列表 5 分钟列一次: 加密货币提前一天就挂出来了, 列整天主要是补上新开的轮次和成交额这些;
-                // 等结算靠下面只看刚收盘那一段的。按日期命名的日涨跌一天一轮, 前一天就挂出来了, 十分钟列一次就够
-                let relist = if m.dated() { 600 } else { 300 };
-                let full_due = st.listed_at == 0 || (last_end > now && age >= relist);
-                // 这一天还没完、只是在等刚收盘的轮次结算: 只列它们前后那一段, 不用每 10 秒把整天都列一遍
-                // (5 分钟的市场整天要 4 页)。整天的列表照旧按上面的间隔, 漏不了新开的轮次; 这一天完了以后还是整天列
-                let narrow = !full_due && unresolved_ended && last_end > now && st.min_open_end > 0;
-                let last_try = if narrow { st.listed_at.max(lock(&self.narrow_at).get(&(m.key, day.clone())).copied().unwrap_or(0)) } else { st.listed_at };
-                let want_list = full_due || (unresolved_ended && now - last_try >= wait);
-                // 历史日子每一圈只列有限几次, 别饿着今天的实时轮次
-                let allow_list = is_today || only_days.is_some() || hist_lists < HIST_LISTS_PER_CYCLE;
-                let need = want_list && allow_list;
-                if need {
-                    if !is_today {
-                        hist_lists += 1;
-                    }
-                    lock(&self.status).busy = true;
-                    let (end_min, end_max) = if narrow {
-                        self.set_task(&format!("看 {} {} 刚收盘的轮次结算了没有", m.label, day), m.key, day);
-                        narrow_window(m.end_window(ds, de), st.min_open_end, now)
-                    } else {
-                        self.set_task(&format!("列出 {} {} 的轮次", m.label, day), m.key, day);
-                        m.end_window(ds, de)
-                    };
-                    match self.client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max) {
-                        Ok(list) if narrow => {
-                            let rounds: Vec<_> = list.rounds.into_iter().filter(|r| r.start_ts >= ds && r.start_ts < de).collect();
-                            store.upsert_rounds(m.key, &rounds, &self.clock).map_err(|e| e.to_string())?;
-                            let mut at = lock(&self.narrow_at);
-                            if at.len() > 4096 {
-                                at.retain(|_, t| *t > now - 86_400);
-                            }
-                            at.insert((m.key, day.clone()), now);
-                        }
-                        Ok(list) => {
-                            let rounds: Vec<_> = list.rounds.into_iter().filter(|r| r.start_ts >= ds && r.start_ts < de).collect();
-                            store.upsert_rounds(m.key, &rounds, &self.clock).map_err(|e| e.to_string())?;
-                            store.confirm_by_volume(&rounds, now).map_err(|e| e.to_string())?;
-                            let st2 = store.day_status(m.key, day, now).map_err(|e| e.to_string())?;
-                            let last_end = m.last_end(de, st2.max_end);
-                            let day_over = now > last_end + REFETCH_AFTER;
-                            // 一直没结算的轮次(极少见)最多等 3 天, 之后不再等没结算的部分(结算晚的照样统计进来, 不丢);
-                            // 但决不跳过缺成交 / 缺逐笔成交 / 待补抓的
-                            let give_up = now > last_end + GIVE_UP_SECS;
-                            let refetch_left = !store.refetch_due(m.key, day, now).map_err(|e| e.to_string())?.is_empty();
-                            let pending_left = !store.pending(m.key, day).map_err(|e| e.to_string())?.is_empty();
-                            let complete = day_over
-                                && st2.total > 0
-                                && list.broken == 0
-                                && !refetch_left
-                                && !pending_left
-                                && (st2.fetched == st2.total || (give_up && st2.fetched == st2.resolved));
-                            store.mark_listed(m.key, day, now, complete).map_err(|e| e.to_string())?;
-                        }
-                        Err(e) => {
-                            self.set_error(&format!("列 {} {} 的轮次失败: {e}", m.label, day));
-                            continue;
-                        }
-                    }
-                }
-                let all_pending = store.pending(m.key, day).map_err(|e| e.to_string())?;
-                let raw_refetch = store.refetch_due(m.key, day, now).map_err(|e| e.to_string())?;
-                let refetch_left = !raw_refetch.is_empty();
-                let refetch: Vec<RoundRow> = raw_refetch.into_iter().filter(|r| self.may_try(&r.slug, now)).collect();
-                if all_pending.is_empty() && !refetch_left && !want_list && now > last_end + REFETCH_AFTER {
-                    // 老缓存补完了逐笔成交且没有待补抓: 这一天完整了
-                    let s = store.day_status(m.key, day, now).map_err(|e| e.to_string())?;
-                    if s.total > 0 && s.fetched == s.total {
-                        store.mark_complete(m.key, day).map_err(|e| e.to_string())?;
-                    }
-                }
-                let pending: Vec<RoundRow> = all_pending.into_iter().filter(|r| r.end_ts + GRACE_SECS <= now && self.may_try(&r.slug, now)).collect();
-                for (list, refetch) in [(pending, false), (refetch, true)] {
-                    // 分批; 失败过的轮次单独一批(别连累同批的)
-                    let mut cur: Vec<RoundRow> = Vec::new();
-                    let mut vol = 0.0;
-                    for r in list {
-                        if self.failed_before(&r.slug) {
-                            batches.push(Batch { market: m, today: is_today, refetch, rounds: vec![r] });
-                            continue;
-                        }
-                        if !cur.is_empty() && (cur.len() >= BATCH_ROUNDS || vol + r.volume > BATCH_VOLUME) {
-                            batches.push(Batch { market: m, today: is_today, refetch, rounds: std::mem::take(&mut cur) });
-                            vol = 0.0;
-                        }
-                        vol += r.volume;
-                        cur.push(r);
-                    }
-                    if !cur.is_empty() {
-                        batches.push(Batch { market: m, today: is_today, refetch, rounds: cur });
-                    }
-                }
-            }
-        }
-        // 统计了、但成交没对上的: 过一阵再查一遍(不管哪一天)
-        for r in store.flawed_due(now, RECHECK_PER_CYCLE).map_err(|e| e.to_string())? {
-            let Some(market) = self.markets.iter().copied().find(|m| m.key == r.market) else { continue };
-            if self.may_try(&r.slug, now) && only_days.is_none_or(|d| d.contains(&r.day)) {
-                batches.push(Batch { market, today: r.day == today, refetch: true, rounds: vec![r] });
-            }
-        }
-        if batches.is_empty() {
-            return Ok(0);
-        }
-        // 今天的在前, 新统计在补抓前面, 然后按市场顺序, 同一个市场新的在前
-        let order: HashMap<&str, usize> = self.markets.iter().enumerate().map(|(i, m)| (m.key, i)).collect();
-        batches.sort_by_key(|b| {
-            (
-                !b.today,
-                b.refetch,
-                order.get(b.market.key).copied().unwrap_or(99),
-                std::cmp::Reverse(b.rounds.first().map(|r| r.start_ts).unwrap_or(0)),
-            )
-        });
-        batches.truncate(BATCHES_PER_CYCLE);
-        drop(store);
-        lock(&self.status).busy = true;
-        let queue = Mutex::new(VecDeque::from(batches));
-        let done = AtomicU64::new(0);
-        let total = lock(&queue).len();
-        std::thread::scope(|scope| {
-            for _ in 0..self.workers.min(total) {
-                scope.spawn(|| {
-                    let store = match self.open_store() {
-                        Ok(s) => s,
-                        Err(e) => {
-                            self.set_error(&e);
-                            return;
-                        }
-                    };
-                    loop {
-                        if self.stop.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let Some(batch) = lock(&queue).pop_front() else { return };
-                        let first = batch.rounds.first().map(|r| self.clock.short(r.start_ts)).unwrap_or_default();
-                        let bday = batch.rounds.first().map(|r| r.day.as_str()).unwrap_or("");
-                        let what = if batch.refetch { "补抓" } else { "拉" };
-                        self.set_task(&format!("{what} {} {} 起 {} 轮的成交", batch.market.label, first, batch.rounds.len()), batch.market.key, bday);
-                        let r = catch_unwind(AssertUnwindSafe(|| self.fetch_batch(&store, &batch))).unwrap_or_else(|p| Err(format!("出了意外: {}", panic_text(&*p))));
-                        match r {
-                            Ok(got) => {
-                                done.fetch_add(got.done as u64, Ordering::Relaxed);
-                                self.version.fetch_add(1, Ordering::Relaxed);
-                                {
-                                    let mut f = lock(&self.round_fails);
-                                    for r in batch.rounds.iter().filter(|r| !got.held.contains(&r.slug)) {
-                                        f.remove(&r.slug);
-                                    }
-                                }
-                                self.try_later(got.held.iter().map(String::as_str));
-                            }
-                            Err(e) => {
-                                self.set_error(&format!("{what} {} {} 的成交失败: {e}", batch.market.label, first));
-                                self.try_later(batch.rounds.iter().map(|r| r.slug.as_str()));
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        Ok(done.load(Ordering::Relaxed) as usize)
+        Ok(out)
     }
 
     /// 拉一批轮次的成交: 先核对(见 audit.rs), 对上了才算数。没对上的先不存, 过会儿再拉; 等了 HOLD_SECS 还没对上的才存下来、标上哪里没对上
-    fn fetch_batch(&self, store: &Store, batch: &Batch) -> Result<Fetched, String> {
+    fn fetch_batch(&self, store: &Store, batch: &Batch) -> Result<Fetched, Fail> {
         let conds: Vec<&str> = batch.rounds.iter().map(|r| r.condition_id.as_str()).collect();
-        let trades = self.client.fills_of_conditions(&conds).map_err(|e| e.to_string())?;
+        let trades = self.client.fills_of_conditions(&conds, &self.budget())?;
         let now = Clock::now();
         let infos: HashMap<String, RoundInfo> = batch
             .rounds
@@ -1055,7 +998,7 @@ impl Engine {
                 _ => 0,
             };
             if now < hold_until {
-                if !audit.ok() {
+                if !audit.ok() && !self.failed_before(&r.slug) {
                     crate::log_ts("同步", &format!("{} 的成交没对上, 先不算数, 过会儿再拉: {}", r.slug, audit.flaw));
                 }
                 held.push(r.slug.clone());
@@ -1083,12 +1026,12 @@ impl Engine {
             saves.push(RoundSave { slug: &r.slug, pay, pos: by_slug.remove(r.slug.as_str()).unwrap_or_default(), fills: these.len(), tape, audit });
         }
         if !saves.is_empty() {
-            let renamed = store.save_rounds(&saves, &names).map_err(|e| e.to_string())?;
+            let renamed = self.saved(store.save_rounds(&saves, &names))?;
             if renamed > 0 {
                 self.names_ver.fetch_add(1, Ordering::Relaxed);
             }
         }
-        store.mark_checked(&same.iter().map(|(s, a)| (*s, a.as_ref())).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+        self.saved(store.mark_checked(&same.iter().map(|(s, a)| (*s, a.as_ref())).collect::<Vec<_>>()))?;
         Ok(Fetched { done: batch.rounds.len() - held.len(), held })
     }
 
@@ -1104,7 +1047,7 @@ impl Engine {
                 }
             }
         }
-        let mut fills = self.client.fills_of_conditions(&[condition_id]).map_err(|e| e.to_string())?.fills;
+        let mut fills = self.client.fills_of_conditions(&[condition_id], &Budget::page()).map_err(|e| e.to_string())?.fills;
         fills.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.tx.cmp(&b.tx)));
         let fills = Arc::new(fills);
         let mut cache = lock(&self.live_cache);
@@ -1119,42 +1062,76 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::fake::{param, Fake, Reply};
-    use serde_json::json;
+    use crate::markets::find;
+    use serde_json::{json, Value};
     use std::path::Path;
 
-    fn test_engine(data_base: &str, db_name: &str) -> (Engine, PathBuf) {
-        let path = std::env::temp_dir().join(format!("poly_sync_{}_{}.db", std::process::id(), db_name));
-        let _ = std::fs::remove_file(&path);
-        let client = Arc::new(Client::with_bases("http://127.0.0.1:9", data_base));
-        let clock = Clock::new("Asia/Shanghai").unwrap();
-        let e = Engine::new(client, path.clone(), clock, Vec::new(), 1, 1);
-        (e, path)
+    /// 测试用的缓存文件, 用完连 -wal、-shm 一起删
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(name: &str) -> Tmp {
+            let t = Tmp(std::env::temp_dir().join(format!("poly_sync_{}_{name}.db", std::process::id())));
+            t.clean();
+            t
+        }
+        fn clean(&self) {
+            for tail in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{tail}", self.0.display()));
+            }
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            self.clean();
+        }
     }
 
-    fn rm_db(path: &Path) {
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    fn engine_at(gamma: &str, data: &str, db: &Path, markets: &[&str], clock: Clock) -> Engine {
+        let ms = markets.iter().map(|k| find(k).unwrap()).collect();
+        Engine::new(Arc::new(Client::with_bases(gamma, data)), db.to_path_buf(), clock, ms, 1, 2)
+    }
+
+    fn beijing() -> Clock {
+        Clock::new("Asia/Shanghai").unwrap()
+    }
+
+    /// 跑到没有现在就能干的活为止; 返回处理好了几轮成交
+    fn run(e: &Engine, only: Option<&[String]>) -> usize {
+        e.drain(only, &|_| {}).unwrap()
     }
 
     const WA: &str = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
     const WB: &str = "0x1111111111111111111111111111111111111111";
     const WC: &str = "0x2222222222222222222222222222222222222222";
 
-    /// Gamma 列出来的一轮(5 分钟, 已结算 Up 赢)
-    fn settled(start: i64, volume: f64) -> serde_json::Value {
-        json!({"id": start.to_string(), "slug": format!("btc-updown-5m-{start}"), "title": "", "markets": [{
-            "conditionId": format!("0x{start:x}"), "outcomes": "[\"Up\", \"Down\"]", "outcomePrices": "[\"1\", \"0\"]", "clobTokenIds": "[\"1\", \"2\"]",
-            "closed": true, "resolutionStatus": "resolved", "volume": volume.to_string(), "feesEnabled": true, "feeSchedule": {"rate": 0.07, "exponent": 1}}]})
+    /// 按时间戳命名的一轮在 Gamma 里的样子; `up`: 结算了 Up 赢没赢, 没结算是 None
+    fn event(slug: &str, up: Option<bool>, volume: f64) -> Value {
+        let price = match up {
+            Some(true) => "[\"1\", \"0\"]",
+            Some(false) => "[\"0\", \"1\"]",
+            None => "[\"0.5\", \"0.5\"]",
+        };
+        json!({"id": slug, "slug": slug, "title": "", "markets": [{
+            "conditionId": cond(slug), "outcomes": "[\"Up\", \"Down\"]", "outcomePrices": price, "clobTokenIds": "[\"1\", \"2\"]",
+            "closed": up.is_some(), "resolutionStatus": if up.is_some() { "resolved" } else { "" }, "volume": volume.to_string(),
+            "feesEnabled": true, "feeSchedule": {"rate": 0.07, "exponent": 1}}]})
+    }
+
+    fn cond(slug: &str) -> String {
+        format!("0x{}", slug.bytes().map(|b| format!("{b:02x}")).collect::<String>())
     }
 
     /// 这一轮的成交: 吃单买 100 Up @0.6, 一个挂单方卖 40 Up, 另一个挂单方买 60 Down @0.4
-    fn trades_of(start: i64) -> Vec<serde_json::Value> {
+    fn trades_of(slug: &str, at: i64) -> Vec<Value> {
         let row = |w: &str, side: &str, i: i64, size: f64, price: f64| {
-            json!({"proxy_wallet": w, "side": side, "condition_id": format!("0x{start:x}"), "outcome_index": i, "size": size, "price": price,
-                   "timestamp": start + 30, "transaction_hash": "0xt1", "slug": format!("btc-updown-5m-{start}")})
+            json!({"proxy_wallet": w, "side": side, "condition_id": cond(slug), "outcome_index": i, "size": size, "price": price,
+                   "timestamp": at, "transaction_hash": format!("0xt{at}"), "slug": slug})
         };
         vec![row(WA, "BUY", 0, 100.0, 0.6), row(WB, "SELL", 0, 40.0, 0.6), row(WC, "BUY", 1, 60.0, 0.4)]
+    }
+
+    fn slug5(start: i64) -> String {
+        format!("btc-updown-5m-{start}")
     }
 
     /// 一个离半夜远的时区(今天已经过了一小时多、还剩一小时多), 刚收盘的几轮都在今天
@@ -1167,35 +1144,50 @@ mod tests {
             .unwrap()
     }
 
-    /// 假接口 + 只有 BTC 5 分钟一个市场的引擎; 列出来的是 `events()`, 成交是 `trades(只要吃单吗)`
+    /// 假的成交接口: 问的是哪几轮就给哪几轮的; `taker_only` 只给吃单的
+    fn trades_reply(u: &str, all: &[Value]) -> Reply {
+        let (want, taker) = (param(u, "condition"), param(u, "taker_only") == "true");
+        let rows: Vec<&Value> = all.iter().filter(|r| want.split(',').any(|c| r["condition_id"] == c) && (!taker || r["proxy_wallet"] == WA)).collect();
+        Reply::json(json!({"data": rows, "pagination": null}))
+    }
+
+    /// 按 slug 问的是哪几轮
+    fn asked_slugs(u: &str) -> Vec<String> {
+        u.split(['?', '&']).filter_map(|p| p.strip_prefix("slug=")).map(str::to_string).collect()
+    }
+
+    /// 假接口 + 只有 BTC 5 分钟一个市场的引擎; 列出来的是 `events()`, 成交是 `trades()`
     fn small_engine(
         name: &str,
-        events: impl Fn() -> Vec<serde_json::Value> + Send + Sync + 'static,
-        trades: impl Fn(bool) -> Vec<serde_json::Value> + Send + Sync + 'static,
-    ) -> (Engine, Fake, PathBuf, String) {
+        events: impl Fn() -> Vec<Value> + Send + Sync + 'static,
+        trades: impl Fn() -> Vec<Value> + Send + Sync + 'static,
+    ) -> (Engine, Fake, Tmp, [String; 1]) {
         let f = Fake::start(move |u| match u.split('?').next().unwrap() {
             "/events/keyset" => Reply::json(json!({"events": events()})),
-            _ => Reply::json(json!({"data": trades(param(u, "taker_only") == "true"), "pagination": null})),
+            _ => trades_reply(u, &trades()),
         });
-        let db = std::env::temp_dir().join(format!("poly_sync_{}_{name}.db", std::process::id()));
-        rm_db(&db);
+        let db = Tmp::new(name);
         let clock = midday_clock();
-        let today = clock.today();
-        let m = crate::markets::find("btc-updown-5m").unwrap();
-        (Engine::new(Arc::new(Client::with_bases(&f.base, &f.base)), db.clone(), clock, vec![m], 1, 1), f, db, today)
+        let today = [clock.today()];
+        (engine_at(&f.base, &f.base, &db.0, &["btc-updown-5m"], clock), f, db, today)
+    }
+
+    fn row(e: &Engine, slug: &str) -> RoundRow {
+        e.open_store().unwrap().round(slug).unwrap().unwrap()
     }
 
     /// 刚收盘的轮次, 成交少一行、字段改名、整个是空的: 都不算统计好了, 过会儿再拉; 拉全了才存
     #[test]
     fn mismatched_trades_are_not_counted() {
         let start = Clock::now() / 300 * 300 - 600;
+        let slug = slug5(start);
         let phase = Arc::new(AtomicU64::new(0));
-        let p = phase.clone();
-        let (e, f, db, today) = small_engine(
+        let (p, s1, s2) = (phase.clone(), slug.clone(), slug.clone());
+        let (e, f, _db, today) = small_engine(
             "mismatch",
-            move || vec![settled(start, 100.0)],
-            move |taker| {
-                let mut rows = trades_of(start);
+            move || vec![event(&s1, Some(true), 100.0)],
+            move || {
+                let mut rows = trades_of(&s2, start + 30);
                 match p.load(Ordering::Relaxed) {
                     0 => drop(rows.remove(1)),
                     1 => {
@@ -1207,227 +1199,333 @@ mod tests {
                     2 => rows.clear(),
                     _ => {}
                 }
-                rows.into_iter().filter(|r| !taker || r["proxy_wallet"] == WA).collect()
+                rows
             },
         );
-        let row = |e: &Engine| e.open_store().unwrap().round(&format!("btc-updown-5m-{start}")).unwrap().unwrap();
         for i in 0..3 {
             phase.store(i, Ordering::Relaxed);
             lock(&e.round_fails).clear();
-            assert_eq!(e.cycle(Some(std::slice::from_ref(&today))).unwrap(), 0, "第 {i} 种");
-            assert!(!row(&e).fetched && e.pending_fail_count() == 1, "第 {i} 种");
+            assert_eq!(run(&e, Some(&today)), 0, "第 {i} 种");
+            assert!(!row(&e, &slug).fetched, "第 {i} 种");
+            let r = lock(&e.round_fails)[&slug].clone();
+            assert!(r.held && (Clock::now() + 13..=Clock::now() + 15).contains(&r.next), "第 {i} 种: {r:?}");
         }
         // 还没到下次再试的时间: 不拉
         phase.store(3, Ordering::Relaxed);
         let n = f.count("/v2/trades");
-        assert_eq!(e.cycle(Some(std::slice::from_ref(&today))).unwrap(), 0);
+        assert_eq!(run(&e, Some(&today)), 0);
         assert_eq!(f.count("/v2/trades"), n);
-        lock(&e.round_fails).get_mut(&format!("btc-updown-5m-{start}")).unwrap().1 = 0;
-        assert_eq!(e.cycle(Some(std::slice::from_ref(&today))).unwrap(), 1);
-        let r = row(&e);
-        assert!(r.fetched && r.fills == 3 && r.flaw.is_empty() && e.pending_fail_count() == 0);
-        let board = e.open_store().unwrap().board("btc-updown-5m", &today, &today).unwrap();
+        lock(&e.round_fails).get_mut(&slug).unwrap().next = 0;
+        assert_eq!(run(&e, Some(&today)), 1);
+        let r = row(&e, &slug);
+        assert!(r.fetched && r.fills == 3 && r.flaw.is_empty() && lock(&e.round_fails).is_empty());
+        let board = e.open_store().unwrap().board("btc-updown-5m", &today[0], &today[0]).unwrap();
         // 买 100 Up 花 60, 赢了拿回 100, 手续费 100 × 0.07 × 0.6 × 0.4
         assert!((board.iter().find(|a| a.wallet == WA).unwrap().pnl - (40.0 - 1.68)).abs() < 1e-9);
-        rm_db(&db);
     }
 
     /// 以前的轮次一直对不上: 先统计、标上哪里没对上, 马上再查一遍, 然后按间隔查; 对上了去掉标记
     #[test]
     fn old_mismatches_are_flagged_and_rechecked() {
         let start = Clock::now() / 300 * 300 - 3600;
+        let slug = slug5(start);
         let fixed = Arc::new(AtomicBool::new(false));
-        let fx = fixed.clone();
-        let (e, f, db, today) = small_engine(
+        let (fx, s1, s2) = (fixed.clone(), slug.clone(), slug.clone());
+        let (e, f, _db, today) = small_engine(
             "flagged",
-            move || vec![settled(start, 100.0)],
-            move |taker| {
-                let mut rows = trades_of(start);
+            move || vec![event(&s1, Some(true), 100.0)],
+            move || {
+                let mut rows = trades_of(&s2, start + 30);
                 if !fx.load(Ordering::Relaxed) {
                     rows.remove(2);
                 }
-                rows.into_iter().filter(|r| !taker || r["proxy_wallet"] == WA).collect()
+                rows
             },
         );
-        let slug = format!("btc-updown-5m-{start}");
-        let days = std::slice::from_ref(&today);
-        assert_eq!(e.cycle(Some(days)).unwrap(), 1);
-        let row = |e: &Engine| e.open_store().unwrap().round(&slug).unwrap().unwrap();
-        let r = row(&e);
+        // 统计一次, 马上再查一遍(结果一样, 不重新统计)
+        assert_eq!(run(&e, Some(&today)), 2);
+        assert_eq!(f.count("/v2/trades"), 4);
+        let r = row(&e, &slug);
         assert!(r.fetched && r.fills == 2 && r.flaw.contains("两边份数对不上"), "{r:?}");
-        let m = crate::markets::find("btc-updown-5m").unwrap();
-        assert_eq!(crate::report::progress(&e.open_store().unwrap(), m, &today, &today, Clock::now()).unwrap()["flawed"], 1);
-        // 马上再查一遍(结果一样, 不重新统计), 之后要等间隔
-        let (n, rev) = (f.count("/v2/trades"), e.open_store().unwrap().rev(None, &today, &today).unwrap());
-        assert_eq!(e.cycle(Some(days)).unwrap(), 1);
-        assert_eq!(f.count("/v2/trades"), n + 2);
-        assert_eq!(e.open_store().unwrap().rev(None, &today, &today).unwrap(), rev);
-        assert_eq!(e.cycle(Some(days)).unwrap(), 0);
-        assert_eq!(f.count("/v2/trades"), n + 2);
+        let m = find("btc-updown-5m").unwrap();
+        let progress = |e: &Engine| crate::report::progress(&e.open_store().unwrap(), m, &today[0], &today[0], Clock::now()).unwrap();
+        assert_eq!(progress(&e)["flawed"], 1);
+        // 之后要等间隔
+        let rev = e.open_store().unwrap().rev(None, &today[0], &today[0]).unwrap();
+        assert_eq!(run(&e, Some(&today)), 0);
+        assert_eq!(f.count("/v2/trades"), 4);
         // 过了间隔, 接口也补全了
         fixed.store(true, Ordering::Relaxed);
         e.open_store().unwrap().conn.execute("UPDATE rounds SET checked_at = checked_at - 7200", []).unwrap();
-        assert_eq!(e.cycle(Some(days)).unwrap(), 1);
-        let r = row(&e);
+        assert_eq!(run(&e, Some(&today)), 1);
+        let r = row(&e, &slug);
         assert!(r.fills == 3 && r.flaw.is_empty());
-        assert_ne!(e.open_store().unwrap().rev(None, &today, &today).unwrap(), rev);
-        rm_db(&db);
+        assert_ne!(e.open_store().unwrap().rev(None, &today[0], &today[0]).unwrap(), rev);
     }
 
     /// 接口晚了: 一开始一笔成交都没有(Gamma 也没写成交额), 后来有了。列轮次时看到成交额比存的多, 马上重新拉;
     /// 成交额和存的一样多的不用再补抓
     #[test]
     fn late_trades_are_picked_up_by_volume() {
-        let start = Clock::now() / 300 * 300 - 1200;
+        // 收盘 10 到 15 分钟
+        let start = Clock::now() / 300 * 300 - 900;
+        let slug = slug5(start);
         let late = Arc::new(AtomicBool::new(false));
-        let (l1, l2) = (late.clone(), late.clone());
-        let (e, f, db, today) = small_engine(
+        let (l1, l2, s1, s2) = (late.clone(), late.clone(), slug.clone(), slug.clone());
+        let (e, f, _db, today) = small_engine(
             "late",
-            move || vec![settled(start, if l1.load(Ordering::Relaxed) { 100.0 } else { 0.0 })],
-            move |taker| {
-                let rows = if l2.load(Ordering::Relaxed) { trades_of(start) } else { Vec::new() };
-                rows.into_iter().filter(|r| !taker || r["proxy_wallet"] == WA).collect()
-            },
+            move || vec![event(&s1, Some(true), if l1.load(Ordering::Relaxed) { 100.0 } else { 0.0 })],
+            move || if l2.load(Ordering::Relaxed) { trades_of(&s2, start + 30) } else { Vec::new() },
         );
-        let days = std::slice::from_ref(&today);
-        assert_eq!(e.cycle(Some(days)).unwrap(), 1);
-        let slug = format!("btc-updown-5m-{start}");
-        let row = |e: &Engine| e.open_store().unwrap().round(&slug).unwrap().unwrap();
-        assert!(row(&e).fetched && row(&e).fills == 0);
+        assert_eq!(run(&e, Some(&today)), 1);
+        assert!(row(&e, &slug).fetched && row(&e, &slug).fills == 0);
         late.store(true, Ordering::Relaxed);
-        let relist = |e: &Engine| e.open_store().unwrap().conn.execute("UPDATE days SET listed_at = listed_at - 1000", []).unwrap();
+        let relist = |e: &Engine| e.open_store().unwrap().conn.execute("UPDATE days SET listed_at = listed_at - 3000", []).unwrap();
         relist(&e);
-        assert_eq!(e.cycle(Some(days)).unwrap(), 1);
-        let r = row(&e);
+        assert_eq!(run(&e, Some(&today)), 1);
+        let r = row(&e, &slug);
         assert!(r.fills == 3 && r.flaw.is_empty() && r.volume == 100.0, "{r:?}");
-        // 假装是收盘后 1 分钟统计的, 该补抓了; 列出来的成交额和存的一样多: 不用拉
-        e.open_store().unwrap().conn.execute("UPDATE rounds SET fetched_at = end_ts + 60, checked_at = end_ts + 60", []).unwrap();
+        // 假装是收盘后 1 分钟统计的; 列出来的成交额和存的一样多: 到了时间也不用补抓
+        e.open_store().unwrap().conn.execute("UPDATE rounds SET fetched_at = end_ts + 60, checked_at = 0", []).unwrap();
         relist(&e);
         let n = f.count("/v2/trades");
-        assert_eq!(e.cycle(Some(days)).unwrap(), 0);
+        assert_eq!(run(&e, Some(&today)), 0);
         assert_eq!(f.count("/v2/trades"), n);
-        rm_db(&db);
+        assert!(e.open_store().unwrap().refetch_due("btc-updown-5m", &today[0], start + 10_000).unwrap().is_empty());
     }
 
     #[test]
     fn live_cache_respects_was_settled_flag() {
-        let f = Fake::start(|_| {
-            Reply::json(json!({"data": [{"proxy_wallet": "0x06bb7ab6b096f703af44ddfd2213bc847689e63b", "side": "BUY", "condition_id": "0xabc", "outcome_index": 0,
-                "size": 10.0, "price": 0.5, "timestamp": 1796613310, "transaction_hash": "0xt1", "slug": "btc-updown-5m-1796613300"}], "pagination": null}))
-        });
-        let (e, db) = test_engine(&f.base, "live_cache");
+        let slug = slug5(1_796_613_300);
+        let s1 = slug.clone();
+        let f = Fake::start(move |u| trades_reply(u, &trades_of(&s1, 1_796_613_310)));
+        let db = Tmp::new("live_cache");
+        let e = engine_at("http://127.0.0.1:9", &f.base, &db.0, &[], beijing());
+        let c = cond(&slug);
         // 先放一条未结算时的空缓存
-        {
-            let mut cache = lock(&e.live_cache);
-            cache.push_front(("0xabc".to_string(), Clock::now(), false, Arc::new(Vec::new())));
-        }
+        lock(&e.live_cache).push_front((c.clone(), Clock::now(), false, Arc::new(Vec::new())));
         // 未结算请求命中缓存(0 笔)
-        assert_eq!(e.round_fills("0xabc", false).unwrap().len(), 0);
+        assert_eq!(e.round_fills(&c, false).unwrap().len(), 0);
         // 结算后请求强制穿透缓存向 mock server 拉取并升级 was_settled = true
-        assert_eq!(e.round_fills("0xabc", true).unwrap().len(), 1);
+        assert_eq!(e.round_fills(&c, true).unwrap().len(), 3);
         let asked = f.seen().len();
         // 再次请求 settled=true 应命中已结算缓存而不联网
-        assert_eq!(e.round_fills("0xabc", true).unwrap().len(), 1);
+        assert_eq!(e.round_fills(&c, true).unwrap().len(), 3);
         assert_eq!(f.seen().len(), asked);
-        rm_db(&db);
     }
 
     #[test]
     fn kinds_now_returns_known_and_ignores_invalid() {
-        let (e, db) = test_engine("http://127.0.0.1:9", "kinds");
-        let w1 = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
-        let w2 = "0x1111111111111111111111111111111111111111";
+        let db = Tmp::new("kinds");
+        let e = engine_at("http://127.0.0.1:9", "http://127.0.0.1:9", &db.0, &[], beijing());
         {
             let st = e.open_store().unwrap();
-            e.remember_kinds(&st, &[(w1.to_string(), "eoa"), (w2.to_string(), "safe")]).unwrap();
+            e.remember_kinds(&st, &[(WA.to_string(), "eoa"), (WB.to_string(), "safe")]).unwrap();
         }
-        let got = e.kinds_now(&["not-addr", w1, w1, w2]);
-        assert_eq!(got.get(w1).map(String::as_str), Some("eoa"));
-        assert_eq!(got.get(w2).map(String::as_str), Some("safe"));
+        let got = e.kinds_now(&["not-addr", WA, WA, WB]);
+        assert_eq!(got.get(WA).map(String::as_str), Some("eoa"));
+        assert_eq!(got.get(WB).map(String::as_str), Some("safe"));
         assert!(!got.contains_key("not-addr"));
-        rm_db(&db);
     }
 
-    /// 这一天还没完、只差刚收盘的轮次结算时: 只列它们前后那一段, 不动整天列表的时间, 10 秒内不再列
+    /// 外汇的一轮: slug 里写的是收盘那天
+    fn fx_round(clock: &Clock, end: i64) -> (String, Value) {
+        const MONTHS: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+        let d: jiff::civil::Date = clock.day_of(end).parse().unwrap();
+        let slug = format!("eurusd-up-or-down-on-{}-{}-{}", MONTHS[d.month() as usize - 1], d.day(), d.year());
+        let mut ev = event(&slug, Some(false), 100.0);
+        ev["startTime"] = json!(crate::api::iso(end - 72 * 3600));
+        ev["endDate"] = json!(crate::api::iso(end));
+        (slug, ev)
+    }
+
+    /// 收盘了的轮次一次问完, 不分市场、不管哪天开盘的: 结算了的马上拉成交(外汇周一那轮三天前开盘, 早就不在跟着的日期里了),
+    /// 没结算的隔几秒再问
     #[test]
-    fn unsettled_rounds_list_only_their_window() {
-        let m = crate::markets::find("btc-updown-5m").unwrap();
-        let now = Clock::now();
+    fn settles_by_slug_across_markets_and_days() {
         let clock = midday_clock();
-        let today = clock.today();
-        let (ds, de) = clock.bounds(&today).unwrap();
+        let now = Clock::now();
         let slot = now / 300 * 300;
-        let round = |start: i64| crate::api::Round {
-            slug: format!("btc-updown-5m-{start}"),
-            event_id: start.to_string(),
-            condition_id: format!("0x{start:x}"),
-            title: String::new(),
-            start_ts: start,
-            end_ts: start + 300,
-            pay: None,
-            closed: false,
-            fee_rate: 0.0,
-            fee_exp: 1.0,
-            volume: 0.0,
-            token_up: String::new(),
-            token_down: String::new(),
-        };
-        // 两轮收盘了还没结算, 现在这一轮还开着
-        let (a, b, c) = (slot - 600, slot - 300, slot);
-        let f = Fake::start(move |_| {
-            Reply::json(json!({"events": [{
-                "id": "1", "slug": format!("btc-updown-5m-{a}"), "title": "",
-                "markets": [{"conditionId": format!("0x{a:x}"), "outcomes": "[\"Up\", \"Down\"]", "outcomePrices": "[\"0.5\", \"0.5\"]",
-                             "clobTokenIds": "[\"1\", \"2\"]", "closed": false, "volume": "123"}]
-            }]}))
+        let (a, b) = (slug5(slot - 600), slug5(slot - 900));
+        let (fx, fx_ev) = fx_round(&clock, slot - 300);
+        let evs = vec![event(&a, Some(true), 100.0), event(&b, None, 50.0), fx_ev];
+        let trades: Vec<Value> = [(&a, slot - 500), (&fx, slot - 4000)].iter().flat_map(|(s, at)| trades_of(s, *at)).collect();
+        let evs2 = evs.clone();
+        let f = Fake::start(move |u| match u.split('?').next().unwrap() {
+            "/events/keyset" => {
+                let want = asked_slugs(u);
+                Reply::json(json!({"events": evs2.iter().filter(|e| want.iter().any(|w| e["slug"] == w.as_str())).collect::<Vec<_>>()}))
+            }
+            _ => trades_reply(u, &trades),
         });
-        let path = std::env::temp_dir().join(format!("poly_sync_{}_narrow.db", std::process::id()));
-        rm_db(&path);
-        let client = Arc::new(Client::with_bases(&f.base, "http://127.0.0.1:9"));
-        let e = Engine::new(client, path.clone(), clock.clone(), vec![m], 1, 1);
+        let db = Tmp::new("settle");
+        let e = engine_at(&f.base, &f.base, &db.0, &["btc-updown-5m", "eurusd-updown-1d"], clock.clone());
         {
+            // 三轮都列过了, 都没结算; 要列的日子都刚列过
             let st = e.open_store().unwrap();
-            st.upsert_rounds(m.key, &[round(a), round(b), round(c)], &clock).unwrap();
-            st.mark_listed(m.key, &today, now - 20, false).unwrap();
+            for ev in &evs {
+                let r = crate::api::parse_event(ev).unwrap();
+                let mk = crate::markets::of_slug(&r.slug).unwrap().key;
+                st.upsert_rounds(mk, &[crate::api::Round { pay: None, closed: false, ..r }], &clock).unwrap();
+            }
+            let days = Clock::days_between(&Clock::first_day(&clock.today(), 14).unwrap(), &clock.today());
+            for m in ["btc-updown-5m", "eurusd-updown-1d"] {
+                st.set_listed(m, &days, now).unwrap();
+            }
         }
-        e.cycle(Some(std::slice::from_ref(&today))).unwrap();
+        assert_eq!(run(&e, None), 2);
+        let asks = |f: &Fake| f.seen().iter().filter(|u| u.starts_with("/events")).cloned().collect::<Vec<_>>();
+        let first = asks(&f);
+        assert_eq!(first.len(), 1, "{first:?}");
+        let mut slugs = asked_slugs(&first[0]);
+        slugs.sort();
+        let mut want = vec![a.clone(), b.clone(), fx.clone()];
+        want.sort();
+        assert_eq!(slugs, want);
+        // 两个市场的成交放在一批里拉: 全部的、吃单的各一次
+        assert_eq!(f.count("/v2/trades"), 2);
+        let (ra, rb, rf) = (row(&e, &a), row(&e, &b), row(&e, &fx));
+        assert!(ra.fetched && ra.fills == 3 && ra.pay() == Some((1.0, 0.0)));
+        assert!(rf.fetched && rf.fills == 3 && rf.day < Clock::first_day(&clock.today(), 2).unwrap());
+        // 没结算的不写进去(成交额每次都在变)
+        assert!(!rb.fetched && rb.pay().is_none());
+        // 收盘两分钟以后 15 秒问一次
+        assert_eq!(run(&e, None), 0);
+        assert_eq!(asks(&f).len(), 1);
+        *lock(&e.asked_at).get_mut(&b).unwrap() -= 60;
+        run(&e, None);
+        assert_eq!(asked_slugs(&asks(&f)[1]), [b]);
+    }
+
+    /// 列轮次的接口不通: 已经结算的轮次照样拉成交; 过几分钟页面上提示停更, 通了提示就没了
+    #[test]
+    fn list_failure_does_not_block_trades() {
+        let start = Clock::now() / 300 * 300 - 900;
+        let slug = slug5(start);
+        let down = Arc::new(AtomicBool::new(true));
+        let (d2, trades) = (down.clone(), trades_of(&slug, start + 30));
+        let f = Fake::start(move |u| match u.split('?').next().unwrap() {
+            "/v2/trades" => trades_reply(u, &trades),
+            _ if d2.load(Ordering::Relaxed) => Reply::status(503).header("Retry-After", "30"),
+            _ => Reply::json(json!({"events": []})),
+        });
+        let (db, clock) = (Tmp::new("list_down"), midday_clock());
+        let e = engine_at(&f.base, &f.base, &db.0, &["btc-updown-5m"], clock.clone());
+        let r = crate::api::parse_event(&event(&slug, Some(true), 100.0)).unwrap();
+        e.open_store().unwrap().upsert_rounds("btc-updown-5m", &[r], &clock).unwrap();
+        let today = [clock.today()];
+        let done = e.sync_until_done(&today, false).unwrap();
+        assert!(row(&e, &slug).fetched && done.rounds == 1 && done.held == 0);
+        assert!(done.failed.len() == 1 && done.failed[0].contains("BTC 5 分钟 有 1 天的轮次没列出来") && done.failed[0].contains("503"), "{done:?}");
+        // 平台让等 30 秒: 这之前不再问
+        let n = f.seen().len();
+        assert_eq!(run(&e, Some(&today)), 0);
+        assert_eq!(f.seen().len(), n);
+        let again = |e: &Engine| lock(&e.list_fails).values_mut().for_each(|x| x.next = 0);
+        again(&e);
+        run(&e, Some(&today));
+        assert_eq!(f.seen().len(), n + 1);
+        let (since, why) = e.list_trouble("btc-updown-5m", &today[0], &today[0]).unwrap();
+        assert!(Clock::now() - since < 5 && why.contains("503") && !why.contains("http://"), "{why}");
+        assert!(e.list_trouble("eth-updown-5m", &today[0], &today[0]).is_none());
+        // 刚不通不提示, 几分钟一直不通才提示
+        let keys = |e: &Engine, later: i64| e.stalled(Clock::now() + later).into_iter().map(|n| n.key).collect::<Vec<_>>();
+        assert!(keys(&e, 60).is_empty());
+        assert_eq!(keys(&e, DOWN_SECS + 5), ["list-down"]);
+        down.store(false, Ordering::Relaxed);
+        again(&e);
+        assert!(e.sync_until_done(&today, false).unwrap().failed.is_empty());
+        assert!(keys(&e, DOWN_SECS + 5).is_empty() && e.list_trouble("btc-updown-5m", &today[0], &today[0]).is_none());
+    }
+
+    /// 成交接口不通: 每一轮过会儿再试, 不影响列轮次
+    #[test]
+    fn failed_trades_are_retried_later() {
+        let start = Clock::now() / 300 * 300 - 900;
+        let slug = slug5(start);
+        let s1 = slug.clone();
+        let f = Fake::start(move |u| match u.split('?').next().unwrap() {
+            "/v2/trades" => Reply::status(429).header("Retry-After", "40"),
+            _ => Reply::json(json!({"events": [event(&s1, Some(true), 100.0)]})),
+        });
+        let (db, clock) = (Tmp::new("trades_down"), midday_clock());
+        let e = engine_at(&f.base, &f.base, &db.0, &["btc-updown-5m"], clock.clone());
+        let done = e.sync_until_done(&[clock.today()], false).unwrap();
+        assert!(done.rounds == 0 && done.held == 0 && done.failed.len() == 1 && done.failed[0].contains("1 轮的成交没拉下来"), "{done:?}");
+        let r = lock(&e.round_fails)[&slug].clone();
+        assert!(!r.held && r.n == 1 && r.next >= Clock::now() + 38, "{r:?}");
+        // 平台让等 40 秒, 等不了: 只问了一次就先放手
+        assert_eq!(f.count("/v2/trades"), 1);
+        assert!(e.status().last_error.unwrap().contains("429") && !e.status().busy && e.status().tasks.is_empty());
+    }
+
+    /// 页面上看的以前的日子: 只补在看的那个市场(挨着的几天一起列); "全部市场"页才补全部
+    #[test]
+    fn history_is_filled_only_for_the_viewed_market() {
+        let f = Fake::start(|_| Reply::json(json!({"events": []})));
+        let (db, clock) = (Tmp::new("history"), beijing());
+        let e = engine_at(&f.base, &f.base, &db.0, &["btc-updown-5m", "doge-updown-1h", "nvda-updown-15m"], clock.clone());
+        let today = clock.today();
+        let lists = |f: &Fake, from: usize| -> Vec<(String, i64)> {
+            let days = |u: &String| {
+                let at = |k: &str| param(u, k).parse::<jiff::Timestamp>().unwrap().as_second();
+                (param(u, "series_id"), (at("end_date_max") - at("end_date_min")) / 86_400)
+            };
+            let mut v: Vec<_> = f.seen()[from..].iter().map(days).collect();
+            v.sort();
+            v
+        };
+        // 没人看以前的: 三个市场各列今天
+        run(&e, None);
+        assert_eq!(lists(&f, 0).len(), 3);
+        // 看 DOGE 1 小时的 20 天: 今天的刚列过, 前面 19 天一次最多列 12 天, 别的市场不动
+        let doge = find("doge-updown-1h").unwrap();
+        e.want(Some(doge), &Clock::first_day(&today, 20).unwrap(), &today);
+        assert_eq!(e.days().len(), 20);
+        run(&e, None);
+        assert_eq!(lists(&f, 3), [(doge.series_id.to_string(), 7), (doge.series_id.to_string(), 12)]);
+        // 列过的、没活可干的不再动
+        run(&e, None);
+        assert_eq!(f.seen().len(), 5);
+        // "全部市场"页看三天前: 三个市场都补(DOGE 的那天列过了)
+        let d = Clock::first_day(&today, 4).unwrap();
+        e.want(None, &d, &d);
+        run(&e, None);
+        let ids: Vec<String> = lists(&f, 5).into_iter().map(|x| x.0).collect();
+        let mut want: Vec<String> = ["btc-updown-5m", "nvda-updown-15m"].iter().map(|k| find(k).unwrap().series_id.to_string()).collect();
+        want.sort();
+        assert_eq!(ids, want);
+    }
+
+    /// 一个市场的缓存读不出来: 别的市场照常
+    #[test]
+    fn one_market_error_does_not_stop_the_others() {
+        let f = Fake::start(|_| Reply::json(json!({"events": []})));
+        let (db, clock) = (Tmp::new("isolate"), beijing());
+        let e = engine_at(&f.base, &f.base, &db.0, &["btc-updown-5m", "doge-updown-1h"], clock.clone());
+        // 列过的时间写成了文字, 读不出来
+        e.open_store().unwrap().conn.execute("INSERT INTO days (market, day, listed_at) VALUES ('btc-updown-5m', ?1, 'x')", [clock.today()]).unwrap();
+        run(&e, None);
         let seen = f.seen();
-        assert_eq!(seen.len(), 1);
-        // 从最早那轮没结算的收盘时间往前 2 小时, 到现在往后 2 小时; 整天要从 ds 列到 de 后面
-        assert_eq!(param(&seen[0], "end_date_min"), crate::api::iso(b - 7200), "{seen:?}");
-        let max: i64 = param(&seen[0], "end_date_max").parse::<jiff::Timestamp>().unwrap().as_second();
-        assert!((now + 7200..=now + 7205).contains(&max), "{seen:?}");
-        assert!(max < de + 300 + 7200 && b - 7200 > ds + 300 - 7200);
-        let st = e.open_store().unwrap();
-        // 列到的照样存下来, 整天列表的时间不动(一分钟一次的整天列表照常)
-        assert_eq!(st.rounds_of(m.key, &today).unwrap().iter().find(|r| r.start_ts == a).map(|r| r.volume), Some(123.0));
-        assert_eq!(st.day_status(m.key, &today, now).unwrap().listed_at, now - 20);
-        drop(st);
-        // 刚看过: 10 秒内不再列
-        e.cycle(Some(std::slice::from_ref(&today))).unwrap();
-        assert_eq!(f.seen().len(), 1, "10 秒内又列了一次");
-        rm_db(&path);
+        assert!(seen.len() == 1 && param(&seen[0], "series_id") == find("doge-updown-1h").unwrap().series_id.to_string(), "{seen:?}");
+        assert!(e.status().last_error.unwrap().contains("BTC 5 分钟"));
     }
 
     /// 看板开着时缓存被别的程序改了时区: 停止同步(一个请求也不发)、页面上提示; 改回来就接着同步
     #[test]
     fn stops_syncing_when_the_timezone_changes() {
         let f = Fake::start(|_| Reply::json(json!({"events": []})));
-        let db = std::env::temp_dir().join(format!("poly_sync_{}_tz.db", std::process::id()));
-        rm_db(&db);
-        let m = crate::markets::find("btc-updown-5m").unwrap();
-        let clock = Clock::new("Asia/Shanghai").unwrap();
-        let e = Engine::new(Arc::new(Client::with_bases(&f.base, &f.base)), db.clone(), clock.clone(), vec![m], 1, 1);
+        let db = Tmp::new("tz");
+        let e = engine_at(&f.base, &f.base, &db.0, &["btc-updown-5m"], beijing());
         drop(e.open_store().unwrap());
-        drop(Store::open(&db, &Clock::new("UTC").unwrap()).unwrap());
-        assert_eq!(e.cycle(None).unwrap(), 0);
+        drop(Store::open(&db.0, &Clock::new("UTC").unwrap()).unwrap());
+        assert_eq!(run(&e, None), 0);
         assert!(f.seen().is_empty());
         let n = e.notices();
         assert!(n.len() == 1 && n[0].level == "bad" && n[0].text.contains("UTC"), "{n:?}");
-        drop(Store::open(&db, &clock).unwrap());
-        e.cycle(None).unwrap();
+        drop(Store::open(&db.0, &beijing()).unwrap());
+        run(&e, None);
         assert!(!f.seen().is_empty() && e.notices().is_empty());
-        rm_db(&db);
     }
 
     /// 磁盘剩得不多: 只同步今天、昨天; 快写满了: 一个请求也不发、页面上提示, 命令行报错; 腾出地方自动接着同步
@@ -1435,25 +1533,22 @@ mod tests {
     fn low_disk_stops_history_then_everything() {
         const GB: u64 = 1 << 30;
         let f = Fake::start(|_| Reply::json(json!({"events": []})));
-        let db = std::env::temp_dir().join(format!("poly_sync_{}_disk.db", std::process::id()));
-        rm_db(&db);
-        let m = crate::markets::find("btc-updown-1h").unwrap();
-        let clock = Clock::new("Asia/Shanghai").unwrap();
+        let (db, clock) = (Tmp::new("disk"), beijing());
         let free = Arc::new(AtomicU64::new(3 * GB));
-        let mut e = Engine::new(Arc::new(Client::with_bases(&f.base, &f.base)), db.clone(), clock.clone(), vec![m], 2, 1);
+        let mut e = engine_at(&f.base, &f.base, &db.0, &["btc-updown-1h"], clock.clone());
+        e.backfill = 2;
         let free2 = free.clone();
         e.space = Box::new(move |_| Some((free2.load(Ordering::Relaxed), 5 * GB)));
         let today = clock.today();
         let old = Clock::first_day(&today, 6).unwrap();
         let asked = |e: &Engine| {
             let n = f.seen().len();
-            lock(&e.narrow_at).clear();
+            lock(&e.quiet).clear();
             e.open_store().unwrap().conn.execute("DELETE FROM days", []).unwrap();
-            let r = e.cycle(None);
-            assert!(r.is_ok());
+            run(e, None);
             f.seen().len() - n
         };
-        e.want(&old, &old);
+        e.want(e.market("btc-updown-1h"), &old, &old);
         assert_eq!((asked(&e), e.notices().len()), (3, 0));
         free.store(GB * 9 / 10, Ordering::Relaxed);
         assert_eq!((asked(&e), e.notices()[0].key.as_str()), (3, "disk-low"));
@@ -1465,37 +1560,45 @@ mod tests {
         assert!(e.sync_until_done(&[today], false).unwrap_err().contains("磁盘快写满了"));
         free.store(3 * GB, Ordering::Relaxed);
         assert_eq!((asked(&e), e.notices().len()), (3, 0));
-        rm_db(&db);
     }
 
+    /// 缓存一直写不进去、后台一直没有动静: 页面上提示; 好了就没了
     #[test]
-    fn settle_wait_backs_off_for_long_waits() {
-        let (now, last_end) = (1_800_000_000, 1_800_003_600);
-        // 刚收盘: 10 秒; 收盘 5 分钟还没结算: 1 分钟; 半小时: 5 分钟
-        assert_eq!(settle_wait(now, last_end, now - 30), 10);
-        assert_eq!(settle_wait(now, last_end, now - 299), 10);
-        assert_eq!(settle_wait(now, last_end, now - 300), 60);
-        assert_eq!(settle_wait(now, last_end, now - 1800), 300);
-        // 这一天最后一轮收盘 6 小时以后: 十分钟
-        assert_eq!(settle_wait(now, now - 6 * 3600 - 1, now - 30), 600);
-        // 窗口不超出整天的范围
-        assert_eq!(narrow_window((100, 900_000), 50_000, 60_000), (50_000 - 7201, 67_200));
-        assert_eq!(narrow_window((10_000, 900_000), 12_000, 60_000), (10_000, 67_200));
-        assert_eq!(narrow_window((100, 900_000), 800_000, 899_000), (800_000 - 7201, 900_000));
+    fn stalled_cache_and_planner_are_reported() {
+        let db = Tmp::new("stalled");
+        let e = engine_at("http://127.0.0.1:9", "http://127.0.0.1:9", &db.0, &["btc-updown-5m"], beijing());
+        let now = Clock::now();
+        let keys = |t: i64| e.stalled(t).into_iter().map(|n| (n.key, n.level)).collect::<Vec<_>>();
+        assert!(keys(now + 9999).is_empty());
+        let full = || Err::<(), _>(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), Some("disk full".into())));
+        assert!(e.saved(full()).unwrap_err().contains("写缓存出错"));
+        assert!(e.saved(full()).is_err() && keys(now + 30).is_empty());
+        assert_eq!(keys(now + SAVE_DOWN_SECS + 2), [("save-down".to_string(), "bad")]);
+        e.saved(Ok(())).unwrap();
+        assert!(keys(now + 9999).is_empty());
+        e.planned_at.store(now, Ordering::Relaxed);
+        assert!(keys(now + STUCK_SECS - 1).is_empty());
+        assert_eq!(keys(now + STUCK_SECS), [("sync-stuck".to_string(), "bad")]);
     }
 
+    /// 接口一直不通时要退出: 等着重试的请求马上醒, 一两秒内就停下来
     #[test]
-    fn round_fails_tracks_backoff_and_pending_count() {
-        let (e, db) = test_engine("http://127.0.0.1:9", "fails");
-        let now = 1_800_000_000;
-        {
-            let mut f = lock(&e.round_fails);
-            f.insert("s1".into(), (1, now + 60));
+    fn shutdown_is_quick_even_when_the_api_is_down() {
+        let f = Fake::start(|_| Reply::status(503).header("Retry-After", "5"));
+        let db = Tmp::new("shutdown");
+        let keys: Vec<&str> = crate::markets::ALL.iter().take(12).map(|m| m.key).collect();
+        let e = Arc::new(engine_at(&f.base, &f.base, &db.0, &keys, beijing()));
+        let e2 = e.clone();
+        let h = std::thread::spawn(move || e2.run_forever());
+        let began = Instant::now();
+        while f.seen().len() < 2 && began.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(e.failed_before("s1"));
-        assert!(!e.may_try("s1", now + 10));
-        assert!(e.may_try("s1", now + 60));
-        assert_eq!(e.pending_fail_count(), 1);
-        rm_db(&db);
+        assert!(e.status().busy && !e.status().tasks.is_empty() && e.status().task.starts_with("列出"));
+        let began = Instant::now();
+        e.shutdown();
+        h.join().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+        assert!(!e.status().busy);
     }
 }

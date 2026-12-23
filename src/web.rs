@@ -32,6 +32,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 use tokio::time::{timeout, Sleep};
 
+use crate::api::Budget;
 use crate::clock::Clock;
 use crate::markets::{self, Market};
 use crate::report;
@@ -1125,6 +1126,12 @@ async fn handle_async(state: &Arc<State>, req: Request<Incoming>, peer: Option<I
     if head.path == "/healthz" {
         return build_response(secure, 200, "text/plain", Bytes::from_static(b"ok"), &[]);
     }
+    // 数据还在更新吗(给监控用): 停更了回 503, 只写原因代码, 不带别的(不用登录就能看)
+    if head.path == "/readyz" {
+        let why: Vec<String> = state.engine.notices().into_iter().filter(|n| n.level == "bad").map(|n| n.key).collect();
+        let (code, text) = if why.is_empty() { (200, "ok".to_string()) } else { (503, why.join(" ")) };
+        return build_response(secure, code, "text/plain", Bytes::from(text), &[("Cache-Control", "no-store".into())]);
+    }
     if head.hosts_bad || head.hosts.len() != 1 {
         return build_response(secure, 400, "text/plain; charset=utf-8", Bytes::from("缺少或重复的 Host 头"), &[]);
     }
@@ -1779,12 +1786,14 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             let st = store(state)?;
             let p = progress(&st, m, &d1, &d2)?;
             let all = report::stamp_all(&st, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
-            Ok(Reply::Json(json!({"engine": engine.status(), "progress": p, "stamp_all": all, "data_version": engine.version.load(Ordering::Relaxed)})))
+            // 这个市场有哪天一直列不出轮次: 页面上说一声(别的市场不通不用说)
+            let trouble = engine.list_trouble(m.key, &d1, &d2).map(|(since, err)| json!({"since": since, "err": err}));
+            Ok(Reply::Json(json!({"engine": engine.status(), "progress": p, "stamp_all": all, "trouble": trouble, "data_version": engine.version.load(Ordering::Relaxed)})))
         }
         (&Method::GET, "/api/board") => {
             let m = market_of(state, q)?;
             let (d1, d2) = span(state, q)?;
-            engine.want(&d1, &d2);
+            engine.want(Some(m), &d1, &d2);
             let st = store(state)?;
             let p = progress(&st, m, &d1, &d2)?;
             let fp = p.to_string();
@@ -1798,7 +1807,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
         }
         (&Method::GET, "/api/overall") => {
             let (d1, d2) = span(state, q)?;
-            engine.want(&d1, &d2);
+            engine.want(None, &d1, &d2);
             let st = store(state)?;
             let address = match q.get("address").filter(|s| !s.trim().is_empty()) {
                 Some(a) => Some(resolve_wallet(state, &st, a).ok_or_else(|| bad(format!("找不到这个地址或名字: {a}")))?),
@@ -1817,7 +1826,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
         (&Method::GET, "/api/address") => {
             let m = market_of(state, q)?;
             let (d1, d2) = span(state, q)?;
-            engine.want(&d1, &d2);
+            engine.want(Some(m), &d1, &d2);
             let st = store(state)?;
             let text = q.get("wallet").cloned().unwrap_or_default();
             let wallet = resolve_wallet(state, &st, &text).ok_or_else(|| bad(format!("找不到这个地址或名字: {text}")))?;
@@ -1858,7 +1867,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             if !Clock::valid_day(&day) {
                 return Err(bad("日期写得不对"));
             }
-            engine.want(&day, &day);
+            engine.want(Some(m), &day, &day);
             let st = store(state)?;
             let p = progress(&st, m, &day, &day)?;
             let mut v = report::rounds_day(&st, m, &day).map_err(|e| ise_log("读轮次失败", e))?;
@@ -1898,7 +1907,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                         return Err((404, "离线模式，缓存里没有这一轮".to_string()));
                     } else {
                         drop(st2);
-                        let found = engine.client.round_by_slug(&slug).map_err(|e| ise_log("问 Gamma 轮次失败", e))?;
+                        let found = engine.client.round_by_slug(&slug, &Budget::page()).map_err(|e| ise_log("问 Gamma 轮次失败", e))?;
                         let Some(r) = found else {
                             let mut miss = lock(&state.no_round);
                             if miss.len() >= 1000 {
@@ -1986,7 +1995,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                     (m, d1, d2, None)
                 }
             };
-            engine.want(&d1, &d2);
+            engine.want(Some(m), &d1, &d2);
             let p = progress(&st, m, &d1, &d2)?;
             let key = format!("versus|{wallet}|{}|{d1}|{d2}|{}|{lite}", m.key, slug.clone().unwrap_or_default());
             cached(state, key, p.to_string(), || {
@@ -2022,7 +2031,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             }
             let (d1, d2) = span(state, q)?;
             let all_markets = q.get("market").map(|s| s == "all").unwrap_or(false);
-            engine.want(&d1, &d2);
+            engine.want(if all_markets { None } else { Some(market_of(state, q)?) }, &d1, &d2);
             let list: Vec<WatchItem> = load_json_checked(&state.watch_path).map_err(|e| ise_log("读观察列表失败", e))?;
             let rem: HashMap<String, String> = load_json_checked(&state.remarks_path).map_err(|e| ise_log("读备注名失败", e))?;
             let st = store(state)?;
@@ -2559,6 +2568,15 @@ mod tests {
             let (code, _, body) = http_raw(addr, &format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
             assert_eq!(code, 200);
             assert_eq!(body, b"ok");
+            // /readyz 也不用登录: 停更了是 503 加原因代码, /healthz 不受影响
+            let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            let (code, _, body) = http_raw(addr, &get("/readyz")).await;
+            assert_eq!((code, body.as_slice()), (200, b"ok".as_slice()));
+            st.engine.fake_stall(true);
+            let (code, _, body) = http_raw(addr, &get("/readyz")).await;
+            assert_eq!((code, body.as_slice()), (503, b"tz".as_slice()));
+            assert_eq!(http_raw(addr, &get("/healthz")).await.0, 200);
+            st.engine.fake_stall(false);
 
             // 2. 未登录访问 /api/meta 返回 401
             let (code, _, _) = http_raw(addr, &format!("GET /api/meta HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;

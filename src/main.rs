@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::api::Client;
+use crate::api::{Budget, Client};
 use crate::clock::Clock;
 use crate::markets::Market;
 use crate::store::TzRule;
@@ -333,14 +333,25 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
     );
     log_ts("停机", "正在停止后台任务并回写 WAL ……");
     engine.shutdown();
-    if let Some(h) = sync_handle {
-        let _ = h.join();
+    // 正在等接口回话的线程停不下来(一次请求最多 20 秒), 部署平台可等不了那么久: 等几秒就走。
+    // 写了一半的事务 SQLite 下次打开时会自己撤掉, 那几轮重新拉
+    let until = std::time::Instant::now() + SHUTDOWN_WAIT;
+    let left = sync_handle.into_iter().chain([maint_handle]).filter(|h| {
+        while !h.is_finished() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        !h.is_finished()
+    });
+    if left.count() > 0 {
+        log_ts("停机", "还有请求没回来, 不等了");
     }
-    let _ = maint_handle.join();
     engine.checkpoint();
     log_ts("停机", "优雅退出完成");
     res
 }
+
+/// 停机时最多等后台线程多久
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn money(x: f64) -> String {
     let sign = if x < 0.0 { "-" } else { "" };
@@ -368,15 +379,20 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
     let days = Clock::days_between(&first, &end);
     let mut engine = Engine::new(client, db, clock, vec![m], 1, 4);
     engine.offline = a.offline;
+    engine.patient = true;
     engine.tz_rule = tz_rule(a.rewrite_tz);
+    let mut partial = false;
     if !a.offline {
         eprintln!("同步 {} {first} ~ {end} ……", m.label);
-        let n = engine.sync_until_done(&days, true)?;
-        eprintln!("同步完了(这次拉了 {n} 轮)");
-        let fails = engine.pending_fail_count();
-        if fails > 0 {
-            eprintln!("警告: 仍有 {fails} 轮因接口失败处于退避中, 下表数据可能不完整");
+        let done = engine.sync_until_done(&days, true)?;
+        partial = !done.failed.is_empty();
+        for f in &done.failed {
+            eprintln!("警告: {f}");
         }
+        if done.held > 0 {
+            eprintln!("有 {} 轮刚收盘、成交还没对上, 先没算在内, 过几分钟再跑一次就有了", done.held);
+        }
+        eprintln!("{}(这次拉了 {} 轮)", if partial { "没有同步全, 下面的数字不完整" } else { "同步完了" }, done.rounds);
     }
     let store = engine.open_store()?;
     // 老缓存升级后盘前成交额还没补算完的(看板在后台慢慢算): 这里先算完再出结果
@@ -454,6 +470,10 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
         std::fs::write(&path, out).map_err(|e| format!("写不了 {}: {e}", path.display()))?;
         eprintln!("全部 {} 个地址写进了 {}", rows.len(), path.display());
     }
+    if partial {
+        // 退出码不是 0: 拿它写脚本的能发现
+        return Err("没有同步全(见上面的警告), 这次的数字不完整, 过会儿再跑一次".into());
+    }
     Ok(())
 }
 
@@ -466,6 +486,7 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
     let (s, _) = clock.bounds(&first).ok_or("日期写得不对")?;
     let (_, e) = clock.bounds(&end).ok_or("日期写得不对")?;
     let store = store::Store::open_opts(&db, &clock, tz_rule(a.rewrite_tz)).map_err(|e| e.to_string())?;
+    let b = Budget::patient();
     let wanted: HashMap<&str, &Market> = list.iter().map(|m| (m.key, *m)).collect();
     for addr in a.address.split(',').map(|x| x.trim()) {
         if !addr.is_empty() && !web::is_address(&addr.to_ascii_lowercase()) {
@@ -490,7 +511,7 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         }
         if !synced {
             let (end_min, end_max) = m.end_window(s, e);
-            let list = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max).map_err(|e| e.to_string())?;
+            let list = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max, &b).map_err(|e| e.to_string())?;
             store.upsert_rounds(m.key, &list.rounds, &clock).map_err(|e| e.to_string())?;
         }
         for d in &days {
@@ -500,7 +521,7 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
     for addr in a.address.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()) {
         eprintln!("拉 {addr} 在 {first} ~ {end} 的成交 ……");
         // 按时间戳命名的轮次一般开盘前 24 小时上架、最长开 24 小时; 保险起见往前多拉两天(以前有提前一天半上架的), 往后多拉一天
-        let fills = client.fills(&format!("user={addr}&start={}&end={}", s - 2 * 86_400, e + 86_400)).map_err(|e| e.to_string())?;
+        let fills = client.fills(&format!("user={addr}&start={}&end={}", s - 2 * 86_400, e + 86_400), &b).map_err(|e| e.to_string())?;
         let mut lost = fills.lost_total();
         let mut by_slug: BTreeMap<String, Vec<api::Fill>> = BTreeMap::new();
         for f in fills.fills {
@@ -518,7 +539,7 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             eprintln!("  再按轮次拉日涨跌 {} 轮的成交 ……", dated_conds.len());
         }
         for batch in dated_conds.chunks(20) {
-            let fills = client.fills(&format!("user={addr}&condition={}", batch.join(","))).map_err(|e| e.to_string())?;
+            let fills = client.fills(&format!("user={addr}&condition={}", batch.join(",")), &b).map_err(|e| e.to_string())?;
             lost += fills.lost_total();
             for f in fills.fills {
                 if f.wallet == addr && markets::of_slug(&f.slug).is_some_and(|m| wanted.contains_key(m.key)) {
@@ -558,18 +579,18 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             let m = markets::find(mk).unwrap();
             let Some((ds, de)) = clock.bounds(day) else { continue };
             let (end_min, end_max) = m.end_window(ds, de);
-            let list = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max).map_err(|e| e.to_string())?;
+            let list = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max, &b).map_err(|e| e.to_string())?;
             store.upsert_rounds(m.key, &list.rounds, &clock).map_err(|e| e.to_string())?;
         }
         for slug in &single {
-            if let Some(r) = client.round_by_slug(slug).map_err(|e| e.to_string())? {
+            if let Some(r) = client.round_by_slug(slug, &b).map_err(|e| e.to_string())? {
                 store.upsert_rounds(markets::of_slug(slug).unwrap().key, &[r], &clock).map_err(|e| e.to_string())?;
             }
         }
         for (slug, fills) in by_slug {
             let mut row = store.round(&slug).map_err(|e| e.to_string())?;
             if row.is_none() {
-                if let Some(r) = client.round_by_slug(&slug).map_err(|e| e.to_string())? {
+                if let Some(r) = client.round_by_slug(&slug, &b).map_err(|e| e.to_string())? {
                     let m = markets::of_slug(&slug).unwrap();
                     store.upsert_rounds(m.key, &[r], &clock).map_err(|e| e.to_string())?;
                     row = store.round(&slug).map_err(|e| e.to_string())?;
