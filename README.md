@@ -278,7 +278,7 @@ BTC / ETH / SOL / XRP 那 20 个市场一天一百多万条, 二三十 MB; 后�
 | `--rpc` | `POLY_RPC` | `https://polygon-bor-rpc.publicnode.com` | 查钱包类型用的 Polygon RPC(要支持批量请求); `off` 不查 |
 | `--keep-days` | `POLY_KEEP_DAYS` | `0` | 缓存只留最近几天(页面正在看的、还有轮次没收盘的不删); `0` 一直留着(见下面"要多大的盘") |
 | `--web-threads` | `POLY_WEB_THREADS` | `16` | 网页服务处理线程数(2–64) |
-| | `POLY_CACHE_MB` | `96` | 网页大查询响应缓存内存上限(MB, 16–512) |
+| | `POLY_CACHE_MB` | `96` | 网页大查询的缓存最多占多少内存(MB, 16–512): 算好的合计和压缩好的响应各不超过这么多 |
 | | `POLY_ALLOWED_HOSTS` | 无 | 只监听本机时, 默认只接受 Host 是 `127.0.0.1` / `localhost` 的请求(防 DNS 重绑定); 对外开放或从反向代理访问时建议把域名填在这里, 逗号分隔, `*` 不检查 |
 | | `POLY_TRUST_PROXY_CIDRS` | 无 | 受信任反向代理的网段(用于识别真实客户端 IP 和 HTTPS): 仅在确认前面有反代时填写(如 Railway 可填 `100.64.0.0/10` 或 `private`), 或逗号分隔 CIDR |
 | | `POLY_COOKIE_SECURE` | 否 | 强制给登录 Cookie 加 `Secure` 标志并下发 HSTS(HTTPS 反代下推荐) |

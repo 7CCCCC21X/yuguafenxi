@@ -3,6 +3,7 @@
 //! 大的接口(排行榜、全部市场、对手方)按"数据指纹"缓存: 只有这个市场这段日期的数据真的变了才重算,
 //! 同一个请求同时只算一次; 返回时按浏览器支持用 gzip 压缩(缓存仅保存压缩字节控内存)。
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::fs::OpenOptions;
@@ -14,7 +15,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -33,18 +34,18 @@ use tokio::sync::{watch, Semaphore};
 use tokio::time::{timeout, Sleep};
 
 use crate::api::Budget;
+use crate::board::Board;
 use crate::clock::Clock;
-use crate::live::{LiveErr, LiveRound};
+use crate::live::{LiveErr, LiveRound, Slots};
 use crate::markets::{self, Market};
+use crate::out::Out;
+use crate::overall::Overall;
 use crate::report;
 use crate::store::{Agg, Store};
 use crate::sync::{lock, Engine};
-use crate::versus::Styles;
 
 /// 全部昵称的内存副本: (版本, 读的时间, 地址 → 昵称)
 type NamesCache = (u64, i64, Arc<HashMap<String, String>>);
-/// 全部市场里每个 (市场, 地址) 的合计
-type OverallRows = Arc<Vec<(String, Agg)>>;
 
 const INDEX: &str = include_str!("../web/index.html");
 const LOGIN: &str = include_str!("../web/login.html");
@@ -60,7 +61,14 @@ const JS_APP: &str = include_str!("../web/js/app.js");
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 /// 钱包类型有新查出来的, 最多隔多久重新贴一遍
-const RETAG_SECS: i64 = 90;
+const RETAG: Duration = Duration::from_secs(90);
+/// 数据刚变、但结果是刚算的: 算了多久, 就再用它的几倍那么久(最多 REUSE_MAX)。
+/// 几个人一起看、数据一直在变时不会各算各的; 算得快的几乎马上就是新的
+const REUSE_TIMES: u32 = 5;
+const REUSE_MAX: Duration = Duration::from_secs(10);
+/// 超过几天算"大查询", 同时最多算几个(别的排队; 一次几十 MB, 一起算会撑爆小机器)
+const HEAVY_DAYS: usize = 3;
+const HEAVY_AT_ONCE: usize = 2;
 /// 登录会话多久过期
 const SESSION_SECS: i64 = 30 * 86_400;
 /// 最多同时保留多少个活跃登录会话
@@ -111,76 +119,59 @@ pub struct WatchItem {
 /// 静态资源(启动时预压并算好 ETag, 避免每次请求重压)
 struct Asset {
     ctype: &'static str,
-    raw: Arc<Vec<u8>>,
-    gz: Arc<Vec<u8>>,
+    raw: Bytes,
+    gz: Bytes,
     etag: String,
     csp: bool,
 }
 
 impl Asset {
     fn new(ctype: &'static str, body: &'static str, csp: bool) -> Asset {
-        let raw = body.as_bytes().to_vec();
-        let gz = gzip(&raw, 6);
+        let gz = Bytes::from(gzip(body.as_bytes(), 6));
         let etag = format!("\"{}\"", &hex::encode(sha(body.as_bytes()))[..16]);
-        Asset { ctype, raw: Arc::new(raw), gz: Arc::new(gz), etag, csp }
+        Asset { ctype, raw: Bytes::from_static(body.as_bytes()), gz, etag, csp }
     }
 }
 
-/// 一份缓存好的响应(仅保留 gzip 压缩字节, 极大降低多市场大查询内存占用)
-struct Body {
-    gz: Arc<Vec<u8>>,
-}
-
+/// 一份缓存好的响应(只留压缩过的)
 struct Entry {
     /// 数据指纹: 变了就要重算
     fp: String,
-    /// 贴钱包类型时的版本、时间
+    /// 贴钱包类型时的版本
     kver: u64,
-    tagged_at: i64,
-    used: i64,
-    /// 没贴钱包类型的原文(gzip 压缩存储; 钱包类型变了解压重贴)
-    plain_gz: Arc<Vec<u8>>,
-    body: Arc<Body>,
+    made: Instant,
+    took: Duration,
+    used: Instant,
+    gz: Bytes,
 }
 
-impl Entry {
-    fn bytes(&self) -> usize {
-        self.plain_gz.len() + self.body.gz.len()
+/// 算好的合计(见 board.rs、overall.rs), 数据没变就接着用
+struct Memo {
+    /// key → (指纹, 最近用的时间, 占多少字节, 内容)
+    map: HashMap<String, (String, Instant, usize, Arc<dyn Any + Send + Sync>)>,
+    max_bytes: usize,
+}
+
+impl Memo {
+    fn new(max_bytes: usize) -> Self {
+        Memo { map: HashMap::new(), max_bytes }
     }
-}
-
-/// 一个市场一段日期按地址的合计(排行榜、地址页名次、观察列表、导出都用它)
-pub struct BoardData {
-    pub rows: Vec<Agg>,
-    pub days: crate::style::DayHours,
-    pub styles: Styles,
-    /// 地址 → 在 rows 里第几个
-    pub index: HashMap<String, usize>,
-}
-
-/// 按指纹记住的计算结果
-struct Memo<T> {
-    map: HashMap<String, (String, i64, Arc<T>)>,
-    cap: usize,
-}
-
-impl<T> Memo<T> {
-    fn new(cap: usize) -> Self {
-        Memo { map: HashMap::new(), cap }
+    fn get<T: Any + Send + Sync>(&mut self, key: &str, fp: &str) -> Option<Arc<T>> {
+        let e = self.map.get_mut(key).filter(|e| e.0 == fp)?;
+        e.1 = Instant::now();
+        e.3.clone().downcast().ok()
     }
-    fn get(&mut self, key: &str, fp: &str) -> Option<Arc<T>> {
-        let e = self.map.get_mut(key)?;
-        if e.0 != fp {
-            return None;
+    /// 一份就超过上限的不留, 用完就扔
+    fn put<T: Any + Send + Sync>(&mut self, key: String, fp: String, bytes: usize, v: Arc<T>) {
+        self.map.remove(&key);
+        if bytes > self.max_bytes {
+            return;
         }
-        e.1 = Clock::now();
-        Some(e.2.clone())
-    }
-    fn put(&mut self, key: String, fp: String, v: Arc<T>) {
-        self.map.insert(key, (fp, Clock::now(), v));
-        while self.map.len() > self.cap {
-            let oldest = self.map.iter().min_by_key(|(_, e)| e.1).map(|(k, _)| k.clone()).unwrap();
-            self.map.remove(&oldest);
+        self.map.insert(key, (fp, Instant::now(), bytes, v));
+        let mut total: usize = self.map.values().map(|e| e.2).sum();
+        while total > self.max_bytes {
+            let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.1).map(|(k, _)| k.clone()) else { break };
+            total -= self.map.remove(&oldest).map(|e| e.2).unwrap_or(0);
         }
     }
 }
@@ -302,8 +293,9 @@ struct State {
     cache_bytes: usize,
     /// 同一个 key 同时只算一次
     gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    boards: Mutex<Memo<BoardData>>,
-    overalls: Mutex<Memo<Vec<(String, Agg)>>>,
+    memo: Mutex<Memo>,
+    /// 大查询的名额
+    heavy: Slots,
     /// 全部昵称: (版本, 读的时间, 内容)
     names: Mutex<Option<NamesCache>>,
     /// 登录会话: hmac(pw_id, token) → 过期时间
@@ -592,8 +584,8 @@ fn build_state(engine: Arc<Engine>, cfg: &WebConfig) -> Result<Arc<State>, Strin
         cache: Mutex::new(HashMap::new()),
         cache_bytes,
         gates: Mutex::new(HashMap::new()),
-        boards: Mutex::new(Memo::new(8)),
-        overalls: Mutex::new(Memo::new(3)),
+        memo: Mutex::new(Memo::new(cache_bytes)),
+        heavy: Slots::new(HEAVY_AT_ONCE),
         names: Mutex::new(None),
         sessions: Mutex::new(sessions),
         login_fails: Mutex::new(HashMap::new()),
@@ -820,14 +812,14 @@ fn build_response(secure: bool, status: u16, ctype: &str, body: Bytes, extra: &[
     builder.body(Full::new(body)).unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
-fn send_gzip_or_plain(secure: bool, accept_gzip: bool, status: u16, ctype: &str, gz: &[u8], raw_opt: Option<&[u8]>, extra: &[(&str, String)]) -> Response<Full<Bytes>> {
+fn send_gzip_or_plain(secure: bool, accept_gzip: bool, status: u16, ctype: &str, gz: &Bytes, raw_opt: Option<&Bytes>, extra: &[(&str, String)]) -> Response<Full<Bytes>> {
     let mut hs: Vec<(&str, String)> = extra.to_vec();
     hs.push(("Vary", "Accept-Encoding".into()));
     if accept_gzip {
         hs.push(("Content-Encoding", "gzip".into()));
-        build_response(secure, status, ctype, Bytes::copy_from_slice(gz), &hs)
+        build_response(secure, status, ctype, gz.clone(), &hs)
     } else if let Some(raw) = raw_opt {
-        build_response(secure, status, ctype, Bytes::copy_from_slice(raw), &hs)
+        build_response(secure, status, ctype, raw.clone(), &hs)
     } else {
         let raw = gunzip(gz).unwrap_or_default();
         build_response(secure, status, ctype, Bytes::from(raw), &hs)
@@ -1299,7 +1291,8 @@ async fn handle_async(state: &Arc<State>, req: Request<Incoming>, peer: Option<I
     };
 
     let Ok(Ok(permit)) = timeout(BLOCKING_WAIT_TIMEOUT, state.blocking_sem.clone().acquire_owned()).await else {
-        return err_resp(secure, head.accept_gzip, 503, "服务忙，请稍后重试");
+        let (code, msg) = busy();
+        return err_resp(secure, head.accept_gzip, code, &msg);
     };
     let st = state.clone();
     let accept_gz = head.accept_gzip;
@@ -1307,7 +1300,7 @@ async fn handle_async(state: &Arc<State>, req: Request<Incoming>, peer: Option<I
         let _permit = permit;
         match catch_unwind(AssertUnwindSafe(|| api(&st, &head.method, &head.path, &head.query, req_body.as_deref()))) {
             Ok(Ok(Reply::Json(v))) => json_resp(secure, accept_gz, 200, &v),
-            Ok(Ok(Reply::Cached(b))) => send_gzip_or_plain(secure, accept_gz, 200, "application/json; charset=utf-8", &b.gz, None, &[("Cache-Control", "no-store".into())]),
+            Ok(Ok(Reply::Cached(gz))) => send_gzip_or_plain(secure, accept_gz, 200, "application/json; charset=utf-8", &gz, None, &[("Cache-Control", "no-store".into())]),
             Ok(Ok(Reply::Csv(name, body))) => build_response(
                 secure,
                 200,
@@ -1420,7 +1413,8 @@ fn handle_login_blocking(state: &State, ip: Option<IpAddr>, raw: &str, secure: b
 
 enum Reply {
     Json(Value),
-    Cached(Arc<Body>),
+    /// 压缩好的 JSON
+    Cached(Bytes),
     Csv(String, String),
 }
 
@@ -1428,6 +1422,9 @@ type ApiResult = Result<Reply, (u16, String)>;
 
 fn bad(msg: impl Into<String>) -> (u16, String) {
     (400, msg.into())
+}
+fn busy() -> (u16, String) {
+    (503, "服务忙，请稍后重试".into())
 }
 fn ise_log(ctx: &str, e: impl std::fmt::Display) -> (u16, String) {
     crate::log_ts("看板", &format!("{ctx}: {e}"));
@@ -1488,73 +1485,47 @@ fn gate(state: &State, key: &str) -> Arc<Mutex<()>> {
     g.entry(key.to_string()).or_default().clone()
 }
 
-/// 贴上钱包类型, 序列化、压缩(gzip 1 档降低重贴延迟与内存)
-fn finish(state: &State, mut v: Value) -> (u64, Arc<Body>) {
+/// 还能用的结果: 数据没变的(钱包类型有新的, 过一阵才重新贴), 或者数据变了但刚算出来不久的
+fn cache_hit(state: &State, key: &str, fp: &str) -> Option<Bytes> {
     let kver = state.engine.kinds_ver.load(Ordering::Relaxed);
-    tag_kinds(&mut v, &state.engine.wallet_kinds());
-    let json = serde_json::to_vec(&v).unwrap_or_default();
-    let gz = gzip(&json, 1);
-    (kver, Arc::new(Body { gz: Arc::new(gz) }))
-}
-
-fn cache_hit(state: &State, key: &str, fp: &str) -> Option<Arc<Body>> {
-    let now = Clock::now();
-    let kver = state.engine.kinds_ver.load(Ordering::Relaxed);
-    let plain_gz = {
-        let mut c = lock(&state.cache);
-        let e = c.get_mut(key)?;
-        if e.fp != fp {
-            return None;
-        }
-        e.used = now;
-        if e.kver == kver || now - e.tagged_at < RETAG_SECS {
-            return Some(e.body.clone());
-        }
-        // 钱包类型有新的: 这一个线程去重新贴, 别的先用旧的
-        e.tagged_at = now;
-        e.plain_gz.clone()
-    };
-    let raw = gunzip(&plain_gz)?;
-    let v: Value = serde_json::from_slice(&raw).ok()?;
-    let (kv, body) = finish(state, v);
     let mut c = lock(&state.cache);
-    if let Some(e) = c.get_mut(key) {
-        if e.fp == fp {
-            e.kver = kv;
-            e.body = body.clone();
-        }
+    let e = c.get_mut(key)?;
+    let age = e.made.elapsed();
+    let good = e.fp == fp && (e.kver == kver || age < RETAG);
+    if !good && age >= (e.took * REUSE_TIMES).min(REUSE_MAX) {
+        return None;
     }
-    Some(body)
+    e.used = Instant::now();
+    Some(e.gz.clone())
 }
 
-/// 大接口的缓存: fp(数据指纹)没变就直接用上次的结果; 同一个 key 同时只算一次; 内存仅存压缩字节
-fn cached(state: &State, key: String, fp: String, compute: impl FnOnce() -> Result<Value, (u16, String)>) -> ApiResult {
-    if let Some(b) = cache_hit(state, &key, &fp) {
-        return Ok(Reply::Cached(b));
+/// 大接口的缓存: fp(数据指纹)没变就直接用上次的结果; 同一个 key 同时只算一次。边算边写边压缩, 只留压缩过的
+fn cached(state: &State, key: String, fp: String, compute: impl FnOnce(&mut Out) -> Result<(), (u16, String)>) -> ApiResult {
+    if let Some(gz) = cache_hit(state, &key, &fp) {
+        return Ok(Reply::Cached(gz));
     }
     let g = gate(state, &key);
     let _g = lock(&g);
-    if let Some(b) = cache_hit(state, &key, &fp) {
-        return Ok(Reply::Cached(b));
+    if let Some(gz) = cache_hit(state, &key, &fp) {
+        return Ok(Reply::Cached(gz));
     }
-    let v = compute()?;
-    let plain = serde_json::to_vec(&v).unwrap_or_default();
-    let plain_gz = Arc::new(gzip(&plain, 1));
-    drop(plain);
-    let (kver, body) = finish(state, v);
-    let entry = Entry { fp, kver, tagged_at: Clock::now(), used: Clock::now(), plain_gz, body: body.clone() };
-    if entry.bytes() <= state.cache_bytes {
+    let began = Instant::now();
+    let kver = state.engine.kinds_ver.load(Ordering::Relaxed);
+    let kinds = state.engine.wallet_kinds();
+    let mut out = Out::new(&kinds);
+    compute(&mut out)?;
+    let gz = Bytes::from(out.finish().map_err(|e| ise_log("写结果失败", e))?);
+    let now = Instant::now();
+    if gz.len() <= state.cache_bytes {
         let mut c = lock(&state.cache);
-        c.insert(key, entry);
-        let mut total: usize = c.values().map(Entry::bytes).sum();
-        while total > state.cache_bytes && !c.is_empty() {
+        c.insert(key, Entry { fp, kver, made: now, took: now - began, used: now, gz: gz.clone() });
+        let mut total: usize = c.values().map(|e| e.gz.len()).sum();
+        while total > state.cache_bytes {
             let Some(oldest) = c.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) else { break };
-            if let Some(e) = c.remove(&oldest) {
-                total -= e.bytes();
-            }
+            total -= c.remove(&oldest).map(|e| e.gz.len()).unwrap_or(0);
         }
     }
-    Ok(Reply::Cached(body))
+    Ok(Reply::Cached(gz))
 }
 
 /// 全部昵称(改了才重读, 最多 30 秒一次, 加 gate 防并发惊群)
@@ -1579,40 +1550,56 @@ fn all_names(state: &State, st: &Store) -> Result<Arc<HashMap<String, String>>, 
     Ok(m)
 }
 
-/// 一个市场一段日期的合计(数据没变就复用)
-fn board_data(state: &State, st: &Store, m: &Market, d1: &str, d2: &str, stamp: &str) -> Result<Arc<BoardData>, (u16, String)> {
-    let key = format!("{}|{d1}|{d2}", m.key);
-    if let Some(b) = lock(&state.boards).get(&key, stamp) {
-        return Ok(b);
+/// 算好的合计: 数据(指纹)没变就接着用, 同一份同时只算一次; 好几天的排队算。`load` 给出内容和大约多少字节
+fn summed<T: Any + Send + Sync>(state: &State, key: String, stamp: &str, days: usize, load: impl FnOnce() -> crate::store::Result<(T, usize)>) -> Result<Arc<T>, (u16, String)> {
+    if let Some(v) = lock(&state.memo).get(&key, stamp) {
+        return Ok(v);
     }
-    let g = gate(state, &format!("board-data|{key}"));
+    let g = gate(state, &format!("sum|{key}"));
     let _g = lock(&g);
-    if let Some(b) = lock(&state.boards).get(&key, stamp) {
-        return Ok(b);
+    if let Some(v) = lock(&state.memo).get(&key, stamp) {
+        return Ok(v);
     }
-    let rows = st.board(m.key, d1, d2).map_err(dbe)?;
-    let days = st.day_hours(m.key, d1, d2).map_err(dbe)?;
-    let styles = crate::style::of_board(&rows, &days);
-    let index = rows.iter().enumerate().map(|(i, a)| (a.wallet.clone(), i)).collect();
-    let b = Arc::new(BoardData { rows, days, styles, index });
-    lock(&state.boards).put(key, stamp.to_string(), b.clone());
-    Ok(b)
+    let slot = match days > HEAVY_DAYS {
+        true => Some(state.heavy.take(BLOCKING_WAIT_TIMEOUT).ok_or_else(busy)?),
+        false => None,
+    };
+    let (v, bytes) = load().map_err(dbe)?;
+    let v = Arc::new(v);
+    lock(&state.memo).put(key, stamp.to_string(), bytes, v.clone());
+    if slot.is_some() {
+        give_back();
+    }
+    Ok(v)
 }
 
-/// 全部市场每个 (市场, 地址) 的合计(数据没变就复用)
-fn overall_rows(state: &State, st: &Store, d1: &str, d2: &str, stamp: &str) -> Result<OverallRows, (u16, String)> {
-    let key = format!("{d1}|{d2}");
-    if let Some(b) = lock(&state.overalls).get(&key, stamp) {
-        return Ok(b);
+/// 大查询用过的内存还给系统: 系统的内存分配器自己不急着还, 多看几个日期段就像一直在涨
+fn give_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: 没有前提条件, 别的线程正在分配内存也可以调用(它自己会加锁)
+    unsafe {
+        libc::malloc_trim(0);
     }
-    let g = gate(state, &format!("overall-rows|{key}"));
-    let _g = lock(&g);
-    if let Some(b) = lock(&state.overalls).get(&key, stamp) {
-        return Ok(b);
-    }
-    let rows = Arc::new(st.overall(d1, d2).map_err(dbe)?);
-    lock(&state.overalls).put(key, stamp.to_string(), rows.clone());
-    Ok(rows)
+}
+
+/// 一个市场一段日期的排行榜
+fn board_data(state: &State, st: &Store, m: &Market, d1: &str, d2: &str, stamp: &str) -> Result<Arc<Board>, (u16, String)> {
+    let days = Clock::days_between(d1, d2).len();
+    summed(state, format!("board|{}|{d1}|{d2}", m.key), stamp, days, || {
+        let b = Board::load(st, m.key, d1, d2)?;
+        let n = b.bytes();
+        Ok((b, n))
+    })
+}
+
+/// 全部市场合起来
+fn overall_data(state: &State, st: &Store, d1: &str, d2: &str, stamp: &str) -> Result<Arc<Overall>, (u16, String)> {
+    let days = Clock::days_between(d1, d2).len();
+    summed(state, format!("overall|{d1}|{d2}"), stamp, days, || {
+        let o = Overall::load(st, &state.engine.markets, d1, d2)?;
+        let n = o.bytes();
+        Ok((o, n))
+    })
 }
 
 /// 校验读取 JSON 文件: 仅 NotFound 返回默认值, 解析失败或磁盘 I/O 出错返回 Err 防止覆盖原数据
@@ -1813,12 +1800,11 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             let st = store(state)?;
             let p = progress(&st, m, &d1, &d2)?;
             let fp = p.to_string();
-            cached(state, format!("board|{}|{d1}|{d2}", m.key), fp, || {
+            cached(state, format!("board|{}|{d1}|{d2}", m.key), fp, |out| {
                 let bd = board_data(state, &st, m, &d1, &d2, &stamp_of(&p))?;
                 let names = all_names(state, &st)?;
-                let mut v = report::board_json(m, &d1, &d2, &bd.rows, &bd.styles, &names);
-                v["progress"] = p.clone();
-                Ok(v)
+                let page = bd.json(m, &d1, &d2, &names, &p);
+                out.write(&page).map_err(|e| ise_log("写排行榜失败", e))
             })
         }
         (&Method::GET, "/api/overall") => {
@@ -1831,12 +1817,17 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             };
             let stamp = report::stamp_all(&st, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
             let key = format!("overall|{d1}|{d2}|{}", address.clone().unwrap_or_default());
-            cached(state, key, stamp.clone(), || {
-                let rows = overall_rows(state, &st, &d1, &d2, &stamp)?;
+            cached(state, key, stamp.clone(), |out| {
+                let all = overall_data(state, &st, &d1, &d2, &stamp)?;
                 let names = all_names(state, &st)?;
-                let mut v = report::overall(&st, &engine.markets, &d1, &d2, address.as_deref(), &rows, &names).map_err(|e| ise_log("算全市场失败", e))?;
-                v["stamp_all"] = json!(stamp);
-                Ok(v)
+                let done = match &address {
+                    Some(w) => out.write(&all.one(&st, &engine.markets, (&d1, &d2), w, &names, &stamp).map_err(dbe)?),
+                    None => {
+                        let page = all.json(&st, &engine.markets, (&d1, &d2), &names, &stamp).map_err(dbe)?;
+                        out.write(&page)
+                    }
+                };
+                done.map_err(|e| ise_log("写全部市场失败", e))
             })
         }
         (&Method::GET, "/api/address") => {
@@ -1848,10 +1839,10 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             let wallet = resolve_wallet(state, &st, &text).ok_or_else(|| bad(format!("找不到这个地址或名字: {text}")))?;
             // 指纹先读、数据后读(下面几个接口也是): 中间正好有新数据时, 页面至多多刷新一次, 不会拿着旧数据配新指纹、再也不刷新
             let p = progress(&st, m, &d1, &d2)?;
-            let mut v = report::address(&st, &engine.clock, &wallet, m, &d1, &d2).map_err(|e| ise_log("算地址页失败", e))?;
+            let mut v = report::address(&st, &engine.clock, &wallet, &engine.markets, m, &d1, &d2).map_err(|e| ise_log("算地址页失败", e))?;
             let bd = board_data(state, &st, m, &d1, &d2, &stamp_of(&p))?;
-            let in_board = bd.index.contains_key(&wallet);
-            if let Some(&i) = bd.index.get(&wallet) {
+            let at = bd.find(&wallet);
+            if let Some(i) = at {
                 v["rank"] = json!(i + 1);
                 let mt = crate::style::metrics(&bd.rows[i], &bd.days);
                 v["style"] = crate::style::detail(&mt, &crate::style::classify(&mt));
@@ -1861,7 +1852,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             v["remark"] = json!(remarks(state).get(&wallet).cloned().unwrap_or_default());
             v["watched"] = json!(watchlist(state).iter().any(|w| w.wallet == wallet));
             v["progress"] = p;
-            let has_w = in_board || st.has_wallet(&wallet).unwrap_or(false);
+            let has_w = at.is_some() || st.has_wallet(&wallet).unwrap_or(false);
             // 释放 SQLite 连接后再发起外部 RPC 请求
             drop(st);
             let kinds = if has_w {
@@ -2018,21 +2009,15 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             engine.want(Some(m), &d1, &d2);
             let p = progress(&st, m, &d1, &d2)?;
             let key = format!("versus|{wallet}|{}|{d1}|{d2}|{}|{lite}", m.key, slug.clone().unwrap_or_default());
-            cached(state, key, p.to_string(), || {
+            cached(state, key, p.to_string(), |out| {
                 let rounds: Vec<_> = st
                     .wallet_rounds(&wallet, &d1, &d2)
                     .map_err(dbe)?
                     .into_iter()
                     .filter(|(r, _, _)| r.market == m.key && slug.as_ref().map(|s| *s == r.slug).unwrap_or(true))
                     .collect();
-                let mut v = if lite {
-                    let empty_styles = Styles::new();
-                    crate::versus::analyze(&st, &wallet, &rounds, &[], &empty_styles, 0)
-                } else {
-                    let bd = board_data(state, &st, m, &d1, &d2, &stamp_of(&p))?;
-                    crate::versus::analyze(&st, &wallet, &rounds, &bd.rows, &bd.styles, 3000)
-                }
-                .map_err(|e| ise_log("算对手方失败", e))?;
+                let bd = if lite { None } else { Some(board_data(state, &st, m, &d1, &d2, &stamp_of(&p))?) };
+                let mut v = crate::versus::analyze(&st, &wallet, &rounds, bd.as_deref(), 3000).map_err(|e| ise_log("算对手方失败", e))?;
                 v["market"] = json!(m.key);
                 v["from"] = json!(d1);
                 v["to"] = json!(d2);
@@ -2041,7 +2026,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                 if v["missing"].as_u64().unwrap_or(0) > 0 {
                     engine.poke();
                 }
-                Ok(v)
+                out.write(&v).map_err(|e| ise_log("写对手方失败", e))
             })
         }
         (&Method::GET, "/api/watch") => {
@@ -2065,7 +2050,9 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             if all_markets {
                 let stamp = report::stamp_all(&st, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
                 let gaps = report::gaps(&st, &engine.markets, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
-                let per = st.wallets_by_market(&wallets, &d1, &d2).map_err(dbe)?;
+                let mut per = st.wallets_by_market(&wallets, &d1, &d2).map_err(dbe)?;
+                // 看板没管的市场不算(和全部市场、地址页一样)
+                per.retain(|(k, _)| engine.markets.iter().any(|m| m.key == k));
                 drop(st);
                 let kinds = if check_ws.is_empty() {
                     engine.wallet_kinds()
@@ -2117,7 +2104,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             let rows: Vec<Value> = list
                 .iter()
                 .map(|w| {
-                    let pos = bd.index.get(&w.wallet).copied();
+                    let pos = bd.find(&w.wallet);
                     let a = pos.map(|i| &bd.rows[i]);
                     json!({
                         "wallet": w.wallet, "note": w.note, "added": w.added,
@@ -2261,7 +2248,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             out.push_str("名次,地址,备注名,昵称,盈亏(USDC),成交额,轮数,赚钱的轮数,胜率,估算手续费,挂单成交额,吃单成交额,盘前成交额,交易类型,钱包类型\n");
             for (i, a) in bd.rows.iter().enumerate() {
                 let w = a.wallet.as_str();
-                let style = bd.styles.get(w);
+                let style = bd.styles[i];
                 out.push_str(&format!(
                     "{},{},{},{},{:.4},{:.2},{},{},{:.1}%,{:.4},{:.2},{:.2},{:.2},{}{},{}\n",
                     i + 1,
@@ -2277,8 +2264,8 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                     a.maker,
                     a.taker,
                     a.pre_volume(),
-                    crate::style::name(style.map(|s| s.0).unwrap_or("")),
-                    if style.map(|s| s.1) == Some("weak") { "(仅供参考)" } else { "" },
+                    crate::style::name(style.0),
+                    if style.1 == "weak" { "(仅供参考)" } else { "" },
                     crate::chain::name(kinds.get(w).map(String::as_str).unwrap_or("")),
                 ));
             }
@@ -2303,6 +2290,9 @@ pub fn csv_cell(s: &str) -> String {
         s
     }
 }
+
+#[cfg(test)]
+mod e2e;
 
 #[cfg(test)]
 mod tests {

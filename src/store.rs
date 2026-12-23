@@ -217,14 +217,46 @@ pub struct Agg {
     /// 开盘前成交的金额: 吃单的、挂单的(盘前成交额)
     pub taker_pre: f64,
     pub maker_pre: f64,
-    /// 有成交的日子(逗号隔开)
-    pub days: String,
+    /// 有成交的日子: 第 i 位是这段日期的第 i 天(最多 60 天)
+    pub days: u64,
 }
 
 impl Agg {
     /// 盘前成交额(和 volume 同一个口径: 挂单 + 吃单)
     pub fn pre_volume(&self) -> f64 {
         self.taker_pre + self.maker_pre
+    }
+}
+
+/// 一个市场里一个地址的合计, 只有"全部市场"要用的几列(几十万个, 越小越好)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Total {
+    pub pnl: f64,
+    pub volume: f64,
+    pub fee: f64,
+    pub maker: f64,
+    pub taker: f64,
+    pub taker_pre: f64,
+    pub maker_pre: f64,
+    pub rounds: u32,
+    pub wins: u32,
+}
+
+impl Total {
+    /// 盘前成交额(和 volume 同一个口径: 挂单 + 吃单)
+    pub fn pre_volume(&self) -> f64 {
+        self.taker_pre + self.maker_pre
+    }
+    pub fn add(&mut self, t: &Total) {
+        self.pnl += t.pnl;
+        self.volume += t.volume;
+        self.fee += t.fee;
+        self.maker += t.maker;
+        self.taker += t.taker;
+        self.taker_pre += t.taker_pre;
+        self.maker_pre += t.maker_pre;
+        self.rounds += t.rounds;
+        self.wins += t.wins;
     }
 }
 
@@ -378,10 +410,15 @@ const DAY_AGG: &str = "SUM(p.pnl), SUM(p.taker_usd + p.maker_usd), COUNT(*), SUM
     COUNT(DISTINCT r.start_ts / 3600),
     SUM(p.taker_pre), SUM(p.maker_pre)";
 
-/// 把每天的合计再加起来(钟点数: 每个钟点只属于一天, 各天加起来就是一共几个钟点; 半点时区会多算一点点)
-const AGG_SELECT: &str = "SUM(pnl), SUM(volume), SUM(rounds), SUM(wins), SUM(fee), SUM(maker), SUM(taker), MIN(first_ts), MAX(last_ts),
-    SUM(buy), SUM(sell), SUM(buy_sh), SUM(buy_pre), SUM(buy_late), SUM(both_rounds), SUM(sold_rounds), SUM(pair_rounds), SUM(pair_low),
-    SUM(taker_rounds), SUM(hours), SUM(taker_pre), SUM(maker_pre), GROUP_CONCAT(day)";
+/// 把每天的合计再加起来(钟点数: 每个钟点只属于一天, 各天加起来就是一共几个钟点; 半点时区会多算一点点)。
+/// `first`: SQL 里第一天是哪个参数; 最后一列是哪几天有成交(一天一位, 每天只有一行, 加起来就是并起来)
+fn agg_select(first: &str) -> String {
+    format!(
+        "SUM(pnl), SUM(volume), SUM(rounds), SUM(wins), SUM(fee), SUM(maker), SUM(taker), MIN(first_ts), MAX(last_ts),
+         SUM(buy), SUM(sell), SUM(buy_sh), SUM(buy_pre), SUM(buy_late), SUM(both_rounds), SUM(sold_rounds), SUM(pair_rounds), SUM(pair_low),
+         SUM(taker_rounds), SUM(hours), SUM(taker_pre), SUM(maker_pre), SUM(1 << (julianday(day) - julianday({first})))"
+    )
+}
 
 /// 一轮里每个地址开盘前成交的金额: 地址序号(`Tape::wallets`) → (吃单, 挂单); 和 pnl::aggregate 同一条: 成交时间早于开盘
 fn pre_of(t: &Tape, start_ts: i64) -> HashMap<u32, (f64, f64)> {
@@ -433,7 +470,7 @@ fn agg_from(row: &rusqlite::Row<'_>, wallet_at: usize, at: usize) -> Result<Agg>
         active_hours: row.get(at + 19)?,
         taker_pre: row.get(at + 20)?,
         maker_pre: row.get(at + 21)?,
-        days: row.get::<_, Option<String>>(at + 22)?.unwrap_or_default(),
+        days: row.get::<_, i64>(at + 22)? as u64,
     })
 }
 
@@ -1426,19 +1463,41 @@ impl Store {
     /// 一个市场在 [d1, d2] 里每个地址的合计(按盈亏从高到低)
     pub fn board(&self, market: &str, d1: &str, d2: &str) -> Result<Vec<Agg>> {
         let src = day_rows("market = ?1 AND day BETWEEN ?2 AND ?3", "r.market = ?1 AND r.day BETWEEN ?2 AND ?3", "CROSS JOIN");
-        let sql = format!("SELECT wallet, {AGG_SELECT} FROM ({src}) GROUP BY wallet ORDER BY SUM(pnl) DESC");
+        let sql = format!("SELECT wallet, {} FROM ({src}) GROUP BY wallet ORDER BY SUM(pnl) DESC", agg_select("?2"));
         let mut st = self.conn.prepare_cached(&sql)?;
         let it = st.query_map(params![market, d1, d2], |r| agg_from(r, 0, 1))?;
         it.collect()
     }
 
-    /// 全部市场在 [d1, d2] 里每个 (市场, 地址) 的合计
-    pub fn overall(&self, d1: &str, d2: &str) -> Result<Vec<(String, Agg)>> {
-        let src = day_rows("day BETWEEN ?1 AND ?2", "r.day BETWEEN ?1 AND ?2", "CROSS JOIN");
-        let sql = format!("SELECT market, wallet, {AGG_SELECT} FROM ({src}) GROUP BY market, wallet");
-        let mut st = self.conn.prepare_cached(&sql)?;
-        let it = st.query_map(params![d1, d2], |r| Ok((r.get::<_, String>(0)?, agg_from(r, 1, 2)?)))?;
-        it.collect()
+    /// 一个市场在 [d1, d2] 里每个地址的合计(按地址排), 一行一行交给 f, 不一次全读进内存
+    pub fn each_total(&self, market: &str, d1: &str, d2: &str, mut f: impl FnMut(&str, Total)) -> Result<()> {
+        let src = day_rows("market = ?1 AND day BETWEEN ?2 AND ?3", "r.market = ?1 AND r.day BETWEEN ?2 AND ?3", "CROSS JOIN");
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT wallet, SUM(pnl), SUM(volume), SUM(fee), SUM(maker), SUM(taker), SUM(taker_pre), SUM(maker_pre), SUM(rounds), SUM(wins)
+             FROM ({src}) GROUP BY wallet"
+        ))?;
+        let mut rows = st.query(params![market, d1, d2])?;
+        while let Some(r) = rows.next()? {
+            let t = Total {
+                pnl: r.get(1)?,
+                volume: r.get(2)?,
+                fee: r.get(3)?,
+                maker: r.get(4)?,
+                taker: r.get(5)?,
+                taker_pre: r.get(6)?,
+                maker_pre: r.get(7)?,
+                rounds: r.get(8)?,
+                wins: r.get(9)?,
+            };
+            f(r.get_ref(0)?.as_str()?, t);
+        }
+        Ok(())
+    }
+
+    /// 里面的几次查询看到的是同一时刻的数据(同步正好在写, 也不会一半新一半旧)
+    pub fn snapshot<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _tx = self.conn.unchecked_transaction()?;
+        f()
     }
 
     /// 几个地址在 [d1, d2] 里每个 (市场, 地址) 的合计(观察列表"全部市场"用); 分批查避免超 SQLite 参数上限
@@ -1456,7 +1515,7 @@ impl Store {
                 &format!("p.wallet IN ({marks}) AND r.day BETWEEN ?{a} AND ?{b}"),
                 "JOIN",
             );
-            let sql = format!("SELECT market, wallet, {AGG_SELECT} FROM ({src}) GROUP BY market, wallet");
+            let sql = format!("SELECT market, wallet, {} FROM ({src}) GROUP BY market, wallet", agg_select(&format!("?{a}")));
             let mut st = self.conn.prepare(&sql)?;
             let mut args: Vec<&dyn rusqlite::ToSql> = chunk.iter().map(|w| w as &dyn rusqlite::ToSql).collect();
             args.push(&d1);
@@ -1478,14 +1537,15 @@ impl Store {
         it.collect()
     }
 
-    /// 一个市场在 [d1, d2] 里每天统计好的轮数、这些轮次开盘落在几个钟点里(判断"程序化押方向"用)
-    pub fn day_hours(&self, market: &str, d1: &str, d2: &str) -> Result<HashMap<String, (i64, i64)>> {
+    /// 一个市场在 [d1, d2] 里每天统计好的轮数、这些轮次开盘落在几个钟点里(判断"程序化押方向"用); 从 d1 起一天一个
+    pub fn day_hours(&self, market: &str, d1: &str, d2: &str) -> Result<Vec<(i64, i64)>> {
         let mut st = self.conn.prepare_cached(
             "SELECT day, COUNT(*), COUNT(DISTINCT start_ts / 3600) FROM rounds
              WHERE market = ?1 AND day BETWEEN ?2 AND ?3 AND fetched = 1 GROUP BY day",
         )?;
         let it = st.query_map(params![market, d1, d2], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?;
-        it.collect()
+        let by: HashMap<String, (i64, i64)> = it.collect::<Result<_>>()?;
+        Ok(Clock::days_between(d1, d2).iter().map(|d| by.get(d).copied().unwrap_or_default()).collect())
     }
 
     /// 每个市场在 [d1, d2] 里的轮次情况
@@ -1702,8 +1762,9 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].1.buy_sh[0], 10.0);
         assert_eq!(s.wallet_by_name("ALICE").unwrap().as_deref(), Some("0xa"));
-        let ov = s.overall(&day, &day).unwrap();
-        assert_eq!(ov.len(), 2);
+        let mut seen = Vec::new();
+        s.each_total("btc-updown-5m", &day, &day, |w, t| seen.push((w.to_string(), t.pnl, t.rounds, t.wins))).unwrap();
+        assert_eq!(seen, [("0xa".to_string(), 4.0, 1, 1), ("0xb".to_string(), 0.0, 1, 0)]);
     }
 
     #[test]

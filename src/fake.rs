@@ -6,7 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use serde_json::{json, Value};
+
 use crate::sync::lock;
+
+pub const WA: &str = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
+pub const WB: &str = "0x1111111111111111111111111111111111111111";
+pub const WC: &str = "0x2222222222222222222222222222222222222222";
 
 pub struct Reply {
     pub status: u16,
@@ -15,7 +21,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    pub fn json(v: serde_json::Value) -> Reply {
+    pub fn json(v: Value) -> Reply {
         Reply { status: 200, headers: Vec::new(), body: v.to_string() }
     }
     pub fn status(status: u16) -> Reply {
@@ -101,4 +107,44 @@ fn serve(mut s: TcpStream, seen: &Mutex<Vec<String>>, answer: &(dyn Fn(&str) -> 
 pub fn param(target: &str, key: &str) -> String {
     let q = target.split_once('?').map(|(_, q)| q).unwrap_or("");
     q.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| v.to_string()).unwrap_or_default()
+}
+
+/// 按 slug 问的是哪几轮
+pub fn asked_slugs(u: &str) -> Vec<String> {
+    u.split(['?', '&']).filter_map(|p| p.strip_prefix("slug=")).map(str::to_string).collect()
+}
+
+/// 按时间戳命名的一轮在 Gamma 里的样子; `up`: 结算了 Up 赢没赢, 没结算是 None; `volume`: 成交了几份(只算吃单)
+pub fn event(slug: &str, up: Option<bool>, volume: f64) -> Value {
+    let price = match up {
+        Some(true) => "[\"1\", \"0\"]",
+        Some(false) => "[\"0\", \"1\"]",
+        None => "[\"0.5\", \"0.5\"]",
+    };
+    json!({"id": slug, "slug": slug, "title": "", "markets": [{
+        "conditionId": cond(slug), "outcomes": "[\"Up\", \"Down\"]", "outcomePrices": price, "clobTokenIds": "[\"1\", \"2\"]",
+        "closed": up.is_some(), "resolutionStatus": if up.is_some() { "resolved" } else { "" }, "volume": volume.to_string(),
+        "feesEnabled": true, "feeSchedule": {"rate": 0.07, "exponent": 1}}]})
+}
+
+pub fn cond(slug: &str) -> String {
+    format!("0x{}", slug.bytes().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// 一笔撮合: 第一行是吃单的, 后面是和它成交的挂单方; 每行是(地址, 买还是卖, Up 是 0 / Down 是 1, 份数, 价格)
+pub fn trade(slug: &str, at: i64, rows: &[(&str, &str, i64, f64, f64)]) -> Vec<Value> {
+    rows.iter()
+        .enumerate()
+        .map(|(i, (w, side, outcome, size, price))| {
+            json!({"proxy_wallet": w, "side": side, "condition_id": cond(slug), "outcome_index": outcome, "size": size, "price": price,
+                   "timestamp": at, "transaction_hash": format!("0xt{at}"), "slug": slug, "taker": i == 0})
+        })
+        .collect()
+}
+
+/// 假的成交接口: 问的是哪几轮就给哪几轮的; `taker_only` 只给吃单的
+pub fn trades_reply(u: &str, all: &[Value]) -> Reply {
+    let (want, taker) = (param(u, "condition"), param(u, "taker_only") == "true");
+    let rows: Vec<&Value> = all.iter().filter(|r| want.split(',').any(|c| r["condition_id"] == c) && (!taker || r["taker"] == true)).collect();
+    Reply::json(json!({"data": rows, "pagination": null}))
 }

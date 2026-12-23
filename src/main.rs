@@ -6,6 +6,7 @@
 
 mod api;
 mod audit;
+mod board;
 mod chain;
 mod clock;
 mod disk;
@@ -13,6 +14,8 @@ mod disk;
 mod fake;
 mod live;
 mod markets;
+mod out;
+mod overall;
 mod pnl;
 mod report;
 mod store;
@@ -116,7 +119,7 @@ struct WebArgs {
     /// 网页服务处理线程数
     #[arg(long, env = "POLY_WEB_THREADS", default_value_t = 16)]
     web_threads: usize,
-    /// 网页大查询响应缓存内存上限(MB, 16-512)
+    /// 网页大查询的缓存最多占多少内存(MB, 16-512): 算好的合计、压缩好的响应各不超过这么多
     #[arg(long, env = "POLY_CACHE_MB", default_value_t = 96)]
     cache_mb: usize,
 }
@@ -406,8 +409,10 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
         }
         eprintln!("补算盘前成交额: 还剩 {left} 轮 ……");
     }
-    let v = report::board(&store, m, &first, &end)?;
     let prog = report::progress(&store, m, &first, &end, Clock::now())?;
+    let board = board::Board::load(&store, m.key, &first, &end).map_err(|e| format!("读缓存出错: {e}"))?;
+    let names = store.all_names().map_err(|e| format!("读缓存出错: {e}"))?;
+    let v = serde_json::to_value(board.json(m, &first, &end, &names, &prog)).map_err(|e| e.to_string())?;
     let rows = v["rows"].as_array().cloned().unwrap_or_default();
     println!(
         "\nPolymarket {}  {}{}  (时区 {})",

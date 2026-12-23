@@ -1050,7 +1050,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{param, Fake, Reply};
+    use crate::fake::{asked_slugs, event, param, trade, trades_reply, Fake, Reply, WA, WB, WC};
     use crate::markets::find;
     use serde_json::{json, Value};
     use std::path::Path;
@@ -1089,34 +1089,9 @@ mod tests {
         e.drain(only, &|_| {}).unwrap()
     }
 
-    const WA: &str = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
-    const WB: &str = "0x1111111111111111111111111111111111111111";
-    const WC: &str = "0x2222222222222222222222222222222222222222";
-
-    /// 按时间戳命名的一轮在 Gamma 里的样子; `up`: 结算了 Up 赢没赢, 没结算是 None
-    fn event(slug: &str, up: Option<bool>, volume: f64) -> Value {
-        let price = match up {
-            Some(true) => "[\"1\", \"0\"]",
-            Some(false) => "[\"0\", \"1\"]",
-            None => "[\"0.5\", \"0.5\"]",
-        };
-        json!({"id": slug, "slug": slug, "title": "", "markets": [{
-            "conditionId": cond(slug), "outcomes": "[\"Up\", \"Down\"]", "outcomePrices": price, "clobTokenIds": "[\"1\", \"2\"]",
-            "closed": up.is_some(), "resolutionStatus": if up.is_some() { "resolved" } else { "" }, "volume": volume.to_string(),
-            "feesEnabled": true, "feeSchedule": {"rate": 0.07, "exponent": 1}}]})
-    }
-
-    fn cond(slug: &str) -> String {
-        format!("0x{}", slug.bytes().map(|b| format!("{b:02x}")).collect::<String>())
-    }
-
     /// 这一轮的成交: 吃单买 100 Up @0.6, 一个挂单方卖 40 Up, 另一个挂单方买 60 Down @0.4
     fn trades_of(slug: &str, at: i64) -> Vec<Value> {
-        let row = |w: &str, side: &str, i: i64, size: f64, price: f64| {
-            json!({"proxy_wallet": w, "side": side, "condition_id": cond(slug), "outcome_index": i, "size": size, "price": price,
-                   "timestamp": at, "transaction_hash": format!("0xt{at}"), "slug": slug})
-        };
-        vec![row(WA, "BUY", 0, 100.0, 0.6), row(WB, "SELL", 0, 40.0, 0.6), row(WC, "BUY", 1, 60.0, 0.4)]
+        trade(slug, at, &[(WA, "BUY", 0, 100.0, 0.6), (WB, "SELL", 0, 40.0, 0.6), (WC, "BUY", 1, 60.0, 0.4)])
     }
 
     fn slug5(start: i64) -> String {
@@ -1131,18 +1106,6 @@ mod tests {
             .map(|tz| Clock::new(tz).unwrap())
             .find(|c| c.bounds(&c.today()).map(|(ds, de)| now - ds > 7200 && de - now > 7200).unwrap_or(false))
             .unwrap()
-    }
-
-    /// 假的成交接口: 问的是哪几轮就给哪几轮的; `taker_only` 只给吃单的
-    fn trades_reply(u: &str, all: &[Value]) -> Reply {
-        let (want, taker) = (param(u, "condition"), param(u, "taker_only") == "true");
-        let rows: Vec<&Value> = all.iter().filter(|r| want.split(',').any(|c| r["condition_id"] == c) && (!taker || r["proxy_wallet"] == WA)).collect();
-        Reply::json(json!({"data": rows, "pagination": null}))
-    }
-
-    /// 按 slug 问的是哪几轮
-    fn asked_slugs(u: &str) -> Vec<String> {
-        u.split(['?', '&']).filter_map(|p| p.strip_prefix("slug=")).map(str::to_string).collect()
     }
 
     /// 假接口 + 只有 BTC 5 分钟一个市场的引擎; 列出来的是 `events()`, 成交是 `trades()`

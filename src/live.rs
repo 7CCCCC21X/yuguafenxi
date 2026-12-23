@@ -42,14 +42,29 @@ struct Kept {
     round: Arc<LiveRound>,
 }
 
-/// 同时最多几个
-struct Slots {
+/// 同时最多几个在干
+pub struct Slots {
     free: Mutex<usize>,
     back: Condvar,
 }
 
 /// 占着的一个名额, 用完自动还
 pub struct Slot<'a>(&'a Slots);
+
+impl Slots {
+    pub fn new(n: usize) -> Slots {
+        Slots { free: Mutex::new(n.max(1)), back: Condvar::new() }
+    }
+    /// 占一个; 满了就等, 等过了 `wait` 还没有是 None
+    pub fn take(&self, wait: Duration) -> Option<Slot<'_>> {
+        let (mut free, _) = self.back.wait_timeout_while(lock(&self.free), wait, |n| *n == 0).unwrap_or_else(|e| e.into_inner());
+        if *free == 0 {
+            return None;
+        }
+        *free -= 1;
+        Some(Slot(self))
+    }
+}
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
@@ -73,19 +88,13 @@ impl Live {
             kept: Mutex::new(VecDeque::new()),
             failed: Mutex::new(HashMap::new()),
             pulling: Mutex::new(HashMap::new()),
-            slots: Slots { free: Mutex::new(slots.max(1)), back: Condvar::new() },
+            slots: Slots::new(slots),
         }
     }
 
     /// 页面要去问接口: 先占个名额, 满了等几秒还没有就算了
     pub fn slot(&self) -> Result<Slot<'_>, LiveErr> {
-        let free = lock(&self.slots.free);
-        let (mut free, _) = self.slots.back.wait_timeout_while(free, SLOT_WAIT, |n| *n == 0).unwrap_or_else(|e| e.into_inner());
-        if *free == 0 {
-            return Err(LiveErr::Busy);
-        }
-        *free -= 1;
-        Ok(Slot(&self.slots))
+        self.slots.take(SLOT_WAIT).ok_or(LiveErr::Busy)
     }
 
     /// 结算以后拉的、对得上的一直能用; 没结算的只用几秒(盘中拉的在结算以后要重新拉)

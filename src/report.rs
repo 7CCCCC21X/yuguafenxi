@@ -8,7 +8,7 @@ use crate::api::Fill;
 use crate::clock::Clock;
 use crate::markets::{self, Market};
 use crate::pnl::Pos;
-use crate::store::{Agg, RoundRow, Store};
+use crate::store::{RoundRow, Store};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -31,25 +31,6 @@ pub fn winner_label(pay: Option<(f64, f64)>) -> Value {
         Some(_) => json!("平"),
         None => Value::Null,
     }
-}
-
-fn agg_json(a: &Agg, names: &HashMap<String, String>, style: Option<&(&str, &str)>) -> Value {
-    json!({
-        "kind": style.map(|s| s.0),
-        "lv": style.map(|s| s.1),
-        "wallet": a.wallet,
-        "name": names.get(&a.wallet).cloned().unwrap_or_default(),
-        "pnl": r4(a.pnl),
-        "volume": r4(a.volume),
-        "pre_volume": r4(a.pre_volume()),
-        "rounds": a.rounds,
-        "wins": a.wins,
-        "fee": r4(a.fee),
-        "maker": r4(a.maker),
-        "taker": r4(a.taker),
-        "first_ts": a.first_ts,
-        "last_ts": a.last_ts,
-    })
 }
 
 /// 一段时间里各个市场的轮次进度
@@ -101,180 +82,6 @@ pub fn stamp_all(store: &Store, d1: &str, d2: &str) -> Result<String> {
     store.rev(None, d1, d2).map_err(e)
 }
 
-/// 排行榜(命令行用; 看板那边会复用算好的合计, 见 board_json)
-pub fn board(store: &Store, m: &Market, d1: &str, d2: &str) -> Result<Value> {
-    let rows = store.board(m.key, d1, d2).map_err(e)?;
-    let names = store.all_names().map_err(e)?;
-    let days = store.day_hours(m.key, d1, d2).map_err(e)?;
-    let styles = crate::style::of_board(&rows, &days);
-    Ok(board_json(m, d1, d2, &rows, &styles, &names))
-}
-
-/// 排行榜 JSON(合计、交易类型、昵称都已经有了)
-pub fn board_json(m: &Market, d1: &str, d2: &str, rows: &[Agg], styles: &HashMap<String, (&'static str, &'static str)>, names: &HashMap<String, String>) -> Value {
-    // 市场的成交额按吃单那一边算(每笔撮合只算一次), 盘前的也是
-    let volume: f64 = rows.iter().map(|a| a.taker).sum();
-    let pre_volume: f64 = rows.iter().map(|a| a.taker_pre).sum();
-    let fees: f64 = rows.iter().map(|a| a.fee).sum();
-    let winners = rows.iter().filter(|a| a.pnl > 0.0).count();
-    let losers = rows.iter().filter(|a| a.pnl < 0.0).count();
-    let gain: f64 = rows.iter().filter(|a| a.pnl > 0.0).map(|a| a.pnl).sum();
-    json!({
-        "market": m.key,
-        "from": d1,
-        "to": d2,
-        "rows": rows.iter().map(|a| agg_json(a, names, styles.get(&a.wallet))).collect::<Vec<_>>(),
-        "summary": {
-            "addresses": rows.len(),
-            "volume": r4(volume),
-            "pre_volume": r4(pre_volume),
-            "fees": r4(fees),
-            "winners": winners,
-            "losers": losers,
-            "gain": r4(gain),
-        }
-    })
-}
-
-/// 全部市场合起来; rows 是 store.overall 的结果(看板会缓存它, 查某个地址时不用再扫一遍)
-pub fn overall(store: &Store, list: &[&'static Market], d1: &str, d2: &str, address: Option<&str>, rows: &[(String, Agg)], names: &HashMap<String, String>) -> Result<Value> {
-    let wanted: HashMap<&str, usize> = list.iter().enumerate().map(|(i, m)| (m.key, i)).collect();
-    #[derive(Default)]
-    struct W {
-        pnl: f64,
-        volume: f64,
-        pre: f64,
-        rounds: i64,
-        wins: i64,
-        fee: f64,
-        maker: f64,
-        taker: f64,
-        /// (市场, 盈亏, 成交额, 轮数, 盘前成交额)
-        markets: Vec<(String, f64, f64, i64, f64)>,
-    }
-    /// 一个市场的合计: 地址数、成交额和盘前成交额(都按吃单那一边算)、手续费
-    #[derive(Default, Clone)]
-    struct M {
-        addrs: usize,
-        volume: f64,
-        pre: f64,
-        fee: f64,
-    }
-    let mut per: HashMap<String, W> = HashMap::new();
-    let mut market_tot: HashMap<String, M> = HashMap::new();
-    for (mk, a) in rows {
-        if !wanted.contains_key(mk.as_str()) {
-            continue;
-        }
-        let w = per.entry(a.wallet.clone()).or_default();
-        w.pnl += a.pnl;
-        w.volume += a.volume;
-        w.pre += a.pre_volume();
-        w.rounds += a.rounds;
-        w.wins += a.wins;
-        w.fee += a.fee;
-        w.maker += a.maker;
-        w.taker += a.taker;
-        w.markets.push((mk.clone(), a.pnl, a.volume, a.rounds, a.pre_volume()));
-        let t = market_tot.entry(mk.clone()).or_default();
-        t.addrs += 1;
-        t.volume += a.taker;
-        t.pre += a.taker_pre;
-        t.fee += a.fee;
-    }
-    // 成交额名次(页面"按成交额"排名用)
-    let mut by_vol: Vec<(&String, f64)> = per.iter().map(|(w, x)| (w, x.volume)).collect();
-    by_vol.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(b.0)));
-    let vrank: HashMap<String, usize> = by_vol.into_iter().enumerate().map(|(i, (w, _))| (w.clone(), i + 1)).collect();
-    let mut list_rows: Vec<(String, W)> = per.into_iter().collect();
-    list_rows.sort_by(|a, b| b.1.pnl.partial_cmp(&a.1.pnl).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
-    let mut out_rows = Vec::with_capacity(if address.is_none() { list_rows.len() } else { 0 });
-    let mut mine = Value::Null;
-    for (i, (wallet, w)) in list_rows.iter_mut().enumerate() {
-        // 只看一个地址时别的地址不用画(名次照样按全部算)
-        let me = address == Some(wallet.as_str());
-        if address.is_some() && !me {
-            continue;
-        }
-        w.markets.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap_or(std::cmp::Ordering::Equal));
-        let row = json!({
-            "rank": i + 1,
-            "vrank": vrank.get(wallet.as_str()).copied().unwrap_or(0),
-            "wallet": wallet,
-            "name": names.get(wallet.as_str()).cloned().unwrap_or_default(),
-            "pnl": r4(w.pnl),
-            "volume": r4(w.volume),
-            "pre_volume": r4(w.pre),
-            "rounds": w.rounds,
-            "wins": w.wins,
-            "fee": r4(w.fee),
-            "maker": r4(w.maker),
-            "taker": r4(w.taker),
-            // 单个地址的每个市场多带一个盘前成交额(地址榜上用不着, 省一点)
-            "markets": w.markets.iter().map(|(m, p, v, n, pre)| if me { json!([m, r4(*p), r4(*v), n, r4(*pre)]) } else { json!([m, r4(*p), r4(*v), n]) }).collect::<Vec<_>>(),
-        });
-        if me {
-            mine = row;
-        } else {
-            out_rows.push(row);
-        }
-    }
-    let summary = store.market_summary(d1, d2).map_err(e)?;
-    let sm: HashMap<String, (i64, i64, i64, f64)> = summary.into_iter().map(|(m, a, b, c, v)| (m, (a, b, c, v))).collect();
-    let listed = store.listed_days_by_market(d1, d2).map_err(e)?;
-    let total_days = Clock::days_between(d1, d2).len() as i64;
-    let markets_json: Vec<Value> = list
-        .iter()
-        .map(|m| {
-            let t = market_tot.get(m.key).cloned().unwrap_or_default();
-            let (total, resolved, fetched, gvol) = sm.get(m.key).cloned().unwrap_or_default();
-            let listed_days = listed.get(m.key).copied().unwrap_or(0);
-            json!({
-                "market": m.key, "label": m.label, "addresses": t.addrs, "volume": r4(t.volume), "pre_volume": r4(t.pre), "fees": r4(t.fee),
-                "rounds": total, "resolved": resolved, "fetched": fetched, "gamma_volume": r4(gvol),
-                "listed_days": listed_days, "total_days": total_days
-            })
-        })
-        .collect();
-    let mut out = json!({ "from": d1, "to": d2, "addresses": list_rows.len(), "markets": markets_json });
-    if let Some(addr) = address {
-        out["address"] = json!(addr);
-        out["me"] = mine;
-        // 每天在各个市场的成交额(和盈亏、盘前成交额)
-        let wr = store.wallet_rounds(addr, d1, d2).map_err(e)?;
-        let mut daily: BTreeMap<String, BTreeMap<String, (f64, f64, f64)>> = BTreeMap::new();
-        for d in Clock::days_between(d1, d2) {
-            daily.entry(d).or_default();
-        }
-        for (r, p, pnl) in &wr {
-            if !wanted.contains_key(r.market.as_str()) {
-                continue;
-            }
-            let e = daily.entry(r.day.clone()).or_default().entry(r.market.clone()).or_default();
-            e.0 += p.volume();
-            e.1 += pnl;
-            e.2 += p.pre_volume();
-        }
-        out["daily"] = Value::Array(
-            daily
-                .into_iter()
-                .rev()
-                .map(|(d, ms)| {
-                    let vol: f64 = ms.values().map(|x| x.0).sum();
-                    let pnl: f64 = ms.values().map(|x| x.1).sum();
-                    let pre: f64 = ms.values().map(|x| x.2).sum();
-                    let mut v: Vec<_> = ms.into_iter().collect();
-                    v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap_or(std::cmp::Ordering::Equal));
-                    json!({"day": d, "volume": r4(vol), "pre_volume": r4(pre), "pnl": r4(pnl), "markets": v.into_iter().map(|(m, (vv, pp, _))| json!([m, r4(vv), r4(pp)])).collect::<Vec<_>>()})
-                })
-                .collect(),
-        );
-    } else {
-        out["rows"] = Value::Array(out_rows);
-    }
-    Ok(out)
-}
-
 fn round_json(r: &RoundRow, p: &Pos, pnl: f64) -> Value {
     json!({
         "slug": r.slug,
@@ -302,8 +109,10 @@ fn round_json(r: &RoundRow, p: &Pos, pnl: f64) -> Value {
 }
 
 /// 一个地址: 各市场盈亏 + 所选市场的每天、每小时、每一轮
-pub fn address(store: &Store, clock: &Clock, wallet: &str, m: &Market, d1: &str, d2: &str) -> Result<Value> {
-    let all = store.wallet_rounds(wallet, d1, d2).map_err(e)?;
+pub fn address(store: &Store, clock: &Clock, wallet: &str, list: &[&'static Market], m: &Market, d1: &str, d2: &str) -> Result<Value> {
+    let mut all = store.wallet_rounds(wallet, d1, d2).map_err(e)?;
+    // 看板没管的市场(以前同步过的、命令行算过的)不算: 数据不会更新, 和别的页面的合计也对不上
+    all.retain(|(r, _, _)| list.iter().any(|x| x.key == r.market));
     let name = store.names(&[wallet]).map_err(e)?.remove(wallet).unwrap_or_default();
     // 各市场
     let mut per_market: BTreeMap<String, (f64, f64, i64, i64, f64, f64)> = BTreeMap::new();
@@ -510,19 +319,6 @@ pub fn round_detail(store: &Store, r: &RoundRow, fills: &[Fill]) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn board_summary_pre_volume() {
-        let m = crate::markets::find("btc-updown-5m").unwrap();
-        let rows = vec![
-            Agg { wallet: "0xa".into(), volume: 10.0, taker: 6.0, maker: 4.0, taker_pre: 2.0, maker_pre: 1.0, rounds: 1, ..Agg::default() },
-            Agg { wallet: "0xb".into(), volume: 10.0, taker: 4.0, maker: 6.0, taker_pre: 1.0, maker_pre: 2.0, rounds: 1, ..Agg::default() },
-        ];
-        let v = board_json(m, "2026-12-01", "2026-12-01", &rows, &HashMap::new(), &HashMap::new());
-        // 市场合计按吃单那一边算(盘前的也是), 每个地址是挂单 + 吃单
-        assert_eq!((v["summary"]["volume"].as_f64(), v["summary"]["pre_volume"].as_f64()), (Some(10.0), Some(3.0)));
-        assert_eq!(v["rows"][0]["pre_volume"].as_f64(), Some(3.0));
-    }
 
     #[test]
     fn rounding() {
