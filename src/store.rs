@@ -525,7 +525,14 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_WAIT)?;
         conn.set_prepared_statement_cache_capacity(STATEMENTS);
-        conn.execute_batch(SCHEMA)?;
+        // 全新的文件要先换成 WAL, SQLite 做这一步时不排队: 几个程序同时建同一份缓存, 会马上报"锁住了"。等一等再来(这些语句重复跑没关系)
+        let t0 = std::time::Instant::now();
+        while let Err(e) = conn.execute_batch(SCHEMA) {
+            if e.sqlite_error_code() != Some(rusqlite::ErrorCode::DatabaseBusy) || t0.elapsed() > BUSY_WAIT {
+                return Err(e);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         conn.execute_batch(PRAGMAS)?;
         let store = Store { conn };
         store.check_tz(clock, tz)?;
@@ -2509,6 +2516,24 @@ mod tests {
         let (_, p, _) = w.iter().find(|(r, _, _)| r.slug == rounds[0].slug).unwrap();
         assert_eq!((p.taker_pre, p.maker_pre), (0.0, 5.0));
         assert!(crate::tape::decode(&s.tape(&rounds[0].slug).unwrap().unwrap(), ts).is_some());
+    }
+
+    /// 几个程序同时打开一份还没有的缓存(看板和命令行一起第一次跑): 都打得开, 不会有谁报"锁住了"
+    #[test]
+    fn a_new_cache_can_be_opened_by_many_at_once() {
+        for i in 0..25 {
+            let db = TmpDb::new(&format!("many{i}"));
+            let all = std::sync::Barrier::new(12);
+            let errs: Vec<String> = std::thread::scope(|s| {
+                let open = || {
+                    all.wait();
+                    Store::open(&db.0, &clock()).err().map(|e| e.to_string())
+                };
+                let each: Vec<_> = (0..12).map(|_| s.spawn(open)).collect();
+                each.into_iter().filter_map(|h| h.join().unwrap()).collect()
+            });
+            assert!(errs.is_empty(), "第 {i} 次: {errs:?}");
+        }
     }
 
     /// 磁盘写满了、老缓存升级不了: 只读打开, 缺的列、表都有默认值, 以前的数照样看得到, 写不进去; 之后照常升级

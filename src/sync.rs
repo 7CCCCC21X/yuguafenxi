@@ -358,6 +358,11 @@ impl Engine {
 
     /// 建表、升级。磁盘写满了升级不了的话先只读打开: 以前的数据照样能看, 腾出地方以后下一次打开就升级好了
     fn first_open(&self) -> rusqlite::Result<Store> {
+        let no_room = || self.space_left().is_some_and(|(free, _)| free < NO_ROOM);
+        // 已经知道写满了、还没腾出地方: 不用每次都去试(一堆请求会排队等写锁)
+        if self.look_only.load(Ordering::Acquire) && no_room() {
+            return Store::open_look_only(&self.db_path, &self.clock);
+        }
         let open = || {
             #[cfg(test)]
             if self.jammed.load(Ordering::Acquire) {
@@ -373,7 +378,7 @@ impl Engine {
                 }
                 Ok(s)
             }
-            Err(e) if crate::store::is_full(&e) || self.space_left().is_some_and(|(free, _)| free < NO_ROOM) => {
+            Err(e) if crate::store::is_full(&e) || no_room() => {
                 let s = Store::open_look_only(&self.db_path, &self.clock).map_err(|_| e)?;
                 if !self.look_only.swap(true, Ordering::AcqRel) {
                     crate::log_ts("磁盘", "写满了, 缓存升级要写的一点点也写不进去: 先只能看以前的数据, 腾出地方(给卷扩容)以后自动升级、接着同步");
