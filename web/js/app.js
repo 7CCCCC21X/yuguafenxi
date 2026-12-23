@@ -376,6 +376,27 @@
       main.appendChild(PB.ui.error(e));
     });
   }
+  // 顶栏下面的提示条(后台给的: 停更、磁盘快满、接口要停用 ……)。提醒类的点"知道了"一天内不再出现, 停更这类关不掉
+  var noticeKey = '';
+  function drawNotices(list) {
+    if (!nodes.notices) return;
+    var seen = PB.store.get('noticeSeen', {}) || {}, now = Date.now();
+    var show = (list || []).filter(function (n) { return n.level === 'bad' || !(now - (seen[n.text] || 0) < 86400000); });
+    var key = JSON.stringify(show);
+    if (key === noticeKey) return;
+    noticeKey = key;
+    nodes.notices.innerHTML = '';
+    show.forEach(function (n) {
+      nodes.notices.appendChild(h('div.notice.' + (n.level === 'bad' ? 'bad' : 'warn'), h('span.grow', n.text),
+        n.level === 'bad' ? null : h('button.small', { type: 'button', onclick: function () {
+          var keep = {};
+          Object.keys(seen).forEach(function (t) { if (now - seen[t] < 86400000) keep[t] = seen[t]; });
+          keep[n.text] = Date.now();
+          PB.store.set('noticeSeen', keep);
+          drawNotices(list);
+        } }, '知道了')));
+    });
+  }
   function drawHeaderNav() {
     if (!nodes.top) return;
     if (nodes.marketSel) {
@@ -446,6 +467,7 @@
       // 请求期间换页了: 这是上一页的状态, 不用
       if (k !== cacheKey(ctx())) return;
       var e = s.engine, p = s.progress;
+      drawNotices(e.notices);
       if (PB.meta.offline) {
         lastSync = { text: '只看缓存 (离线)', cls: 'sync', title: '当前以 --offline 模式运行，仅展示本地缓存数据' };
       } else {
@@ -500,6 +522,7 @@
     applyTheme();
     nodes.top = document.getElementById('top');
     nodes.main = document.getElementById('main');
+    nodes.notices = document.getElementById('notices');
     nodes.topBtn = h('button.topbtn', { type: 'button', title: '回到顶部', onclick: function () { window.scrollTo({ top: 0, behavior: 'smooth' }); } }, '↑ 顶部');
     document.body.appendChild(nodes.topBtn);
     window.addEventListener('scroll', syncTopBtn, { passive: true });

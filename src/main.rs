@@ -7,6 +7,8 @@
 mod api;
 mod chain;
 mod clock;
+#[cfg(test)]
+mod fake;
 mod markets;
 mod pnl;
 mod report;
@@ -470,8 +472,8 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         }
         if !synced {
             let (end_min, end_max) = m.end_window(s, e);
-            let rounds = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max).map_err(|e| e.to_string())?;
-            store.upsert_rounds(m.key, &rounds, &clock).map_err(|e| e.to_string())?;
+            let list = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max).map_err(|e| e.to_string())?;
+            store.upsert_rounds(m.key, &list.rounds, &clock).map_err(|e| e.to_string())?;
         }
         for d in &days {
             dated_conds.extend(store.rounds_of(m.key, d).map_err(|e| e.to_string())?.into_iter().map(|r| r.condition_id));
@@ -536,8 +538,8 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             let m = markets::find(mk).unwrap();
             let Some((ds, de)) = clock.bounds(day) else { continue };
             let (end_min, end_max) = m.end_window(ds, de);
-            let rounds = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max).map_err(|e| e.to_string())?;
-            store.upsert_rounds(m.key, &rounds, &clock).map_err(|e| e.to_string())?;
+            let list = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max).map_err(|e| e.to_string())?;
+            store.upsert_rounds(m.key, &list.rounds, &clock).map_err(|e| e.to_string())?;
         }
         for slug in &single {
             if let Some(r) = client.round_by_slug(slug).map_err(|e| e.to_string())? {

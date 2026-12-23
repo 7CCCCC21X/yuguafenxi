@@ -78,6 +78,14 @@ pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "未知错误".into())
 }
 
+/// 页面顶上的提示(接口要停用、磁盘快满、停更 ……)
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Notice {
+    /// "bad" = 数据已经停更或者会算错; "warn" = 提醒
+    pub level: &'static str,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct EngineStatus {
     pub busy: bool,
@@ -90,6 +98,7 @@ pub struct EngineStatus {
     pub last_cycle_at: i64,
     pub requests: u64,
     pub days: Vec<String>,
+    pub notices: Vec<Notice>,
 }
 
 /// 从连接池借的连接, 用完自动还回去
@@ -218,7 +227,13 @@ impl Engine {
         let mut s = lock(&self.status).clone();
         s.requests = self.client.requests.load(Ordering::Relaxed);
         s.days = self.days();
+        s.notices = self.notices();
         s
+    }
+
+    /// 现在要在页面上提示的事
+    pub fn notices(&self) -> Vec<Notice> {
+        self.client.retiring().iter().map(|r| Notice { level: "warn", text: format!("{r}。停用以后看板会停更, 请留意更新程序。") }).collect()
     }
 
     fn set_task(&self, task: &str, market: &str, day: &str) {
@@ -678,8 +693,8 @@ impl Engine {
                         m.end_window(ds, de)
                     };
                     match self.client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max) {
-                        Ok(rounds) if narrow => {
-                            let rounds: Vec<_> = rounds.into_iter().filter(|r| r.start_ts >= ds && r.start_ts < de).collect();
+                        Ok(list) if narrow => {
+                            let rounds: Vec<_> = list.rounds.into_iter().filter(|r| r.start_ts >= ds && r.start_ts < de).collect();
                             store.upsert_rounds(m.key, &rounds, &self.clock).map_err(|e| e.to_string())?;
                             let mut at = lock(&self.narrow_at);
                             if at.len() > 4096 {
@@ -687,8 +702,8 @@ impl Engine {
                             }
                             at.insert((m.key, day.clone()), now);
                         }
-                        Ok(rounds) => {
-                            let rounds: Vec<_> = rounds.into_iter().filter(|r| r.start_ts >= ds && r.start_ts < de).collect();
+                        Ok(list) => {
+                            let rounds: Vec<_> = list.rounds.into_iter().filter(|r| r.start_ts >= ds && r.start_ts < de).collect();
                             store.upsert_rounds(m.key, &rounds, &self.clock).map_err(|e| e.to_string())?;
                             let st2 = store.day_status(m.key, day, now).map_err(|e| e.to_string())?;
                             let last_end = m.last_end(de, st2.max_end);
@@ -700,6 +715,7 @@ impl Engine {
                             let pending_left = !store.pending(m.key, day).map_err(|e| e.to_string())?.is_empty();
                             let complete = day_over
                                 && st2.total > 0
+                                && list.broken == 0
                                 && !refetch_left
                                 && !pending_left
                                 && (st2.fetched == st2.total || (give_up && st2.fetched == st2.resolved));
@@ -904,8 +920,8 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use crate::fake::{param, Fake, Reply};
+    use serde_json::json;
     use std::path::Path;
 
     fn test_engine(data_base: &str, db_name: &str) -> (Engine, PathBuf) {
@@ -925,19 +941,11 @@ mod tests {
 
     #[test]
     fn live_cache_respects_was_settled_flag() {
-        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = ln.local_addr().unwrap().port();
-        let srv = std::thread::spawn(move || {
-            let body = r#"{"data":[{"proxy_wallet":"0x06bb7ab6b096f703af44ddfd2213bc847689e63b","side":"BUY","condition_id":"0xabc","outcome_index":0,"size":10.0,"price":0.5,"timestamp":1796613310,"transaction_hash":"0xt1","slug":"btc-updown-5m-1796613300"}],"pagination":null}"#;
-            for _ in 0..2 {
-                let (mut s, _) = ln.accept().unwrap();
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf);
-                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                s.write_all(resp.as_bytes()).unwrap();
-            }
+        let f = Fake::start(|_| {
+            Reply::json(json!({"data": [{"proxy_wallet": "0x06bb7ab6b096f703af44ddfd2213bc847689e63b", "side": "BUY", "condition_id": "0xabc", "outcome_index": 0,
+                "size": 10.0, "price": 0.5, "timestamp": 1796613310, "transaction_hash": "0xt1", "slug": "btc-updown-5m-1796613300"}], "pagination": null}))
         });
-        let (e, db) = test_engine(&format!("http://127.0.0.1:{port}"), "live_cache");
+        let (e, db) = test_engine(&f.base, "live_cache");
         // 先放一条未结算时的空缓存
         {
             let mut cache = lock(&e.live_cache);
@@ -947,9 +955,10 @@ mod tests {
         assert_eq!(e.round_fills("0xabc", false).unwrap().len(), 0);
         // 结算后请求强制穿透缓存向 mock server 拉取并升级 was_settled = true
         assert_eq!(e.round_fills("0xabc", true).unwrap().len(), 1);
-        srv.join().unwrap();
-        // mock server 已关闭, 再次请求 settled=true 仍应命中已结算缓存而不联网
+        let asked = f.seen().len();
+        // 再次请求 settled=true 应命中已结算缓存而不联网
         assert_eq!(e.round_fills("0xabc", true).unwrap().len(), 1);
+        assert_eq!(f.seen().len(), asked);
         rm_db(&db);
     }
 
@@ -1000,26 +1009,16 @@ mod tests {
         };
         // 两轮收盘了还没结算, 现在这一轮还开着
         let (a, b, c) = (slot - 600, slot - 300, slot);
-        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = ln.local_addr().unwrap().port();
-        let srv = std::thread::spawn(move || {
-            let (mut s, _) = ln.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let n = s.read(&mut buf).unwrap();
-            let head = String::from_utf8_lossy(&buf[..n]).to_string();
-            let body = serde_json::json!([{
+        let f = Fake::start(move |_| {
+            Reply::json(json!({"events": [{
                 "id": "1", "slug": format!("btc-updown-5m-{a}"), "title": "",
                 "markets": [{"conditionId": format!("0x{a:x}"), "outcomes": "[\"Up\", \"Down\"]", "outcomePrices": "[\"0.5\", \"0.5\"]",
                              "clobTokenIds": "[\"1\", \"2\"]", "closed": false, "volume": "123"}]
-            }])
-            .to_string();
-            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            s.write_all(resp.as_bytes()).unwrap();
-            (ln, head)
+            }]}))
         });
         let path = std::env::temp_dir().join(format!("poly_sync_{}_narrow.db", std::process::id()));
         rm_db(&path);
-        let client = Arc::new(Client::with_bases(&format!("http://127.0.0.1:{port}"), "http://127.0.0.1:9"));
+        let client = Arc::new(Client::with_bases(&f.base, "http://127.0.0.1:9"));
         let e = Engine::new(client, path.clone(), clock.clone(), vec![m], 1, 1);
         {
             let st = e.open_store().unwrap();
@@ -1027,12 +1026,12 @@ mod tests {
             st.mark_listed(m.key, &today, now - 20, false).unwrap();
         }
         e.cycle(Some(std::slice::from_ref(&today))).unwrap();
-        let (ln, head) = srv.join().unwrap();
-        let q = |k: &str| head.split(&format!("{k}=")).nth(1).and_then(|s| s.split(['&', ' ']).next()).unwrap_or("").to_string();
+        let seen = f.seen();
+        assert_eq!(seen.len(), 1);
         // 从最早那轮没结算的收盘时间往前 2 小时, 到现在往后 2 小时; 整天要从 ds 列到 de 后面
-        assert_eq!(q("end_date_min"), crate::api::iso(b - 7200), "{head}");
-        let max: i64 = q("end_date_max").parse::<jiff::Timestamp>().unwrap().as_second();
-        assert!((now + 7200..=now + 7205).contains(&max), "{head}");
+        assert_eq!(param(&seen[0], "end_date_min"), crate::api::iso(b - 7200), "{seen:?}");
+        let max: i64 = param(&seen[0], "end_date_max").parse::<jiff::Timestamp>().unwrap().as_second();
+        assert!((now + 7200..=now + 7205).contains(&max), "{seen:?}");
         assert!(max < de + 300 + 7200 && b - 7200 > ds + 300 - 7200);
         let st = e.open_store().unwrap();
         // 列到的照样存下来, 整天列表的时间不动(一分钟一次的整天列表照常)
@@ -1041,8 +1040,7 @@ mod tests {
         drop(st);
         // 刚看过: 10 秒内不再列
         e.cycle(Some(std::slice::from_ref(&today))).unwrap();
-        ln.set_nonblocking(true).unwrap();
-        assert!(ln.accept().is_err(), "10 秒内又列了一次");
+        assert_eq!(f.seen().len(), 1, "10 秒内又列了一次");
         rm_db(&path);
     }
 

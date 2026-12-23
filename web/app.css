@@ -122,6 +122,11 @@ input.date { padding: 5px 8px; }
 .nav a:hover { color: var(--text); text-decoration: none; }
 .nav a.on { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
 
+/* 顶栏下面的提示条 */
+.notice { display: flex; gap: 12px; align-items: center; max-width: 1320px; margin: 10px auto 0; padding: 8px 14px; border-radius: 8px; border: 1px solid; overflow-wrap: anywhere; }
+.notice.bad { color: var(--loss-text); border-color: color-mix(in srgb, var(--loss) 45%, transparent); background: color-mix(in srgb, var(--loss) 9%, transparent); }
+.notice.warn { border-color: color-mix(in srgb, var(--star) 50%, transparent); background: color-mix(in srgb, var(--star) 12%, transparent); }
+
 main { max-width: 1360px; margin: 0 auto; padding: 18px 20px 60px; }
 .loading, .empty { color: var(--text-2); padding: 24px 0; text-align: center; }
 .error { color: var(--loss-text); background: color-mix(in srgb, var(--loss) 8%, transparent); padding: 10px 14px; border-radius: 8px; }
