@@ -34,6 +34,7 @@ use tokio::time::{timeout, Sleep};
 
 use crate::api::Budget;
 use crate::clock::Clock;
+use crate::live::{LiveErr, LiveRound};
 use crate::markets::{self, Market};
 use crate::report;
 use crate::store::{Agg, Store};
@@ -1227,10 +1228,15 @@ async fn handle_async(state: &Arc<State>, req: Request<Incoming>, peer: Option<I
         let cookies = head.cookies.clone();
         let _ = tokio::task::spawn_blocking(move || {
             if let (Some(auth), Some(token)) = (&st.auth, cookie(&cookies, "poly_session")) {
+                let key = auth.session_key(&token);
+                // 会话不存在(没登录、随便编的 Cookie)就什么都不用做, 不去写盘
+                if !lock(&st.sessions).contains_key(&key) {
+                    return;
+                }
                 let _fg = lock(&st.files);
                 let snapshot = {
                     let mut s = lock(&st.sessions);
-                    s.remove(&auth.session_key(&token));
+                    s.remove(&key);
                     s.clone()
                 };
                 if let Err(e) = save_json(&st.sessions_path, &snapshot) {
@@ -1426,6 +1432,16 @@ fn bad(msg: impl Into<String>) -> (u16, String) {
 fn ise_log(ctx: &str, e: impl std::fmt::Display) -> (u16, String) {
     crate::log_ts("看板", &format!("{ctx}: {e}"));
     (500, "服务内部出错，请稍后重试".into())
+}
+/// 单轮页去问接口没问到: 说清楚是接口的问题, 过一会儿再试就行
+fn live_err(e: LiveErr) -> (u16, String) {
+    match e {
+        LiveErr::Busy => (503, "同时在等 Polymarket 接口的页面太多了, 过几秒再试".into()),
+        LiveErr::Down(why) => {
+            crate::log_ts("看板", &format!("打开单轮页时接口没给数据: {why}"));
+            (502, "Polymarket 的接口现在没给这一轮的数据, 过一会儿再试".into())
+        }
+    }
 }
 fn dbe(e: rusqlite::Error) -> (u16, String) {
     crate::log_ts("看板", &format!("读缓存出错: {e}"));
@@ -1841,6 +1857,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                 v["style"] = crate::style::detail(&mt, &crate::style::classify(&mt));
             }
             v["of"] = json!(bd.rows.len());
+            v["gaps"] = report::gaps(&st, &engine.markets, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
             v["remark"] = json!(remarks(state).get(&wallet).cloned().unwrap_or_default());
             v["watched"] = json!(watchlist(state).iter().any(|w| w.wallet == wallet));
             v["progress"] = p;
@@ -1907,7 +1924,8 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                         return Err((404, "离线模式，缓存里没有这一轮".to_string()));
                     } else {
                         drop(st2);
-                        let found = engine.client.round_by_slug(&slug, &Budget::page()).map_err(|e| ise_log("问 Gamma 轮次失败", e))?;
+                        let _slot = engine.live.slot().map_err(live_err)?;
+                        let found = engine.client.round_by_slug(&slug, &Budget::page()).map_err(|e| live_err(LiveErr::Down(e.to_string())))?;
                         let Some(r) = found else {
                             let mut miss = lock(&state.no_round);
                             if miss.len() >= 1000 {
@@ -1930,19 +1948,21 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             let saved = if row.fetched { st.tape(&row.slug).map_err(dbe)? } else { None };
             // 离线模式缓存里没有逐笔成交(还没统计、老版本缓存、存的数据坏了): 页面要说清楚, 不能当成"没有成交"
             let mut tape_missing = false;
-            let fills = match saved.as_deref().and_then(|b| crate::tape::decode(b, row.start_ts)) {
-                Some(t) => Arc::new(t.to_fills(&row.slug, &row.condition_id)),
+            let live = match saved.as_deref().and_then(|b| crate::tape::decode(b, row.start_ts)) {
+                Some(t) => Arc::new(LiveRound { fills: t.to_fills(&row.slug, &row.condition_id), flaw: String::new() }),
                 None if engine.offline => {
                     tape_missing = true;
-                    Arc::new(Vec::new())
+                    Arc::default()
                 }
                 None => {
                     drop(st);
-                    engine.round_fills(&row.condition_id, row.pay().is_some()).map_err(|e| ise_log("拉单轮成交失败", e))?
+                    engine.round_fills(&row).map_err(live_err)?
                 }
             };
             let st = store(state)?;
-            let mut v = report::round_detail(&st, &row, &fills).map_err(|e| ise_log("算单轮明细失败", e))?;
+            let mut v = report::round_detail(&st, &row, &live.fills).map_err(|e| ise_log("算单轮明细失败", e))?;
+            // 现拉的成交没对上的地方(刚收盘、正在成交时常有)
+            v["live_flaw"] = json!(live.flaw);
             let (prev, next) = round_neighbors(&st, &engine.clock, mk, &row, engine.offline).map_err(dbe)?;
             v["prev"] = json!(prev);
             v["next"] = json!(next);
@@ -2044,6 +2064,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                 .collect();
             if all_markets {
                 let stamp = report::stamp_all(&st, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
+                let gaps = report::gaps(&st, &engine.markets, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
                 let per = st.wallets_by_market(&wallets, &d1, &d2).map_err(dbe)?;
                 drop(st);
                 let kinds = if check_ws.is_empty() {
@@ -2079,7 +2100,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                         v
                     })
                     .collect();
-                let mut v = json!({"rows": rows, "market": "all", "from": d1, "to": d2, "stamp_all": stamp});
+                let mut v = json!({"rows": rows, "market": "all", "from": d1, "to": d2, "stamp_all": stamp, "gaps": gaps});
                 tag_kinds(&mut v, &kinds);
                 return Ok(Reply::Json(v));
             }
@@ -2671,6 +2692,31 @@ mod tests {
                 assert_eq!(code, 200, "slug={slug}");
             }
 
+            // 没统计完的要说: 全部市场里 110 个市场这一天都没列过轮次
+            let get_json = |path: String| {
+                let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n");
+                async move {
+                    let (code, _, body) = http_raw(addr, &req).await;
+                    assert_eq!(code, 200);
+                    serde_json::from_slice::<Value>(&body).unwrap()
+                }
+            };
+            let all = markets::ALL.len();
+            let v = get_json("/api/watch?market=all&days=3".into()).await;
+            assert_eq!(v["gaps"], json!({"markets": all, "rounds": 0, "days": all * 3}));
+            assert!(v["rows"][0]["pnl"].is_null());
+            let v = get_json(format!("/api/address?wallet={w}&days=1")).await;
+            assert_eq!(v["gaps"]["days"], json!(all));
+
+            // 没登录、随便编个 Cookie 退出登录: 照样跳去登录页, 但不碰会话文件; 真登录过的才写
+            let saved = || std::fs::metadata(&st.sessions_path).unwrap().modified().unwrap();
+            let logout = |cookie: &str| format!("POST /logout HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let before = saved();
+            for fake in ["poly_session=abc", "x=1"] {
+                assert_eq!(http_raw(addr, &logout(fake)).await.0, 303);
+            }
+            assert_eq!(saved(), before);
+
             // 5. 损坏 JSON 返回 500 且不覆盖原文件
             std::fs::write(&st.remarks_path, "{broken").unwrap();
             let (code, _, _) = http_raw(
@@ -2698,6 +2744,12 @@ mod tests {
                 }
             }
             assert!(locked >= 8, "expected at least 8 429 responses under 16 concurrent wrong logins, got {locked}");
+
+            // 7. 退出登录: 会话删掉、存盘, 原来的 Cookie 不能再用
+            assert_eq!(http_raw(addr, &logout(&cookie_val)).await.0, 303);
+            assert!(saved() > before);
+            let (code, _, _) = http_raw(addr, &format!("GET /api/meta HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
+            assert_eq!(code, 401);
 
             let _ = tx_stop.send(());
             srv.await.unwrap();

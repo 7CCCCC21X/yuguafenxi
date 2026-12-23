@@ -23,14 +23,12 @@ use crate::audit::Audit;
 use crate::chain::Rpc;
 use crate::clock::Clock;
 use crate::disk::{Disk, Room};
+use crate::live::{Live, LiveErr, LiveRound};
 use crate::markets::Market;
 use crate::pnl::{aggregate, RoundInfo};
 use crate::store::{RoundRow, RoundSave, Store, TzRule, REFETCH_AFTER};
 
 use plan::{Batch, Fail, ListFail, Queue, Retry, Work};
-
-/// 单轮页现拉的成交(还没统计的轮次): (condition, 拉的时间, 拉的时候结算了没有, 成交)
-type LiveFills = (String, i64, bool, Arc<Vec<Fill>>);
 
 /// 一批最多几轮(接口一次最多 20 个 condition)
 const BATCH_ROUNDS: usize = 20;
@@ -207,7 +205,8 @@ pub struct Engine {
     stop: AtomicBool,
     wake: (Mutex<bool>, std::sync::Condvar),
     stop_wake: (Mutex<bool>, std::sync::Condvar),
-    live_cache: Mutex<VecDeque<LiveFills>>,
+    /// 单轮页现拉的成交
+    pub live: Live,
     /// 查钱包类型用的 Polygon RPC(None = 不查)
     pub rpc: Option<Rpc>,
     /// 查过的钱包类型(地址 → 类型), 第一次用时从缓存读
@@ -267,7 +266,7 @@ impl Engine {
             stop: AtomicBool::new(false),
             wake: (Mutex::new(false), std::sync::Condvar::new()),
             stop_wake: (Mutex::<bool>::new(false), std::sync::Condvar::new()),
-            live_cache: Mutex::new(VecDeque::new()),
+            live: Live::new(4),
             rpc: None,
             kinds: RwLock::new(None),
             kind_misses: Mutex::new(HashMap::new()),
@@ -1035,26 +1034,16 @@ impl Engine {
         Ok(Fetched { done: batch.rounds.len() - held.len(), held })
     }
 
-    /// 一轮的逐笔成交(单轮复盘用): 直接问接口, 在内存里留最近 30 轮
-    pub fn round_fills(&self, condition_id: &str, settled: bool) -> Result<Arc<Vec<Fill>>, String> {
-        let now = Clock::now();
-        {
-            let cache = lock(&self.live_cache);
-            if let Some((_, at, was_settled, fills)) = cache.iter().find(|(c, _, _, _)| c == condition_id) {
-                // 只有写入缓存时就已经结算的条目才永久复用; 盘中抓的条目在轮次结算后会强制重拉完整成交
-                if *was_settled || (!settled && now - at < 15) {
-                    return Ok(fills.clone());
-                }
-            }
-        }
-        let mut fills = self.client.fills_of_conditions(&[condition_id], &Budget::page()).map_err(|e| e.to_string())?.fills;
-        fills.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.tx.cmp(&b.tx)));
-        let fills = Arc::new(fills);
-        let mut cache = lock(&self.live_cache);
-        cache.retain(|(c, _, _, _)| c != condition_id);
-        cache.push_front((condition_id.to_string(), now, settled, fills.clone()));
-        cache.truncate(30);
-        Ok(fills)
+    /// 一轮的逐笔成交(单轮页用, 后台还没统计的轮次): 直接问接口, 核对一下
+    pub fn round_fills(&self, r: &RoundRow) -> Result<Arc<LiveRound>, LiveErr> {
+        self.live.round(&r.condition_id, r.pay().is_some(), || {
+            let got = self.client.fills_of_conditions(&[&r.condition_id], &Budget::page()).map_err(|e| e.to_string())?;
+            let lost = got.lost_total();
+            let mut fills = got.fills;
+            fills.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.tx.cmp(&b.tx)));
+            let flaw = crate::audit::check(&fills.iter().collect::<Vec<_>>(), r.volume, lost).flaw;
+            Ok(LiveRound { fills, flaw })
+        })
     }
 }
 
@@ -1294,24 +1283,29 @@ mod tests {
         assert!(e.open_store().unwrap().refetch_due("btc-updown-5m", &today[0], start + 10_000).unwrap().is_empty());
     }
 
+    /// 单轮页现拉: 只问一次, 核对结果带出来(比 Gamma 记的少一份都要说)
     #[test]
-    fn live_cache_respects_was_settled_flag() {
+    fn round_page_pulls_and_checks_fills() {
         let slug = slug5(1_796_613_300);
         let s1 = slug.clone();
         let f = Fake::start(move |u| trades_reply(u, &trades_of(&s1, 1_796_613_310)));
-        let db = Tmp::new("live_cache");
-        let e = engine_at("http://127.0.0.1:9", &f.base, &db.0, &[], beijing());
-        let c = cond(&slug);
-        // 先放一条未结算时的空缓存
-        lock(&e.live_cache).push_front((c.clone(), Clock::now(), false, Arc::new(Vec::new())));
-        // 未结算请求命中缓存(0 笔)
-        assert_eq!(e.round_fills(&c, false).unwrap().len(), 0);
-        // 结算后请求强制穿透缓存向 mock server 拉取并升级 was_settled = true
-        assert_eq!(e.round_fills(&c, true).unwrap().len(), 3);
+        let db = Tmp::new("live_round");
+        let e = engine_at("http://127.0.0.1:9", &f.base, &db.0, &["btc-updown-5m"], beijing());
+        let st = e.open_store().unwrap();
+        let ev = |up, vol| crate::api::parse_event(&event(&slug, up, vol)).unwrap();
+        st.upsert_rounds("btc-updown-5m", &[ev(None, 0.0)], &e.clock).unwrap();
+        let r = e.round_fills(&row(&e, &slug)).unwrap();
+        assert_eq!((r.fills.len(), r.flaw.as_str()), (3, ""));
         let asked = f.seen().len();
-        // 再次请求 settled=true 应命中已结算缓存而不联网
-        assert_eq!(e.round_fills(&c, true).unwrap().len(), 3);
+        e.round_fills(&row(&e, &slug)).unwrap();
         assert_eq!(f.seen().len(), asked);
+        // 结算了: 盘中拉的不算数, 重新拉; Gamma 记的比拉到的多, 说清楚差多少
+        st.upsert_rounds("btc-updown-5m", &[ev(Some(true), 199.0)], &e.clock).unwrap();
+        let r = e.round_fills(&row(&e, &slug)).unwrap();
+        assert!(f.seen().len() > asked && r.flaw.contains("Polymarket 记着成交 199.00 份"), "{}", r.flaw);
+        // 接口不通
+        let e = engine_at("http://127.0.0.1:9", "http://127.0.0.1:9", &db.0, &["btc-updown-5m"], beijing());
+        assert!(matches!(e.round_fills(&row(&e, &slug)), Err(LiveErr::Down(_))));
     }
 
     #[test]

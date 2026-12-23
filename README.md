@@ -350,7 +350,8 @@ docker run -d --name poly -p 8787:8787 -v poly-data:/data \
 
 有成交额(`volume`)的地方旁边都有 `pre_volume`(盘前成交额, 口径见"计算方法"): 排行榜每一行和 `summary`、全部市场每一行 / 每个市场 / 每一天、
 地址的 `total` / 每个市场 / 每天 / 每小时 / 每一轮、单轮的参与者、观察列表; 全部市场查单个地址时 `me.markets` 每一项是 `[市场, 盈亏, 成交额, 轮数, 盘前成交额]`。
-一天的轮次(`/api/rounds`)每一轮有 `taker_volume`(按吃单那一边算的成交额)和 `pre_volume`, 还没统计的轮次是 `null`(那一行的 `volume` 是 Gamma 给的数)。
+一天的轮次(`/api/rounds`)每一轮有 `taker_volume`(按吃单那一边算的成交额)和 `pre_volume`, 还没统计的轮次是 `null`; `shares` 是成交份数(Gamma 给的, 不是金额; 不知道是 `null`; 老字段 `volume` 也是它)。
+地址页、观察列表"全部市场"的 `gaps` 是这段日期还没统计完的: `markets` 几个市场、`rounds` 差几轮成交、`days` 差几天没列过轮次。
 
 ## 二、盈利地址排行榜 `poly rank`
 
@@ -409,14 +410,16 @@ poly --series btc-updown-15m pnl --address 0xaaa…,0xbbb… --days 3 --end 2026
 
 ### 为什么和 Polymarket 网页上显示的不完全一样
 
-- 挂单返佣(maker rebate)是每天另外发的, 这里没有算进去, 所以做市地址的实际收益会比这里略高。
+- 返佣没有算进去, 所以做市商、大户的实际收益会比这里略高。Polymarket 每天另外发两种:
+  挂单返佣([maker rebate](https://docs.polymarket.com/programs/maker-rebates.md), 按挂单成交量分档);
+  吃单返佣([taker rebate](https://docs.polymarket.com/programs/taker-rebates.md), 最近 30 天的加权成交量够大才有: 20 万美元起返 10% 手续费, 最高 60%)。
 - 开盘前的预挂成交也算在这一轮里。
 - 网页上的盈亏按持仓的当前价格计算, 这里只算已经结算的轮次。
 
 ## 已知限制 / 以后要做的
 
 - 只算已结算的轮次; 正在进行的一轮不算。
-- 不含挂单返佣; 手续费是按公式估算的。
+- 不含挂单、吃单返佣; 手续费是按公式估算的。
 - 还没有: 实时盯当前一轮(包括当轮的对手方)、订单簿录制与策略回测、离线快照。
 - API 用户只能标出用私钥钱包下单的; 用平台钱包跑 API 的从链上分不出来。
 - 目前只在 Linux 上实际运行和测试过。
@@ -447,5 +450,6 @@ cargo build --release
 | `src/chain.rs` | 钱包类型(Polygon RPC 查链上代码) |
 | `src/web.rs` | HTTP 服务、登录、接口 |
 | `src/disk.rs` | 磁盘还剩多少、什么时候该停 |
+| `src/live.rs` | 单轮页现拉成交(还没统计的轮次): 单独的名额, 接口慢时不拖累别的页面 |
 | `src/fake.rs` | 测试用的假接口(只在 `cargo test` 时编译) |
 | `web/` | 看板页面(编译时打进程序) |

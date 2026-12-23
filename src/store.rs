@@ -160,17 +160,25 @@ pub struct RoundRow {
     pub closed: bool,
     pub fee_rate: f64,
     pub fee_exp: f64,
+    /// Gamma 给的"成交额": 其实是成交份数, 不是金额; 没给是 0
     pub volume: f64,
     pub fetched: bool,
     pub fills: i64,
     pub traders: i64,
     /// 成交哪里没对上(空 = 没发现问题)
     pub flaw: String,
+    /// 拉到的成交里吃单那边一共多少份(还没拉、没核对过是 None)
+    pub taker_sh: Option<f64>,
 }
 
 impl RoundRow {
     pub fn pay(&self) -> Option<(f64, f64)> {
         Some((self.pay_up?, self.pay_down?))
+    }
+    /// 成交了多少份: Gamma 给的和自己数的取多的那个; 都不知道是 None
+    pub fn shares(&self) -> Option<f64> {
+        let known = self.volume > 0.0 || self.taker_sh.is_some();
+        known.then(|| self.volume.max(self.taker_sh.unwrap_or(0.0)))
     }
 }
 
@@ -303,9 +311,9 @@ pub struct Store {
     pub conn: Connection,
 }
 
-const ROUND_COLS: &str = "slug, market, day, start_ts, end_ts, condition_id, title, pay_up, pay_down, closed, fee_rate, fee_exp, volume, fetched, fills, traders, flaw";
+const ROUND_COLS: &str = "slug, market, day, start_ts, end_ts, condition_id, title, pay_up, pay_down, closed, fee_rate, fee_exp, volume, fetched, fills, traders, flaw, taker_sh";
 /// ROUND_COLS 有几列
-const ROUND_N: usize = 17;
+const ROUND_N: usize = 18;
 
 fn round_from(row: &rusqlite::Row<'_>, at: usize) -> Result<RoundRow> {
     Ok(RoundRow {
@@ -326,6 +334,7 @@ fn round_from(row: &rusqlite::Row<'_>, at: usize) -> Result<RoundRow> {
         fills: row.get(at + 14)?,
         traders: row.get(at + 15)?,
         flaw: row.get::<_, Option<String>>(at + 16)?.unwrap_or_default(),
+        taker_sh: row.get(at + 17)?,
     })
 }
 

@@ -11,6 +11,7 @@ mod clock;
 mod disk;
 #[cfg(test)]
 mod fake;
+mod live;
 mod markets;
 mod pnl;
 mod report;
@@ -290,6 +291,8 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
     let mut engine = Engine::new(client, db.clone(), clock, list.clone(), a.backfill, a.workers);
     engine.keep_days = a.keep_days;
     engine.offline = a.offline;
+    // 等着接口的单轮页最多占网页线程的四分之一
+    engine.live = live::Live::new((a.web_threads / 4).clamp(1, 4));
     let rpc = a.rpc.trim();
     if !a.offline && !rpc.is_empty() && rpc != "off" {
         engine.rpc = Some(chain::Rpc::new(rpc));

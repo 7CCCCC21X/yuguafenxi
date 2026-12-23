@@ -79,6 +79,23 @@ pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Resu
     }))
 }
 
+/// 这段日期还没统计完的: 几个市场、一共差几轮成交、差几天没列过轮次(地址页"各市场盈亏"、观察列表"全部市场"用)。
+/// 没统计完时查不到成交, 不等于没成交
+pub fn gaps(store: &Store, list: &[&'static Market], d1: &str, d2: &str) -> Result<Value> {
+    let sm: HashMap<String, i64> = store.market_summary(d1, d2).map_err(e)?.into_iter().map(|(m, _, resolved, fetched, _)| (m, resolved - fetched)).collect();
+    let listed = store.listed_days_by_market(d1, d2).map_err(e)?;
+    let all_days = Clock::days_between(d1, d2).len() as i64;
+    let (mut markets, mut rounds, mut days) = (0, 0, 0);
+    for m in list {
+        let r = sm.get(m.key).copied().unwrap_or(0).max(0);
+        let d = (all_days - listed.get(m.key).copied().unwrap_or(0)).max(0);
+        markets += (r > 0 || d > 0) as i64;
+        rounds += r;
+        days += d;
+    }
+    Ok(json!({"markets": markets, "rounds": rounds, "days": days}))
+}
+
 /// 所有市场这段日期的数据指纹(全部市场、观察列表"全部市场"用)
 pub fn stamp_all(store: &Store, d1: &str, d2: &str) -> Result<String> {
     store.rev(None, d1, d2).map_err(e)
@@ -394,11 +411,12 @@ pub fn rounds_day(store: &Store, m: &Market, day: &str) -> Result<Value> {
                 Some(_) => ties += 1,
                 _ => {}
             }
-            // 成交额和盘前成交额都按吃单那一边算(每笔撮合算一次); 成交没拉下来的轮次没有
+            // 成交额和盘前成交额都按吃单那一边算(每笔撮合算一次); 成交没拉下来的轮次没有。
+            // volume 是 Gamma 给的数, 其实是份数(见 RoundRow::volume), 页面用 shares
             let x = stats.get(&r.slug).filter(|_| r.fetched);
             json!({
                 "slug": r.slug, "title": r.title, "start_ts": r.start_ts, "end_ts": r.end_ts,
-                "winner": winner_label(r.pay()), "volume": r4(r.volume), "fetched": r.fetched,
+                "winner": winner_label(r.pay()), "volume": r4(r.volume), "shares": r.shares().map(r4), "fetched": r.fetched,
                 "fills": r.fills, "traders": r.traders, "fee_rate": r.fee_rate.max(0.0), "flaw": r.flaw,
                 "taker_volume": x.map(|x| r4(x.taker)),
                 "pre_volume": x.map(|x| r4(x.taker_pre)),

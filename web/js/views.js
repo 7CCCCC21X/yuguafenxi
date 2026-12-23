@@ -397,6 +397,22 @@
     return node;
   };
 
+  // 这段日期还没统计完(有轮次没拉成交, 或者有几天还没列过轮次): 这时候查不到成交, 不等于没成交
+  ui.unfinished = function (p) {
+    return !!p && (p.fetched < p.resolved || (p.days || []).some(function (d) { return !d.listed; }));
+  };
+  ui.noTrade = function (unfinished) {
+    return unfinished ? h('span.muted', { title: '这段日期的成交还没统计完, 不一定是没成交' }, '还没统计到') : h('span.muted', '没成交');
+  };
+  // 几个市场没统计完(后台给的 gaps): "还有 3 个市场没统计完(差 12 轮成交、5 天没列过轮次)"; 都统计完了是 null
+  ui.gapsText = function (g) {
+    if (!g || !g.markets) return null;
+    var parts = [];
+    if (g.rounds) parts.push('差 ' + fmt.int(g.rounds) + ' 轮成交');
+    if (g.days) parts.push('共差 ' + fmt.int(g.days) + ' 天没列过轮次');
+    return '还有 ' + g.markets + ' 个市场在这段日期没统计完(' + parts.join('、') + ')';
+  };
+
   // 成交没对上的轮次(后台核对见 src/audit.rs)
   var FLAW_TIP = '拉到的成交要核对过才算数: 每笔撮合两边都在、份数相等, 所有人的盈亏加起来是 0, 总份数不比 Polymarket 记的少。没对上的后台会隔一阵再查(收盘后最多查 3 天)';
   function flawTag(flaw) {
@@ -560,7 +576,7 @@
       drawPreset();
       el.appendChild(h('div.pagehead',
         boardTitle,
-        h('div.pagesub', spanLabel(ctx) + ' · 时区 ' + PB.meta.tz + ' · 手续费按费率估算, 不含挂单返佣'),
+        h('div.pagesub', spanLabel(ctx) + ' · 时区 ' + PB.meta.tz + ' · 手续费按费率估算, 不含返佣'),
         presetWrap));
       el.appendChild(ui.progress(data.progress));
       var flat = s.addresses - s.winners - s.losers;
@@ -1015,7 +1031,8 @@
 
   function oneAddress(ctx, one, byVol) {
     var me = one.me;
-    if (!me) return ui.card(fmt.addr(one.address), ui.empty('这个地址在所选日期没有统计到成交'));
+    var partial = one.markets.some(function (m) { return m.fetched < m.resolved || (m.total_days && m.listed_days < m.total_days); });
+    if (!me) return ui.card(fmt.addr(one.address), ui.empty('这个地址在所选日期没有统计到成交' + (partial ? '(还有市场没统计完, 见上面)' : '')));
     var head = h('div.addrhead', ui.who(one.address, me.name), h('span.muted', byVol ? ' 成交额第 ' + fmt.int(me.vrank) + ' / ' + fmt.int(one.addresses) + ' · 盈亏第 ' + fmt.int(me.rank) : ' 总排名 第 ' + fmt.int(me.rank) + ' / ' + fmt.int(one.addresses)));
     var stats = h('div.stats',
       ui.stat('总盈亏', ui.money(me.pnl), null, 'big'),
@@ -1190,7 +1207,9 @@
       // 多市场全貌提示 + 高挂单占比返佣提醒(避免仅看默认市场误判或误解做市商账面亏损)
       var allMktPnl = d.markets.reduce(function (a, m) { return a + m.pnl; }, 0);
       var bestMkt = d.markets.reduce(function (best, m) { return !best || m.pnl > best.pnl ? m : best; }, null);
-      var pnlSub = [d.rank ? '第 ' + fmt.int(d.rank) + ' / ' + fmt.int(d.of) + ' 名' : (t.rounds ? '' : '这个市场没有成交')];
+      var unfinished = ui.unfinished(d.progress);
+      var noTrades = unfinished ? '还没统计到它的成交' : '这个市场没有成交';
+      var pnlSub = [d.rank ? '第 ' + fmt.int(d.rank) + ' / ' + fmt.int(d.of) + ' 名' : (t.rounds ? '' : noTrades)];
       if (t.volume > 0 && t.maker / t.volume >= 0.6) {
         pnlSub.push((pnlSub[0] ? ' · ' : '') + '不含挂单返佣');
       }
@@ -1209,7 +1228,7 @@
         .sort(function (a, b) { return a - b; });
       var initFirstMed = buyFirstDts.length ? buyFirstDts[Math.floor(buyFirstDts.length / 2)] : null;
       var buyStatVal = h('span', initFirstMed != null ? fmt.rel(initFirstMed) : '–');
-      var buyStatSub = h('span', initFirstMed != null ? '首笔入场中位 · 正在算逐笔均点…' : (t.rounds ? '所选日期无买入' : '这个市场没有成交'));
+      var buyStatSub = h('span', initFirstMed != null ? '首笔入场中位 · 正在算逐笔均点…' : (t.rounds ? '所选日期无买入' : noTrades));
       var buyStatCard = h('div.stat',
         h('div.statlabel', '平均买入时间'),
         h('div.statvalue', buyStatVal),
@@ -1238,6 +1257,12 @@
         ], d.markets, { id: 'markets' }), h('span.muted', d.markets.length + ' 个市场合计 ', ui.money(allMktPnl)));
         mkCard.id = 'addr-markets';
         el.appendChild(mkCard);
+      }
+      // 以前的日子只补看过的市场: 这里可能不全, 说清楚, 给个补全的办法
+      var gapsText = ui.gapsText(d.gaps);
+      if (gapsText) {
+        el.appendChild(h('p.muted', gapsText + ', 上面的各市场盈亏可能不全。', PB.meta.offline ? '离线模式不会补。'
+          : ['打开', h('a', { href: PB.link('all', '', { params: { a: d.wallet } }) }, '全部市场'), '页看这段日期, 后台会把每个市场都补上。']));
       }
       if (!t.rounds) return;
       // 累计盈亏 + 风控指标(最大回撤 / 盈亏比 / 连赢连亏 / 买入收益率)
@@ -1283,6 +1308,9 @@
             { x: lastTs, label: fmt.time(lastTs, multiDay) }
           ];
       var daily = d.daily;
+      // 哪几天还没统计完
+      var dayUnfinished = Object.create(null);
+      ((d.progress && d.progress.days) || []).forEach(function (x) { dayUnfinished[x.day] = !x.listed || x.fetched < x.resolved; });
       var mode = ctx.params.dm || 'pnl';
       var dailyBox = h('div');
       function drawDaily() {
@@ -1290,7 +1318,7 @@
         if (mode === 'table') {
           dailyBox.appendChild(ui.table([
             { label: '日期', key: 'd', get: function (x) { return x.day; }, cell: function (x) { return PB.dates.label(x.day); } },
-            { label: '盈亏', key: 'p', num: true, get: function (x) { return x.pnl; }, cell: function (x) { return x.rounds ? ui.money(x.pnl) : h('span.muted', '没成交'); } },
+            { label: '盈亏', key: 'p', num: true, get: function (x) { return x.pnl; }, cell: function (x) { return x.rounds ? ui.money(x.pnl) : ui.noTrade(dayUnfinished[x.day]); } },
             { label: '成交额', key: 'v', num: true, get: function (x) { return x.volume; }, cell: function (x) { return fmt.money(x.volume, 0); } },
             { label: '盘前成交', key: 'pre', num: true, get: function (x) { return x.pre_volume; }, cell: function (x) { return ui.preCell(x.pre_volume, x.volume); }, cls: 'hide-s', tip: ui.preTip },
             { label: '轮数', key: 'n', num: true, get: function (x) { return x.rounds; }, cell: function (x) { return String(x.rounds); } },
@@ -1568,8 +1596,13 @@
         return fmt.range(r.start_ts, r.end_ts);
       }
 
+      // 一轮成交了多少: 统计好的写金额(USDC, 按吃单那一边算); 还没统计的只有 Polymarket 给的成交份数
+      function volText(r, brief) {
+        if (r.taker_volume != null) return (brief ? '额 ' + fmt.compact(r.taker_volume) : '成交额 ' + fmt.money(r.taker_volume, 0) + ' USDC');
+        return r.shares ? (brief ? '' : '成交 ') + (brief ? fmt.compact(r.shares) : fmt.shares(r.shares)) + ' 份' : null;
+      }
       var started = [], future = [], liveRound = null, waitCount = 0;
-      var totalVol = 0, totalTakerVol = 0, totalPreVol = 0, fetchedVolCount = 0;
+      var totalTakerVol = 0, totalPreVol = 0, fetchedVolCount = 0;
       var maxVol = 0, hotRound = null;
       var settledCount = 0;
       // 按时间顺序计算每一轮所属的连续连涨/连跌段(遇到平/未结算/未开盘断开)
@@ -1597,12 +1630,11 @@
         } else {
           curRun = null;
         }
-        var v = r.volume || 0;
-        totalVol += v;
-        if (v > maxVol) maxVol = v;
-        if ((r.start_ts <= now || r.winner) && v > (hotRound ? (hotRound.volume || 0) : 0)) hotRound = r;
+        // 比谁成交多用份数: 没统计的轮次也有
+        if ((r.start_ts <= now || r.winner) && (r.shares || 0) > (hotRound ? hotRound.shares : 0)) hotRound = r;
         if (r.taker_volume != null) {
           fetchedVolCount++;
+          if (r.taker_volume > maxVol) maxVol = r.taker_volume;
           totalTakerVol += r.taker_volume;
           totalPreVol += (r.pre_volume || 0);
         }
@@ -1732,7 +1764,7 @@
             (si.side === 'Up' ? '▲ ' : '▼ ') + si.len + ' 连' + (si.side === 'Up' ? '涨' : '跌') +
             ' · 第 ' + si.pos + '/' + si.len + ' 轮 (' + fmt.time(si.run.start_ts) + '–' + fmt.time(si.run.end_ts) + ')'));
         }
-        var volParts = ['市场成交额 ' + fmt.money(r.volume, 0) + ' USDC'];
+        var volParts = [volText(r) || '还没有成交'];
         if (r.fetched) volParts.push(fmt.int(r.traders) + ' 地址');
         hoverTip.appendChild(h('div', volParts.join(' · ')));
         if (r.pre_volume != null && r.pre_volume > 0) {
@@ -2137,20 +2169,20 @@
         }
 
         var volSub = fetchedVolCount > 0
-          ? '吃单统计 ' + fmt.compact(totalTakerVol) + ' · 盘前 ' + fmt.compact(totalPreVol) + ' (' + ui.prePct(totalPreVol, totalTakerVol) + ')'
-          : '已开盘 ' + started.length + ' 轮 · 市场级成交额';
+          ? '盘前 ' + fmt.compact(totalPreVol) + ' (' + ui.prePct(totalPreVol, totalTakerVol) + ') · 统计好的 ' + fetchedVolCount + ' 轮'
+          : '已开盘 ' + started.length + ' 轮, 还没有统计好的';
 
         var hotVal = hotRound
           ? h('a.hot-link', { href: PB.link('round', hotRound.slug) }, roundRangeText(hotRound), stateTag(hotRound))
           : h('span.muted', '暂无');
         var hotSub = hotRound
-          ? '成交额 ' + fmt.money(hotRound.volume, 0) + (hotRound.fetched ? ' · ' + fmt.int(hotRound.traders) + ' 地址' : '') + (hotRound.best ? ' · 最赚 ' + fmt.signed(hotRound.best.pnl) : '')
+          ? volText(hotRound) + (hotRound.fetched ? ' · ' + fmt.int(hotRound.traders) + ' 地址' : '') + (hotRound.best ? ' · 最赚 ' + fmt.signed(hotRound.best.pnl) : '')
           : '还没有已开盘的轮次';
 
         el.appendChild(h('div.stats',
           ui.stat('涨跌分布 (Up / Down)', udVal, udSub),
           ui.stat('连涨 / 连跌极值', streakVal, streakSubNodes),
-          ui.stat('当日市场成交额', fmt.compact(totalVol) + ' USDC', volSub),
+          ui.stat('当日成交额', fetchedVolCount > 0 ? fmt.compact(totalTakerVol) + ' USDC' : '–', volSub),
           ui.stat('最活跃轮次', hotVal, hotSub)));
       }
 
@@ -2235,7 +2267,8 @@
             var span = r.end_ts - r.start_ts;
             var tLabel = span > 3600 ? fmt.range(r.start_ts, r.end_ts) : fmt.time(r.start_ts);
             var metaParts = [];
-            if (r.volume > 0) metaParts.push('额 ' + fmt.compact(r.volume));
+            var vt = volText(r, true);
+            if (vt) metaParts.push(vt);
             if (r.fetched) metaParts.push(fmt.int(r.traders) + ' 人');
             var a = bindTip(h('a.rpill.' + st, { href: PB.link('round', r.slug) },
               h('div.rpill-top', h('span.rpill-time', badgeEl, tLabel), stateTag(r)),
@@ -2292,21 +2325,23 @@
           }
           return h('span.nw', stateTag(r), flawTag(r.flaw));
         } },
-        { label: '市场成交额', key: 'v', num: true, get: function (r) { return r.volume; }, cell: function (r) {
-          var v = r.volume || 0;
+        { label: '成交额', key: 'v', num: true, get: function (r) { return r.taker_volume; }, cell: function (r) {
+          var v = r.taker_volume;
+          if (v == null) return h('span.muted.nw', { title: '还没统计好, 只有 Polymarket 给的成交份数' }, volText(r, true) || '–');
           var pct = maxVol > 0 ? Math.min(100, Math.max(0, v * 100 / maxVol)) : 0;
           return h('span.nw',
             fmt.money(v, 0),
             maxVol > 0 ? h('span.sharebar.hide-s', { title: '相对当日最高轮次(' + fmt.money(maxVol, 0) + ')的比例: ' + Math.round(pct) + '%' },
               v > 0 ? h('i', { style: { width: pct.toFixed(1) + '%' } }) : null) : null);
-        }, tip: 'Gamma 返回的市场级成交额(含双边及盘前挂撤撮合口径，通常大于单轮页里的吃单成交额); 右侧小条按当日最高轮次缩放' },
-        // 左边的市场成交额是 Gamma 给的数, 口径不一定和我们统计的一样: 这里只写金额, 比例(按我们统计的成交算)放在鼠标提示里
+        }, tip: '按吃单那一边算(每笔撮合只算一次), 金额 = 份数 × 成交价; 还没统计好的轮次写的是成交份数。右侧小条按当日最高的一轮缩放' },
         { label: '盘前成交', key: 'pre', num: true, get: function (r) { return r.pre_volume; }, cell: function (r) {
           if (r.pre_volume == null) return h('span.muted', '–');
           if (!(r.pre_volume > 0)) return h('span.muted', '0');
           return h('span', { title: '占这一轮成交的 ' + ui.prePct(r.pre_volume, r.taker_volume) + '(按吃单那一边算, 这一轮共 ' + fmt.money(r.taker_volume, 0) + ' USDC)' }, fmt.money(r.pre_volume, 0));
         }, cls: 'hide-s',
-          tip: '开盘前成交的金额(按吃单那一边算, 每笔撮合只算一次), 鼠标停上去看占这一轮成交的比例; 从统计好的逐笔成交算, 还没统计的轮次是 –。左边的市场成交额是 Polymarket 自己给的数' },
+          tip: '开盘前成交的金额(和成交额一样按吃单那一边算), 鼠标停上去看占这一轮成交额的比例; 还没统计好的轮次是 –' },
+        { label: '成交份数', key: 'sh', num: true, get: function (r) { return r.shares; }, cell: function (r) { return r.shares == null ? h('span.muted', '–') : fmt.shares(r.shares); }, cls: 'hide-m',
+          tip: 'Polymarket 给的数, 它网站上的成交量也是这个口径(一份按 1 美元算), 所以比实际成交的金额大' },
         { label: '地址', key: 'n', num: true, get: function (r) { return r.fetched ? r.traders : null; }, cell: function (r) { return r.fetched ? fmt.int(r.traders) : h('span.muted', '–'); }, cls: 'hide-s' },
         { label: '赚得最多', key: 'b', get: function (r) { return r.best ? r.best.pnl : null; }, cell: function (r) { return r.best ? h('div.duo', ui.who(r.best.who[0], r.best.who[1]), ui.money(r.best.pnl)) : h('span.muted', '–'); }, cls: 'hide-s' },
         { label: '亏得最多', key: 'l', num: false, get: function (r) { return r.worst ? r.worst.pnl : null; }, cell: function (r) { return r.worst ? h('div.duo', ui.who(r.worst.who[0], r.worst.who[1]), ui.money(r.worst.pnl)) : h('span.muted', '–'); }, cls: 'hide-m' }
@@ -2382,7 +2417,7 @@
         type: 'button',
         onclick: function () {
           if (!lastFiltered.length) return;
-          var hdr = ['开盘', '收盘', '结果', '连涨跌', '市场成交额', '吃单成交额', '盘前成交', '地址数', '赚得最多', '最赚盈亏', '亏得最多', '最亏盈亏', 'slug'];
+          var hdr = ['开盘', '收盘', '结果', '连涨跌', '成交额(USDC)', '盘前成交(USDC)', '成交份数', '地址数', '赚得最多', '最赚盈亏', '亏得最多', '最亏盈亏', 'slug'];
           var rowsOut = lastFiltered.map(function (r) {
             var si = streakOf[r.slug];
             var stLabel = si && si.len >= 2 ? ((si.side === 'Up' ? '连涨 ' : '连跌 ') + si.pos + '/' + si.len) : '';
@@ -2391,9 +2426,9 @@
               fmt.time(r.end_ts, true),
               r.winner || (r.start_ts > now ? '未开盘' : r.end_ts > now ? '进行中' : '等结算'),
               stLabel,
-              r.volume,
               r.taker_volume == null ? '' : r.taker_volume,
               r.pre_volume == null ? '' : r.pre_volume,
+              r.shares == null ? '' : r.shares,
               r.fetched ? r.traders : '',
               r.best ? (ui.displayName(r.best.who[0], r.best.who[1]) || r.best.who[0]) : '',
               r.best ? r.best.pnl : '',
@@ -2596,6 +2631,9 @@
       }
       if (r.flaw) {
         el.appendChild(h('div.progress', h('span.flawtext', { title: FLAW_TIP }, '这一轮的成交没对上: ' + r.flaw + '。下面的数字可能不准; 后台会隔一阵再查, 对上了会自己更新。')));
+      }
+      if (d.live_flaw) {
+        el.appendChild(h('div.progress', h('span.flawtext', { title: FLAW_TIP }, '现拉的成交还没对上: ' + d.live_flaw + '。' + (r.end_ts > now ? '正在交易的轮次常有, ' : '刚收盘时常有, ') + '过一会儿刷新一下')));
       }
       var focusBarSlot = h('div');
       el.appendChild(focusBarSlot);
@@ -3015,7 +3053,12 @@
         h('div.pagesub', '观察名单和备注名各市场共用 · 下面是 ' + (all ? '全部 ' + PB.meta.markets.length + ' 个市场合计' : ui.marketLabel(ctx.market)) + ' · ' + spanLabel(ctx) + ' · 金额单位 USDC'),
         h('div.headbtns', seg)));
       if (!all) el.appendChild(ui.progress(d.progress, ui.marketLabel(ctx.market)));
-      else el.appendChild(h('div.progress', h('span', '页面数据 ' + fmt.time(PB.dataAt / 1000, false, true) + ' 取 · 只算已统计好的轮次; 各市场统计到几点见各自的排行榜' + (PB.meta.offline ? ' · 离线模式' : ''))));
+      else {
+        var gapsNote = ui.gapsText(d.gaps);
+        el.appendChild(h('div.progress' + (gapsNote && !PB.meta.offline ? '.busy' : ''), h('span', '页面数据 ' + fmt.time(PB.dataAt / 1000, false, true) + ' 取 · '
+          + (gapsNote ? gapsNote + ', 合计还会变' + (PB.meta.offline ? '' : ', 页面会自己更新') : '只算已统计好的轮次; 各市场统计到几点见各自的排行榜') + (PB.meta.offline ? ' · 离线模式' : ''))));
+      }
+      var unfinished = all ? !!(d.gaps && d.gaps.markets) : ui.unfinished(d.progress);
       var addr = h('input.watch-addr', { type: 'text', placeholder: '地址 0x… 或粘贴 Polymarket 主页链接' });
       var note = h('input', { type: 'text', placeholder: '观察备注(可不填)', maxlength: 200 });
       el.appendChild(h('form.toolbar', { onsubmit: function (e) {
@@ -3078,7 +3121,7 @@
       ];
       if (all) {
         cols.push(
-          { label: '合计盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return r.pnl == null ? h('span.muted', '没成交') : ui.money(r.pnl); } },
+          { label: '合计盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return r.pnl == null ? ui.noTrade(unfinished) : ui.money(r.pnl); } },
           { label: '主要市场', key: 'mk', num: true, get: function (r) { return r.markets ? r.markets.length : 0; }, cell: function (r) {
             if (!r.markets) return h('span.muted', '–');
             return h('div.chips', r.markets.slice(0, 2).map(function (m) {
@@ -3088,7 +3131,7 @@
       } else {
         cols.push(
           { label: '名次', key: 'rank', num: true, get: function (r) { return r.rank; }, cell: function (r) { return r.rank ? fmt.int(r.rank) + ' / ' + fmt.int(d.of) : h('span.muted', '–'); } },
-          { label: '盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return r.pnl == null ? h('span.muted', '没成交') : ui.money(r.pnl); } });
+          { label: '盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return r.pnl == null ? ui.noTrade(unfinished) : ui.money(r.pnl); } });
       }
       cols.push(
         { label: '成交额', key: 'v', num: true, cls: 'hide-s', get: function (r) { return r.volume; }, cell: function (r) { return r.volume == null ? '–' : fmt.money(r.volume, 0); } },
@@ -3139,7 +3182,8 @@
       el.appendChild(ui.card('盈亏怎么算', h('div.prose',
         h('p', '每一轮、每个地址: 盈亏 = 卖出收到的钱 − 买入花的钱 + 结算时手里的份数 × 每份拿回的钱(赢的一边 1 USDC, 输的 0) − 手续费。'),
         h('p', '成交来自 Polymarket Data API(买卖两边都有, 挂单的、吃单的都算); 拆分(split)、合并(merge)不在成交里, 但它们结算时正好值 1 USDC, 不影响盈亏; 赎回就是把份数换成钱, 已经按结算价算进去了。'),
-        h('p', '手续费: Polymarket 只收吃单的, 份数 × 费率 × p × (1 − p); 费率按每一轮写的(BTC 5 / 15 分钟和商品、股指、个股、外汇的日涨跌 0.05, 其余 0.01)。成交接口不直接给手续费, 这里是按公式估的。挂单返佣按天另发, 不在这里。'),
+        h('p', '手续费: Polymarket 只收吃单的, 份数 × 费率 × p × (1 − p); 费率按每一轮写的(BTC 5 / 15 分钟和商品、股指、个股、外汇的日涨跌 0.05, 其余 0.01)。成交接口不直接给手续费, 这里是按公式估的。'),
+        h('p', '没算返佣: Polymarket 每天另外发两种, 一种给挂单的(按挂单成交量分档), 一种给吃单的(最近 30 天成交量够大的地址返一部分手续费, 从 10% 到 60%)。所以做市商、大户实际赚的会比这里多一点。'),
         h('p', '拉到的成交先核对再算: 每笔撮合的吃单方、挂单方都在, 两边份数相等; 一轮里所有人的盈亏(不算手续费)加起来是 0; 总份数不比 Polymarket 记的少。没对上的先不统计, 过会儿重新拉; 收盘 15 分钟还没对上的先算出来、标上"没对上", 之后隔一阵再查。'),
         h('p', '一轮算在它开盘那一刻(' + PB.meta.tz + ')所在的那一天。只统计已经结算的轮次; 收盘后一般半分钟左右能看到(偶尔有结算很慢的, 最多等 3 天)。'),
         h('p', '商品、股指、个股、外汇只在交易时段 / 交易日开, 周末、节假日没有轮次。它们的日涨跌开盘、收盘时间以 Polymarket 写的为准: 股指、个股美东 9:30–16:00; 外汇从前一天美东 17:00 起, 周一那轮从上周五算起, 72 小时。'))));
@@ -3152,7 +3196,7 @@
         h('p', '盘前成交额是其中开盘前成交的部分: 成交时间早于这一轮的开盘时刻。涨跌市场开盘前就能挂单、成交, 这部分就是盘前。口径和成交额一样: 地址是挂单 + 吃单, 市场是吃单那一边, 所以比例可以直接和成交额比。'),
         h('p', '列了成交额的表基本都有一列"盘前成交": 排行榜(还有"谁在赚钱")、全部市场、地址页、轮次复盘、单轮、观察列表; 导出的 CSV 里也有一列。点"盘前成交"表头按它从大到小排, 再点一下从小到大; 手机、平板上这一列收起来了, 在表格上面的"排序"里选"盘前成交 降序 / 升序", 这一列会显示出来。'),
         h('p', '全部市场里的"前 10 名占"、"API 用户占"和每个地址的"占全部": 分子是这些地址的成交额(挂单 + 吃单), 分母是所有地址成交额之和(也是两边都算), 所有地址加起来正好 100%。不拿上面只算吃单那一边的"全部成交额"当分母, 不然一笔撮合两边都在分子里时会算两次, 比例偏高、能超过 100%。'),
-        h('p.muted', '轮次复盘那一页的"市场成交额"直接来自 Polymarket Gamma 接口(口径与官网市场页一致，通常高于单轮页按逐笔统计的吃单成交额)，盘前成交额和它的比例(鼠标停上去看)按我们统计的吃单成交算。'))));
+        h('p.muted', '轮次复盘那一页的"成交份数"是 Polymarket 给的, 它网站上的成交量也是这个口径: 一份按 1 美元算, 所以比实际成交的金额大(一份的价格在 0 到 1 美元之间)。还没统计好的轮次只有份数, 没有成交额。'))));
       el.appendChild(ui.card('地址的交易类型', h('div',
         h('p', '排行榜的"类型"列、对手方的类型、地址页的"交易类型"卡片, 都是按这个地址在所选日期、这个市场里的成交推断它像哪类交易者, 不是平台给的身份。十类从上往下看, 第一条对上的就是:'),
         ui.table([
