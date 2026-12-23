@@ -336,7 +336,7 @@ impl Engine {
             return stop(p, "缓存被别的程序改成按别的时区分日期了".into());
         }
         let room = self.check_disk(st);
-        if room == Room::Full {
+        if room == Room::Full || st.look_only() {
             return stop(p, format!("磁盘快写满了: {}", lock(&self.disk).map(|d| d.describe()).unwrap_or_default()));
         }
         let today = self.clock.day_of(now);

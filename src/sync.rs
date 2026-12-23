@@ -57,6 +57,8 @@ const SAVE_DOWN_SECS: i64 = 60;
 const STUCK_SECS: i64 = 300;
 /// 同一个原因的错, 一分钟最多写几条日志
 const ERROR_LINES: usize = 3;
+/// 磁盘剩得比这还少, 就是一点地方都没有了
+const NO_ROOM: u64 = 1 << 20;
 /// 连接池里最多留几个连接
 const POOL_MAX: usize = 8;
 /// 老缓存升级后补算盘前成交额: 一个事务补几轮(一轮几千条逐笔成交, 一批零点几秒)
@@ -151,8 +153,8 @@ impl Deref for Pooled<'_> {
 impl Drop for Pooled<'_> {
     fn drop(&mut self) {
         if let Some(s) = self.store.take() {
-            // 还在事务里的(出错没收尾)不要了
-            if s.conn.is_autocommit() {
+            // 还在事务里的(出错没收尾)、只读打开的(磁盘写满时)不要了
+            if s.conn.is_autocommit() && !s.look_only() {
                 let mut p = lock(self.pool);
                 if p.len() < POOL_MAX {
                     p.push(s);
@@ -187,6 +189,11 @@ pub struct Engine {
     other_tz: Mutex<Option<String>>,
     /// 磁盘还剩多少(同步前、维护时各看一次)
     disk: Mutex<Option<Disk>>,
+    /// 磁盘写满了, 老缓存升级不了: 现在只能看以前的数据
+    look_only: AtomicBool,
+    /// 测试用: 装作磁盘写满了, 升级不了
+    #[cfg(test)]
+    pub jammed: AtomicBool,
     space: SpaceFn,
     /// 页面上在看的(市场, 日期) → 最后一次有人看的时间; 市场是空的 = "全部市场"页
     views: Mutex<BTreeMap<(&'static str, String), i64>>,
@@ -301,6 +308,9 @@ impl Engine {
             tz_rule: TzRule::Rewrite,
             other_tz: Mutex::new(None),
             disk: Mutex::new(None),
+            look_only: AtomicBool::new(false),
+            #[cfg(test)]
+            jammed: AtomicBool::new(false),
             space: Box::new(crate::disk::space),
             views: Mutex::default(),
             tasks: Mutex::default(),
@@ -335,17 +345,43 @@ impl Engine {
         if let Some(s) = lock(&self.pool).pop() {
             return Ok(Pooled { store: Some(s), pool: &self.pool });
         }
-        let s = if self.ready.load(Ordering::Acquire) {
-            Store::open_fast(&self.db_path)
-        } else {
-            let rule = if self.offline { TzRule::Refuse } else { self.tz_rule };
-            let s = Store::open_opts(&self.db_path, &self.clock, rule);
-            if s.is_ok() {
-                self.ready.store(true, Ordering::Release);
+        let s = if self.ready.load(Ordering::Acquire) { Store::open_fast(&self.db_path) } else { self.first_open() };
+        s.map(|s| Pooled { store: Some(s), pool: &self.pool }).map_err(|e| {
+            // 一点地方都没有时 SQLite 只报一句 disk I/O error, 看不出是怎么回事
+            let why = match self.space_left() {
+                Some((free, total)) if free < NO_ROOM => format!("。磁盘写满了(一共 {}, 只剩 {} KB), 请先给卷扩容", crate::disk::size(total), free >> 10),
+                _ => String::new(),
+            };
+            format!("打不开缓存 {}: {e}{why}", self.db_path.display())
+        })
+    }
+
+    /// 建表、升级。磁盘写满了升级不了的话先只读打开: 以前的数据照样能看, 腾出地方以后下一次打开就升级好了
+    fn first_open(&self) -> rusqlite::Result<Store> {
+        let open = || {
+            #[cfg(test)]
+            if self.jammed.load(Ordering::Acquire) {
+                return Err(crate::store::disk_full());
             }
-            s
+            Store::open_opts(&self.db_path, &self.clock, if self.offline { TzRule::Refuse } else { self.tz_rule })
         };
-        s.map(|s| Pooled { store: Some(s), pool: &self.pool }).map_err(|e| format!("打不开缓存 {}: {e}", self.db_path.display()))
+        match open() {
+            Ok(s) => {
+                self.ready.store(true, Ordering::Release);
+                if self.look_only.swap(false, Ordering::AcqRel) {
+                    crate::log_ts("磁盘", "腾出地方了, 缓存升级好了, 接着同步");
+                }
+                Ok(s)
+            }
+            Err(e) if crate::store::is_full(&e) || self.space_left().is_some_and(|(free, _)| free < NO_ROOM) => {
+                let s = Store::open_look_only(&self.db_path, &self.clock).map_err(|_| e)?;
+                if !self.look_only.swap(true, Ordering::AcqRel) {
+                    crate::log_ts("磁盘", "写满了, 缓存升级要写的一点点也写不进去: 先只能看以前的数据, 腾出地方(给卷扩容)以后自动升级、接着同步");
+                }
+                Ok(s)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -392,8 +428,15 @@ impl Engine {
                 text: format!("缓存被别的程序改成按 {tz} 分日期了, 这个看板按 {} 算, 日期对不上, 已经停止同步。重启看板会自动改回来; 命令行请用和看板一样的时区。", self.clock.name),
             });
         }
-        // 只看缓存时不会再涨, 不用提醒
-        if let Some(d) = lock(&self.disk).filter(|_| !self.offline) {
+        if self.look_only.load(Ordering::Acquire) {
+            let disk = lock(&self.disk).map(|d| format!("{}: ", d.describe())).unwrap_or_default();
+            out.push(Notice {
+                key: "disk-jammed".into(),
+                level: "bad",
+                text: format!("{disk}写满了, 缓存升级不了, 现在只能看以前的数据, 新的进不来。请先给卷扩容, 有地方了会自动升级、接着同步。以后不想再写满, 可以设 POLY_KEEP_DAYS 只留最近几天(比如 14)。"),
+            });
+        } else if let Some(d) = lock(&self.disk).filter(|_| !self.offline) {
+            // 只看缓存时不会再涨, 不用提醒
             let what = match d.room() {
                 Room::Plenty => None,
                 Room::Low => Some(("disk-low", "warn", "剩得不多了, 再少就不补以前的日子。")),
@@ -451,11 +494,15 @@ impl Engine {
         *lock(&self.other_tz) = on.then(|| "UTC".to_string());
     }
 
+    /// 缓存所在的磁盘(卷): (还剩多少, 一共多大)
+    fn space_left(&self) -> Option<(u64, u64)> {
+        // 不带目录的文件名: 看当前目录
+        (self.space)(self.db_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")))
+    }
+
     /// 看一眼磁盘还剩多少, 记下来给页面用; 看不到的系统按够用算
     fn check_disk(&self, store: &Store) -> Room {
-        // 不带目录的文件名: 看当前目录
-        let dir = self.db_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-        let Some((free, total)) = (self.space)(dir) else { return Room::Plenty };
+        let Some((free, total)) = self.space_left() else { return Room::Plenty };
         let d = Disk { db: crate::disk::db_size(&self.db_path), spare: store.spare_bytes().unwrap_or(0), free, total };
         let before = lock(&self.disk).replace(d).map(|d| d.room()).unwrap_or(Room::Plenty);
         let room = d.room();
@@ -692,16 +739,24 @@ impl Engine {
         let mut audit = Some((0i64, 0usize, 0usize));
         while !self.stop.load(Ordering::Acquire) {
             let now = Clock::now();
+            let mut ok = true;
+            let mut room = Room::Plenty;
+            let mut look_only = false;
+            ok &= self.upkeep("看磁盘", |st| {
+                (room, look_only) = (self.check_disk(st), st.look_only());
+                Ok(())
+            });
+            if look_only {
+                // 磁盘写满了, 什么都写不进去: 等腾出地方
+                if !self.pause(10) {
+                    return;
+                }
+                continue;
+            }
             let hourly = now - last_hourly >= 3600;
             if hourly {
                 last_hourly = now;
             }
-            let mut ok = true;
-            let mut room = Room::Plenty;
-            ok &= self.upkeep("看磁盘", |st| {
-                room = self.check_disk(st);
-                Ok(())
-            });
             // 只看缓存时不删: 删了也没法再拉回来
             if hourly && self.keep_days > 0 && !self.offline {
                 ok &= self.upkeep("清理老数据", |st| self.prune(st));
@@ -881,6 +936,9 @@ impl Engine {
         let now = Clock::now();
         if queue.is_empty() || now - *listed_at >= 600 {
             let store = self.open_store()?;
+            if store.look_only() {
+                return Ok(());
+            }
             let first = self.days().last().cloned().unwrap_or_else(|| self.clock.today());
             let list = store.wallets_unchecked(&first, now - 86_400, now - 3600, KIND_SCAN * 10).map_err(|e| e.to_string())?;
             *queue = list.into();
@@ -1752,6 +1810,44 @@ mod tests {
         assert!(e.sync_until_done(&[today], false).unwrap_err().contains("磁盘快写满了"));
         free.store(3 * GB, Ordering::Relaxed);
         assert_eq!((asked(&e), e.notices().len()), (3, 0));
+    }
+
+    /// 磁盘已经写满了才换上新版本(老版本会一直写到满), 缓存升级不了: 看板照样起来, 以前的数据看得到, 页面上说清楚、一个请求也不发;
+    /// 腾出地方自动升级、接着同步。连只读都打不开的, 报错里写明是磁盘满了
+    #[test]
+    fn full_disk_does_not_stop_the_board() {
+        let start = Clock::now() / 300 * 300 - 600;
+        let slug = slug5(start);
+        let (s1, s2) = (slug.clone(), slug.clone());
+        let (e, f, db, today) = small_engine("jammed", move || vec![event(&s1, Some(true), 100.0)], move || trades_of(&s2, start + 30));
+        assert_eq!(run(&e, Some(&today)), 1);
+        let clock = e.clock.clone();
+        drop(e);
+        let e = engine_at(&f.base, &f.base, &db.0, &["btc-updown-5m"], clock);
+        e.jammed.store(true, Ordering::Relaxed);
+        let n = f.seen().len();
+        for _ in 0..2 {
+            assert!(e.open_store().unwrap().look_only() && row(&e, &slug).fills == 3);
+        }
+        assert_eq!((run(&e, None), f.seen().len()), (0, n));
+        assert!(e.sync_until_done(&today, false).unwrap_err().contains("磁盘"));
+        let said = e.notices();
+        assert!(said.len() == 1 && said[0].key == "disk-jammed" && said[0].level == "bad" && said[0].text.contains("扩容"), "{said:?}");
+        // 腾出地方了
+        e.jammed.store(false, Ordering::Relaxed);
+        assert!(!e.open_store().unwrap().look_only() && e.notices().is_empty());
+        e.open_store().unwrap().conn.execute("DELETE FROM days", []).unwrap();
+        run(&e, None);
+        assert!(f.seen().len() > n);
+        // 打不开: 磁盘满了才说是磁盘满了
+        let dir = std::env::temp_dir();
+        let e2 = |free: u64| {
+            let mut e = engine_at(&f.base, &f.base, &dir, &["btc-updown-5m"], beijing());
+            e.space = Box::new(move |_| Some((free, 5 << 30)));
+            e.open_store().err().unwrap()
+        };
+        assert!(e2(20 << 10).contains("磁盘写满了(一共 5.00 GB, 只剩 20 KB), 请先给卷扩容"), "{}", e2(20 << 10));
+        assert!(!e2(1 << 30).contains("扩容"));
     }
 
     /// 缓存一直写不进去、后台一直没有动静: 页面上提示; 好了就没了

@@ -114,10 +114,22 @@ fn refused(msg: String) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(msg))
 }
 
-/// 是不是磁盘写满了
+/// 测试用: 磁盘写满了的错误
 #[cfg(test)]
+pub fn disk_full() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None)
+}
+
+/// 是不是磁盘写满了
 pub fn is_full(e: &rusqlite::Error) -> bool {
     e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
+}
+
+/// 一张表有哪些列、各自的默认值; 没有这张表就是空的
+fn columns(conn: &Connection, table: &str) -> Result<Vec<(String, Option<String>)>> {
+    let mut st = conn.prepare("SELECT name, dflt_value FROM pragma_table_info(?1)")?;
+    let it = st.query_map([table], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    it.collect()
 }
 
 /// 一串名字 → SQL 里 json_each 用的 JSON 数组
@@ -524,6 +536,42 @@ impl Store {
         }
         let _ = store.conn.execute_batch("PRAGMA optimize(0x10002);");
         Ok(store)
+    }
+
+    /// 磁盘写满了, 升级老缓存要写的几 KB 也写不进去(老版本会一直写到满为止): 只读打开, 以前的数据照样能看。
+    /// 老缓存里没有的列、表, 用临时视图、临时表补上默认值(临时的都在内存里, 不占磁盘)。腾出地方以后再 `open` 就升级好了
+    pub fn open_look_only(path: &Path, clock: &Clock) -> Result<Store> {
+        let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_READ_WRITE - OpenFlags::SQLITE_OPEN_CREATE;
+        let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(BUSY_WAIT)?;
+        conn.set_prepared_statement_cache_capacity(STATEMENTS);
+        conn.execute_batch(PRAGMAS)?;
+        let store = Store { conn };
+        // 时区不一样的要把日期都改一遍, 现在改不了
+        store.check_tz(clock, TzRule::Refuse)?;
+        let new = Connection::open_in_memory()?;
+        new.execute_batch(SCHEMA)?;
+        let mut tables = new.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'table'")?;
+        for t in tables.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (name, sql) = t?;
+            let have = columns(&store.conn, &name)?;
+            let lack: String = columns(&new, &name)?
+                .into_iter()
+                .filter(|(c, _)| have.iter().all(|(h, _)| h != c))
+                .map(|(c, v)| format!(", {} AS {c}", v.unwrap_or_else(|| "NULL".into())))
+                .collect();
+            if have.is_empty() {
+                store.conn.execute_batch(&sql.replacen("CREATE TABLE", "CREATE TEMP TABLE", 1))?;
+            } else if !lack.is_empty() {
+                store.conn.execute_batch(&format!("CREATE TEMP VIEW {name} AS SELECT *{lack} FROM main.{name}"))?;
+            }
+        }
+        Ok(store)
+    }
+
+    /// 只能看、不能写(见 open_look_only)
+    pub fn look_only(&self) -> bool {
+        self.conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(false)
     }
 
     /// 已经用 `open` 打开过一次(建表、升级都做过了): 只连上、设 PRAGMA。
@@ -2461,6 +2509,56 @@ mod tests {
         let (_, p, _) = w.iter().find(|(r, _, _)| r.slug == rounds[0].slug).unwrap();
         assert_eq!((p.taker_pre, p.maker_pre), (0.0, 5.0));
         assert!(crate::tape::decode(&s.tape(&rounds[0].slug).unwrap().unwrap(), ts).is_some());
+    }
+
+    /// 磁盘写满了、老缓存升级不了: 只读打开, 缺的列、表都有默认值, 以前的数照样看得到, 写不进去; 之后照常升级
+    #[test]
+    fn full_disk_opens_an_old_cache_read_only() {
+        let c = clock();
+        let db = TmpDb::new("look_only");
+        let r = round(1796613300, Some((1.0, 0.0)));
+        let day = c.day_of(r.start_ts);
+        let (a, b) = ("0x00000000000000000000000000000000000000aa", "0x00000000000000000000000000000000000000bb");
+        let board = |s: &Store| format!("{:?}", s.board("btc-updown-5m", &day, &day).unwrap());
+        let before = {
+            let s = Store::open(&db.0, &c).unwrap();
+            s.upsert_rounds("btc-updown-5m", std::slice::from_ref(&r), &c).unwrap();
+            let fills = fills_of(&r, a, b);
+            let mut infos = HashMap::new();
+            infos.insert(r.condition_id.clone(), crate::pnl::RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp, start_ts: r.start_ts, end_ts: r.end_ts });
+            s.save_round(&r.slug, (1.0, 0.0), &crate::pnl::aggregate(&fills, &infos), fills.len(), &HashMap::new(), &[]).unwrap();
+            s.mark_listed("btc-updown-5m", &day, r.end_ts, false).unwrap();
+            let before = board(&s);
+            // 变回老版本的样子: 没有成交核对、数据版本号的列, 也没有钱包类型这张表
+            let indexes: Vec<String> = {
+                let mut st = s.conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name IN ('rounds', 'days') AND sql IS NOT NULL").unwrap();
+                let it = st.query_map([], |r| r.get(0)).unwrap();
+                it.collect::<Result<_>>().unwrap()
+            };
+            for i in indexes {
+                s.conn.execute_batch(&format!("DROP INDEX {i}")).unwrap();
+            }
+            s.conn
+                .execute_batch(
+                    "ALTER TABLE rounds DROP COLUMN flaw; ALTER TABLE rounds DROP COLUMN checked_at; ALTER TABLE rounds DROP COLUMN taker_sh;
+                     ALTER TABLE days DROP COLUMN rev; DROP TABLE wallet_kinds; DELETE FROM meta WHERE key IN ('audit', 'plan');",
+                )
+                .unwrap();
+            before
+        };
+        let s = Store::open_look_only(&db.0, &c).unwrap();
+        assert!(s.look_only() && board(&s) == before && before.contains(a) && before.contains(b));
+        let x = s.round(&r.slug).unwrap().unwrap();
+        assert!(x.fetched && x.flaw.is_empty(), "{x:?}");
+        assert!(s.wallet_kinds().unwrap().get(a).is_none() && s.flawed_due(r.end_ts, 10).unwrap().is_empty());
+        assert!(s.upsert_rounds("btc-updown-5m", &[round(1796613600, None)], &c).is_err());
+        // 时区不一样的改不了, 说清楚
+        assert!(Store::open_look_only(&db.0, &Clock::new("UTC").unwrap()).err().unwrap().to_string().contains("--tz"));
+        drop(s);
+        // 有地方了: 照常升级, 数不变
+        let s = Store::open(&db.0, &c).unwrap();
+        assert!(!s.look_only() && board(&s) == before);
+        s.upsert_rounds("btc-updown-5m", &[round(1796613600, None)], &c).unwrap();
     }
 
     /// 老版本的缓存(没有盘前成交额两列): 打开时只加列、记下要补算的轮次; 后台分批从存下来的逐笔成交补算,
