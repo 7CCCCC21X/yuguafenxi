@@ -606,9 +606,10 @@ impl Engine {
         cv.notify_all();
     }
 
+    /// 退出前把 WAL 写回主库(没写成也不丢数据, 下次打开会接着写回)
     pub fn checkpoint(&self) {
-        if let Ok(st) = self.open_store() {
-            let _ = st.checkpoint();
+        if let Err(e) = self.open_store().and_then(|st| st.checkpoint().map_err(|e| e.to_string())) {
+            crate::log_ts("缓存", &format!("写回 WAL 失败(不丢数据, 下次打开会接着写回): {e}"));
         }
     }
 
@@ -688,10 +689,10 @@ impl Engine {
             let idle = !self.queue.busy();
             if now - last_ckpt >= if idle { 60 } else { 120 } {
                 last_ckpt = now;
-                // 有人在读时写不回来很平常, 下次再说
+                // 有人在读时写不回来很平常(返回"忙", 不算出错), 下次再说
                 self.upkeep("写回 WAL", |st| {
-                    let _ = if idle { st.checkpoint() } else { st.checkpoint_passive() };
-                    Ok(())
+                    let r = if idle { st.checkpoint() } else { st.checkpoint_passive() };
+                    r.map(|_| ()).map_err(|e| e.to_string())
                 });
             }
             if hourly && room < Room::Full {
@@ -757,8 +758,14 @@ impl Engine {
         if let Some(m) = w.as_ref() {
             return m.clone();
         }
-        let Some(m) = self.open_store().ok().and_then(|st| st.wallet_kinds().ok()) else { return Arc::default() };
-        w.get_or_insert(Arc::new(m)).clone()
+        match self.open_store().and_then(|st| st.wallet_kinds().map_err(|e| e.to_string())) {
+            Ok(m) => w.get_or_insert(Arc::new(m)).clone(),
+            Err(e) => {
+                // 页面照常出, 只是先不带钱包类型; 下次再读
+                self.set_error("读钱包类型", &e);
+                Arc::default()
+            }
+        }
     }
 
     /// 存下查出来的钱包类型; kind 为 "error" 的(RPC 没答上来)只进缓存表, 过一阵再查

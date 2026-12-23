@@ -3,7 +3,7 @@ name = "poly"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Polymarket 加密涨跌市场: 盈利地址排行榜、单地址每日盈亏、网页看板"
+description = "Polymarket 涨跌市场: 盈利地址排行榜、单地址每日盈亏、网页看板"
 publish = false
 
 [[bin]]

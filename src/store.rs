@@ -1639,7 +1639,7 @@ impl Store {
         it.collect()
     }
 
-    /// 查过的钱包类型(按最近查过时间倒序最多加载 20 万条, 避免冷启动无限膨胀)
+    /// 查过的钱包类型(RPC 没答上来的不算)
     pub fn wallet_kinds(&self) -> Result<Kinds> {
         let mut st = self.conn.prepare_cached("SELECT wallet, kind FROM wallet_kinds WHERE kind <> 'error'")?;
         let mut rows = st.query([])?;
@@ -1677,8 +1677,7 @@ impl Store {
         it.collect()
     }
 
-    /// 按昵称找地址(不分大小写, 完全一样的)
-    /// 叫这个名字的地址(昵称会重名; 最多给 `max` 个)
+    /// 叫这个名字的地址(不分大小写, 要完全一样; 昵称会重名, 最多给 `max` 个)
     pub fn wallets_by_name(&self, name: &str, max: usize) -> Result<Vec<String>> {
         let mut st = self.conn.prepare_cached("SELECT wallet FROM names WHERE lower(name) = lower(?1) ORDER BY wallet LIMIT ?2")?;
         let it = st.query_map(params![name.trim(), max as i64], |r| r.get(0))?;

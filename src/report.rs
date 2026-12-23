@@ -269,6 +269,9 @@ pub fn rounds_day(store: &Store, m: &Market, day: &str) -> Result<Value> {
 }
 
 /// 单轮: 每个地址的盈亏 + 逐笔成交(成交是现拉的)
+/// 单轮页最多列多少个地址(一轮一般几十到几百个)。超了只列两头, 页面上写着一共几个
+const MAX_PARTS: usize = 2000;
+
 pub fn round_detail(store: &Store, r: &RoundRow, fills: &[Fill]) -> Result<Value> {
     let pay = r.pay();
     // 参与的地址: 有缓存用缓存; 没有(还没结算或还没拉)就用现拉的成交算
@@ -287,7 +290,13 @@ pub fn round_detail(store: &Store, r: &RoundRow, fills: &[Fill]) -> Result<Value
         v.sort_by(|a, b| b.0.volume().partial_cmp(&a.0.volume()).unwrap_or(std::cmp::Ordering::Equal));
         v
     };
-    parts.truncate(2000);
+    let traders = parts.len();
+    if traders > MAX_PARTS && pay.is_some() {
+        // 赚得最多的、亏得最多的各留一半: 只留前面的话, 亏得最多的反而看不到
+        parts.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        parts.drain(MAX_PARTS / 2..traders - MAX_PARTS / 2);
+    }
+    parts.truncate(MAX_PARTS);
     let mut wallets: Vec<&str> = parts.iter().map(|(p, _)| p.wallet.as_str()).collect();
     wallets.extend(fills.iter().map(|f| f.wallet.as_str()));
     wallets.sort();
@@ -325,7 +334,6 @@ pub fn round_detail(store: &Store, r: &RoundRow, fills: &[Fill]) -> Result<Value
                 .map(|v| {
                     v.iter()
                         .filter(|m| m.wallet != f.wallet && (m.outcome == f.outcome) != (m.buy == f.buy))
-                        .take(30)
                         .map(|m| json!([m.wallet, m.buy, m.outcome, r4(m.size), r4(m.price)]))
                         .collect()
                 })
@@ -342,6 +350,7 @@ pub fn round_detail(store: &Store, r: &RoundRow, fills: &[Fill]) -> Result<Value
             "condition_id": r.condition_id,
         },
         "participants": participants,
+        "traders": traders,
         "trades": trades,
         "names": name_list.into_iter().map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<String, Value>>(),
     }))
@@ -364,6 +373,70 @@ mod tests {
         let t = |w, n| win_pct(w, n);
         assert_eq!([t(299, 300), t(300, 300), t(1, 300), t(0, 300), t(1, 3000), t(1, 2), t(0, 0)], ["99.6%", "100%", "0.3%", "0%", "<0.1%", "50%", "-"]);
         assert_eq!([t(2999, 3000), t(99, 100), t(996, 1000), t(29, 3000)], ["99.9%", "99%", "99.6%", "1%"]);
+    }
+
+    /// 一轮的人太多时: 最赚的、最亏的都在, 写着一共几个; 一笔吃到几十个人的, 每个对手都列出来
+    #[test]
+    fn crowded_round_keeps_both_ends() {
+        let clock = Clock::new("Asia/Shanghai").unwrap();
+        let st = Store::memory(&clock).unwrap();
+        let w = |i: usize| format!("0x{i:040x}");
+        let fill = |wallet: String, buy, outcome, size, price, tx: &str, taker| Fill {
+            condition_id: "c".into(),
+            slug: "btc-updown-5m-1796573700".into(),
+            wallet,
+            buy,
+            outcome,
+            size,
+            price,
+            ts: 1_796_573_800,
+            tx: tx.into(),
+            taker,
+            name: String::new(),
+        };
+        // 第 i 个人(i 从 1 到 1200)吃单买 i 份 Up @0.5, 另外 1200 个人各挂 i 份 Down @0.5: Up 赢, 前一半赚、后一半亏
+        let mut fills = Vec::new();
+        for i in 1..=1200usize {
+            let tx = format!("t{i}");
+            fills.push(fill(w(i), true, 0, i as f64, 0.5, &tx, true));
+            fills.push(fill(w(10_000 + i), true, 1, i as f64, 0.5, &tx, false));
+        }
+        let mut r = RoundRow {
+            slug: "btc-updown-5m-1796573700".into(),
+            market: "btc-updown-5m".into(),
+            day: "2026-12-07".into(),
+            start_ts: 1_796_573_700,
+            end_ts: 1_796_574_000,
+            condition_id: "c".into(),
+            title: String::new(),
+            pay_up: Some(1.0),
+            pay_down: Some(0.0),
+            closed: true,
+            fee_rate: 0.0,
+            fee_exp: 1.0,
+            volume: 0.0,
+            fetched: false,
+            fills: 0,
+            traders: 0,
+            flaw: String::new(),
+            taker_sh: None,
+        };
+        let v = round_detail(&st, &r, &fills).unwrap();
+        let list = v["participants"].as_array().unwrap();
+        assert_eq!((list.len(), &v["traders"]), (MAX_PARTS, &json!(2400)));
+        let pnl = |i: usize| list[i]["pnl"].as_f64().unwrap();
+        assert_eq!((pnl(0), pnl(999), pnl(1000), pnl(1999)), (600.0, 100.5, -100.5, -600.0));
+        // 没结算的按成交额留大的
+        (r.pay_up, r.pay_down) = (None, None);
+        let v = round_detail(&st, &r, &fills).unwrap();
+        let list = v["participants"].as_array().unwrap();
+        assert_eq!((list.len(), &list[0]["taker"], &list[1999]["pnl"]), (MAX_PARTS, &json!(600.0), &Value::Null));
+        assert!(list.iter().all(|p| p["taker"].as_f64().unwrap() + p["maker"].as_f64().unwrap() >= 100.5));
+
+        let mut fills = vec![fill(w(1), true, 0, 45.0, 0.5, "t", true)];
+        fills.extend((0..45).map(|i| fill(w(100 + i), true, 1, 1.0, 0.5, "t", false)));
+        let v = round_detail(&st, &r, &fills).unwrap();
+        assert_eq!((v["trades"][0][6].as_array().unwrap().len(), &v["traders"]), (45, &json!(46)));
     }
 
     #[test]

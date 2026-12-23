@@ -1,4 +1,4 @@
-//! `poly`: Polymarket 加密涨跌市场的盈亏统计。
+//! `poly`: Polymarket 涨跌市场(加密货币、商品、股指、个股、外汇)的盈亏统计。
 //!
 //! - `poly web`  网页看板(排行榜、全部市场、地址页、轮次复盘、观察列表)
 //! - `poly rank` 某一天(或几天)某个市场所有地址的盈亏排行榜
@@ -86,10 +86,10 @@ struct WebArgs {
     /// 端口(部署平台给的 PORT 优先)
     #[arg(long, env = "PORT", default_value_t = 8787)]
     port: u16,
-    /// 自动补拉今天往前几天(含今天)
+    /// 自动补拉今天往前几天(含今天; 1–400)
     #[arg(long, env = "POLY_BACKFILL", default_value_t = 2)]
     backfill: u32,
-    /// 同时拉几批成交
+    /// 几个线程同步(列轮次、拉成交; 1–16)
     #[arg(long, env = "POLY_WORKERS", default_value_t = 8)]
     workers: usize,
     /// 观察列表文件
@@ -116,7 +116,7 @@ struct WebArgs {
     /// 缓存只留最近几天(页面正在看的不删); 0 = 一直留着
     #[arg(long, env = "POLY_KEEP_DAYS", default_value_t = 0)]
     keep_days: u32,
-    /// 网页服务处理线程数
+    /// 网页服务处理线程数(2–64)
     #[arg(long, env = "POLY_WEB_THREADS", default_value_t = 16)]
     web_threads: usize,
     /// 网页大查询的缓存最多占多少内存(MB, 16-512): 算好的合计、压缩好的响应各不超过这么多
@@ -129,7 +129,7 @@ struct RankArgs {
     /// 哪一天(YYYY-MM-DD), 默认今天
     #[arg(long)]
     date: Option<String>,
-    /// 往前合计几天(含 --date 那天)
+    /// 往前合计几天(含 --date 那天; 最多 60)
     #[arg(long, default_value_t = 1)]
     days: u32,
     /// 列前多少名
@@ -154,7 +154,7 @@ struct PnlArgs {
     /// 地址, 多个用逗号分隔
     #[arg(long, env = "POLY_ADDRESS")]
     address: String,
-    /// 看最近几天
+    /// 看最近几天(最多 400)
     #[arg(long, default_value_t = 7)]
     days: u32,
     /// 到哪一天为止(默认今天)
@@ -163,6 +163,24 @@ struct PnlArgs {
     /// 缓存是按别的时区分日期的时, 把它改成 --tz 的时区(看板也要改成同一个时区再重启); 不写就报错、不动缓存
     #[arg(long, default_value_t = false)]
     rewrite_tz: bool,
+}
+
+/// 看板的参数写得超出范围: 写一行日志, 按离得最近的能用的数来(不拒绝启动: 别因为一个数写大了, 重新部署时看板起不来)
+fn within<T: Ord + Copy + std::fmt::Display>(name: &str, v: T, lo: T, hi: T) -> T {
+    let used = v.clamp(lo, hi);
+    if used != v {
+        log_ts("启动", &format!("{name} 写的是 {v}, 只能是 {lo} 到 {hi}, 按 {used} 来"));
+    }
+    used
+}
+
+/// 命令行的 --days: 超出范围直接报错, 免得少算了几天还不知道
+fn days_arg(days: u32, max: u32) -> Result<u32, String> {
+    if (1..=max).contains(&days) {
+        Ok(days)
+    } else {
+        Err(format!("--days 只能是 1 到 {max}(写的是 {days})"))
+    }
 }
 
 fn tz_rule(rewrite: bool) -> TzRule {
@@ -293,11 +311,15 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         ));
     }
     let remarks = a.remarks.unwrap_or_else(|| a.watchlist.with_file_name("remarks.json"));
-    let mut engine = Engine::new(client, db.clone(), clock, list.clone(), a.backfill, a.workers);
+    let backfill = within("--backfill(POLY_BACKFILL)", a.backfill, 1, 400);
+    let workers = within("--workers(POLY_WORKERS)", a.workers, 1, 16);
+    let threads = within("--web-threads(POLY_WEB_THREADS)", a.web_threads, 2, 64);
+    let cache_mb = within("--cache-mb(POLY_CACHE_MB)", a.cache_mb, 16, 512);
+    let mut engine = Engine::new(client, db.clone(), clock, list.clone(), backfill, workers);
     engine.keep_days = a.keep_days;
     engine.offline = a.offline;
     // 等着接口的单轮页最多占网页线程的四分之一
-    engine.live = live::Live::new((a.web_threads / 4).clamp(1, 4));
+    engine.live = live::Live::new((threads / 4).clamp(1, 4));
     let rpc = a.rpc.trim();
     if !a.offline && !rpc.is_empty() && rpc != "off" {
         engine.rpc = Some(chain::Rpc::new(rpc));
@@ -312,8 +334,8 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             engine.clock.name,
             list.len(),
             list[0].label,
-            a.backfill,
-            a.cache_mb.clamp(16, 512)
+            backfill,
+            cache_mb
         ),
     );
     let maint_handle = {
@@ -335,8 +357,8 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             password,
             watch_path: a.watchlist,
             remarks_path: remarks,
-            threads: a.web_threads.clamp(2, 64),
-            cache_mb: a.cache_mb.clamp(16, 512),
+            threads,
+            cache_mb,
         },
     );
     log_ts("停机", "正在停止后台任务并回写 WAL ……");
@@ -383,7 +405,7 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
     if !Clock::valid_day(&end) {
         return Err(format!("日期写得不对: {end}"));
     }
-    let first = Clock::first_day(&end, a.days.clamp(1, 60)).ok_or("日期写得不对")?;
+    let first = Clock::first_day(&end, days_arg(a.days, 60)?).ok_or("日期写得不对")?;
     let days = Clock::days_between(&first, &end);
     let mut engine = Engine::new(client, db, clock, vec![m], 1, 4);
     engine.offline = a.offline;
@@ -492,7 +514,7 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
     if !Clock::valid_day(&end) {
         return Err(format!("日期写得不对: {end}"));
     }
-    let first = Clock::first_day(&end, a.days.clamp(1, 400)).ok_or("日期写得不对")?;
+    let first = Clock::first_day(&end, days_arg(a.days, 400)?).ok_or("日期写得不对")?;
     let (s, _) = clock.bounds(&first).ok_or("日期写得不对")?;
     let (_, e) = clock.bounds(&end).ok_or("日期写得不对")?;
     let store = store::Store::open_opts(&db, &clock, tz_rule(a.rewrite_tz)).map_err(|e| e.to_string())?;
@@ -689,6 +711,13 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_out_of_range() {
+        assert_eq!([within("x", 0, 1, 16), within("x", 8, 1, 16), within("x", 99, 1, 16)], [1, 8, 16]);
+        assert_eq!(days_arg(60, 60), Ok(60));
+        assert!(days_arg(0, 60).is_err() && days_arg(61, 60).unwrap_err().contains("1 到 60(写的是 61)"));
+    }
 
     #[test]
     fn money_format() {

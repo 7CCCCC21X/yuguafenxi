@@ -2750,7 +2750,7 @@
       var noTape = !!d.tape_missing;
       el.appendChild(h('div.stats',
         ui.stat('吃单成交额', noTape ? '–' : fmt.money(vol, 0), noTape ? '缓存里没有逐笔成交' : fmt.int(trades.length) + ' 笔吃单(每笔只算一次)'),
-        ui.stat('参与地址', fmt.int(d.participants.length)),
+        ui.stat('参与地址', fmt.int(Math.max(d.traders || 0, d.participants.length))),
         ui.stat('盘前成交额', noTape ? '–' : fmt.money(preVol, 0), noTape ? '缓存里没有逐笔成交' : fmt.int(pre.length) + ' 笔 · 占成交额 ' + ui.prePct(preVol, vol)),
         ui.stat('费率', r.fee_rate ? String(r.fee_rate) : '免手续费', '吃单手续费 = 份数 × 费率 × p × (1 − p)')));
       if (noTape) {
@@ -2893,6 +2893,7 @@
       // 参与的地址(支持搜索 + 结算后按盈亏筛选 + 一键聚焦看它的成交)
       // 下面几个筛选都写进地址栏: 页面自己刷新、点进地址再返回时还在
       var parts = d.participants;
+      var unlisted = Math.max(0, (d.traders || 0) - parts.length);   // 人太多时服务器只给两头
       var partSearch = h('input.search', { type: 'search', placeholder: '搜地址 / 备注名 / 昵称', value: ctx.params.pq || '' });
       var pf = r.winner && /^(win|loss)$/.test(ctx.params.pf || '') ? ctx.params.pf : '';
       var partStat = h('span.filter-stat.muted');
@@ -3083,8 +3084,10 @@
         });
       }
       var tradeSideSeg = mkTradeSideSeg();
-      var partsCard = ui.card('参与的地址 (' + fmt.int(parts.length) + ')' + (r.fetched ? '' : ' · 还没进缓存, 按现拉的成交算'),
-        h('div', parts.length ? h('div.toolbar', partSearch, pfSeg, partStat) : null, partsBox));
+      var partsCard = ui.card('参与的地址 (' + fmt.int(parts.length + unlisted) + ')' + (r.fetched ? '' : ' · 还没进缓存, 按现拉的成交算'),
+        h('div', parts.length ? h('div.toolbar', partSearch, pfSeg, partStat) : null,
+          unlisted ? h('p.muted', '人太多, 只列了' + (r.winner ? '赚得最多和亏得最多的各 ' + fmt.int(parts.length / 2) + ' 个' : '成交额最大的 ' + fmt.int(parts.length) + ' 个') + ', 还有 ' + fmt.int(unlisted) + ' 个没列(搜索和筛选也只在列出来的里面找)。') : null,
+          partsBox));
       var tradesCard = ui.card(tradesTitle,
         h('div', list.length ? h('div.toolbar', tradeSearch, tradeSideSeg, pre.length ? preOnlyBox : null, tradeStat) : null, tradesBox));
       var listsWrap = h('div');
