@@ -252,9 +252,94 @@ fn slow_results_are_reused_for_a_moment() {
     assert_eq!(ask("d"), "4");
     pretend(5, 95_000);
     assert_eq!(ask("d"), "5");
+    // 有新的昵称也一样; 昵称表还是旧的那版时算的, 记着是旧的, 过一阵还会再贴
+    st.engine.names_ver.fetch_add(1, Ordering::Relaxed);
+    pretend(5, 80_000);
+    assert_eq!(ask("d"), "5");
+    pretend(5, 95_000);
+    assert_eq!(ask("d"), "6");
+    pretend(5, 95_000);
+    assert_eq!(ask("d"), "7");
+    all_names(&st, &st.engine.open_store().unwrap()).unwrap();
+    pretend(5, 95_000);
+    assert_eq!(ask("d"), "8");
+    pretend(5, 95_000);
+    assert_eq!(ask("d"), "8");
     // 没算成: 不留着, 原来的也不动
     let bad = cached(&st, "x".into(), "a".into(), |_| Err((503, "忙".into())));
     assert!(matches!(bad, Err((503, _))) && !lock(&st.cache).contains_key("x"));
+}
+
+/// 打开缓存里没有的一轮, 接口不通: 几个页面同时要、反复刷新, 都只真的问一次, 不会一个接一个地等到超时; 通了以后照常打开。
+/// Polymarket 上没有的也只问一次
+#[test]
+fn unknown_round_is_asked_once() {
+    let dir = Dir(std::env::temp_dir().join(format!("poly_unknown_{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (up, asked) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let slug = format!("doge-updown-5m-{T}");
+    let f = {
+        let (up, asked, slug) = (up.clone(), asked.clone(), slug.clone());
+        Fake::start(move |u| {
+            if !u.starts_with("/events") {
+                return Answer::json(json!({"data": []}));
+            }
+            asked.fetch_add(1, Ordering::Relaxed);
+            if !up.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(150));
+                return Answer::status(404);
+            }
+            let hit: Vec<Value> = asked_slugs(u).iter().filter(|a| **a == slug).map(|a| event(a, Some(true), 10.0)).collect();
+            Answer::json(json!({"events": hit}))
+        })
+    };
+    let st = state(&dir.0, &f.base, &["doge-updown-5m"]);
+    let open = |slug: &str| text(&st, Method::GET, "/api/round", &format!("slug={slug}"), None).map_err(|e| e.0);
+    let twelve = |slug: &str| std::thread::scope(|s| (0..12).map(|_| s.spawn(|| open(slug).err())).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect::<HashSet<_>>());
+    assert_eq!(twelve(&slug), HashSet::from([Some(502)]));
+    let first = asked.load(Ordering::Relaxed);
+    assert_eq!(twelve(&slug), HashSet::from([Some(502)]));
+    assert_eq!(asked.load(Ordering::Relaxed), first);
+    up.store(true, Ordering::Relaxed);
+    let none = format!("doge-updown-5m-{}", T + 300);
+    assert_eq!(twelve(&none), HashSet::from([Some(404)]));
+    assert_eq!(asked.load(Ordering::Relaxed), first + 1);
+    st.engine.live.forget_failures();
+    assert_eq!(twelve(&slug), HashSet::from([None]));
+    assert_eq!(asked.load(Ordering::Relaxed), first + 2);
+}
+
+/// 停机不等慢的: 有人在等接口回话, 几秒也就走了(部署平台 10 秒就强杀); 后台的活同时收到信号, 不用等网页停完
+#[test]
+fn stopping_does_not_wait_for_slow_answers() {
+    use std::io::Write;
+    let dir = Dir(std::env::temp_dir().join(format!("poly_stop_{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let f = Fake::start(|_| {
+        std::thread::sleep(Duration::from_secs(20));
+        Answer::status(404)
+    });
+    let st = state(&dir.0, &f.base, &["doge-updown-5m"]);
+    let background = {
+        let e = st.engine.clone();
+        std::thread::spawn(move || e.maintain_forever())
+    };
+    let (told, port) = std::sync::mpsc::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let web = {
+        let st = st.clone();
+        std::thread::spawn(move || serve_until(st, "127.0.0.1:0", 4, |p| told.send(p).unwrap(), async { drop(stopped.await) }))
+    };
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port.recv().unwrap())).unwrap();
+    c.write_all(format!("GET /api/round?slug=doge-updown-5m-{T} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).unwrap();
+    while f.seen().is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let began = Instant::now();
+    stop.send(()).unwrap();
+    web.join().unwrap().unwrap();
+    assert!(began.elapsed() < DRAIN + Duration::from_secs(1), "{:?}", began.elapsed());
+    assert!(background.is_finished());
 }
 
 /// 算好的合计按字节算上限: 装不下先丢最久没用的, 一份就超的不留
@@ -361,6 +446,17 @@ fn connections_are_kept_between_requests() {
         tokio::time::sleep(s(12)).await;
         crowded.store(true, Ordering::Relaxed);
         assert!(closed(&mut c).await <= 5);
+        // 连接再多, 响应还没收完的也不算空着: 停了 10 秒接着收, 一个字节都不少
+        crowded.store(false, Ordering::Relaxed);
+        let mut c = dial(&st, &crowded, &stop);
+        c.write_all(ask("/js/views.js").as_bytes()).await.unwrap();
+        let mut first = [0; 100];
+        c.read_exact(&mut first).await.unwrap();
+        crowded.store(true, Ordering::Relaxed);
+        tokio::time::sleep(s(10)).await;
+        let mut rest = Vec::new();
+        let more = tokio::time::timeout(s(1), c.read_to_end(&mut rest)).await;
+        assert!(more.is_err() && rest.len() + first.len() == got.len(), "{more:?} {} {}", rest.len(), got.len());
         // 看板要停了: 空着的马上断
         crowded.store(false, Ordering::Relaxed);
         let mut c = dial(&st, &crowded, &stop);

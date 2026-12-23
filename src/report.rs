@@ -54,6 +54,8 @@ pub fn winner_label(pay: Option<(f64, f64)>) -> Value {
 
 /// 一段时间里各个市场的轮次进度
 pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Result<Value> {
+    // 版本先读: 读到一半正好存进新成交时, 宁可版本旧一点(页面再刷一次), 不能数是旧的、版本是新的(页面就停在旧的了)
+    let data = store.rev(Some(m.key), d1, d2).map_err(e)?;
     let mut days = Vec::new();
     let (mut total, mut resolved, mut fetched, mut ended) = (0, 0, 0, 0);
     let (mut last_fetched, mut last_resolved, mut flawed) = (0, 0, 0);
@@ -71,7 +73,7 @@ pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Resu
     // stamp: 这个市场这段日期盈亏数据的版本, 变了页面才需要重画(别的市场、别的日期在同步不算); 还有几天没列过轮次也算进去
     // (列过了才知道是没有轮次, 还是还没查)。轮次复盘还列着没统计的、没对上的轮次, 多看三样: 一共几轮、结算了几轮、几轮没对上
     let unlisted = days.iter().filter(|d| d["listed"] == json!(false)).count();
-    let rev = format!("{}.{unlisted}", store.rev(Some(m.key), d1, d2).map_err(e)?);
+    let rev = format!("{data}.{unlisted}");
     Ok(json!({
         "total": total, "resolved": resolved, "fetched": fetched, "ended": ended, "flawed": flawed, "days": days,
         "last_fetched": last_fetched, "last_resolved": last_resolved,
@@ -118,6 +120,12 @@ pub fn gaps(store: &Store, list: &[&'static Market], d1: &str, d2: &str) -> Resu
 pub fn stamp_all(store: &Store, d1: &str, d2: &str) -> Result<String> {
     let listed: i64 = store.listed_days_by_market(d1, d2).map_err(e)?.values().sum();
     Ok(format!("{}.{listed}", store.rev(None, d1, d2).map_err(e)?))
+}
+
+/// 上面那个指纹里盈亏数据的版本(去掉最后一段): 合计只跟着它走, 又列完一个市场不用重新加一遍。
+/// 从指纹里取, 不另外读一次: 两次读之间存进了新成交, 旧的合计就会配上新的指纹
+pub fn data_rev(stamp: &str) -> &str {
+    stamp.rsplit_once('.').map_or(stamp, |(rev, _)| rev)
 }
 
 fn round_json(r: &RoundRow, p: &Pos, pnl: f64) -> Value {
@@ -400,6 +408,8 @@ mod tests {
         assert_eq!(stamp(), one);
         st.set_listed("btc-updown-1h", &day, 9).unwrap();
         assert_ne!(stamp(), one);
+        // 只是又列完一个市场: 盈亏数据的版本没变
+        assert_eq!((data_rev(&stamp()), data_rev(&one)), (st.rev(None, "2026-12-07", "2026-12-08").unwrap().as_str(), data_rev(&stamp())));
         st.prune_before("2026-12-08", i64::MAX, &[], &|| false).unwrap();
         assert_eq!(stamp(), empty);
     }

@@ -75,7 +75,7 @@ impl Drop for Slot<'_> {
 
 pub struct Live {
     kept: Mutex<VecDeque<Kept>>,
-    /// condition → (什么时候没拉成, 为什么)
+    /// 要的东西(condition, 或者轮次的 slug) → (什么时候没拉成, 为什么)
     failed: Mutex<HashMap<String, (i64, String)>>,
     pulling: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     slots: Slots,
@@ -92,9 +92,41 @@ impl Live {
         }
     }
 
-    /// 页面要去问接口: 先占个名额, 满了等几秒还没有就算了
-    pub fn slot(&self) -> Result<Slot<'_>, LiveErr> {
+    /// 先占个名额, 满了等几秒还没有就算了
+    fn slot(&self) -> Result<Slot<'_>, LiveErr> {
         self.slots.take(SLOT_WAIT).ok_or(LiveErr::Busy)
+    }
+
+    /// 页面要的一样东西, 现问接口。同一样(`key`)同时只问一次: 后来的等前面的问完, `have` 里有了就直接用;
+    /// 刚才没问到的, 隔几秒才真的再问(不然接口不通时, 排着的一个接一个地等到超时, 把网页的线程占满)
+    pub fn ask<T>(&self, key: &str, have: impl Fn() -> Option<T>, pull: impl FnOnce() -> Result<T, String>) -> Result<T, LiveErr> {
+        let _slot = self.slot()?;
+        let gate = {
+            let mut g = lock(&self.pulling);
+            g.retain(|_, m| Arc::strong_count(m) > 1);
+            g.entry(key.to_string()).or_default().clone()
+        };
+        let _g = lock(&gate);
+        if let Some(v) = have() {
+            return Ok(v);
+        }
+        {
+            let now = Clock::now();
+            let mut f = lock(&self.failed);
+            f.retain(|_, (at, _)| (0..FAIL_SECS).contains(&(now - *at)));
+            if let Some((_, why)) = f.get(key) {
+                return Err(LiveErr::Down(why.clone()));
+            }
+        }
+        pull().map_err(|why| {
+            lock(&self.failed).insert(key.to_string(), (Clock::now(), why.clone()));
+            LiveErr::Down(why)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn forget_failures(&self) {
+        lock(&self.failed).clear();
     }
 
     /// 结算以后拉的、对得上的一直能用; 没结算的只用几秒(盘中拉的在结算以后要重新拉)
@@ -107,44 +139,18 @@ impl Live {
 
     /// 一轮的成交: 刚拉过就用刚拉的, 不然用 `pull` 现拉
     pub fn round(&self, condition: &str, settled: bool, pull: impl FnOnce() -> Result<LiveRound, String>) -> Result<Arc<LiveRound>, LiveErr> {
-        if let Some(r) = self.kept(condition, settled, Clock::now()) {
+        let have = || self.kept(condition, settled, Clock::now());
+        if let Some(r) = have() {
             return Ok(r);
         }
-        let _slot = self.slot()?;
-        // 同一轮同时只拉一次: 后来的等前面的拉完, 直接用它的
-        let gate = {
-            let mut g = lock(&self.pulling);
-            g.retain(|_, m| Arc::strong_count(m) > 1);
-            g.entry(condition.to_string()).or_default().clone()
-        };
-        let _g = lock(&gate);
-        let now = Clock::now();
-        if let Some(r) = self.kept(condition, settled, now) {
-            return Ok(r);
-        }
-        {
-            let mut f = lock(&self.failed);
-            f.retain(|_, (at, _)| (0..FAIL_SECS).contains(&(now - *at)));
-            if let Some((_, why)) = f.get(condition) {
-                return Err(LiveErr::Down(why.clone()));
-            }
-        }
-        let r = pull();
-        let now = Clock::now();
-        match r {
-            Ok(r) => {
-                let round = Arc::new(r);
-                let mut kept = lock(&self.kept);
-                kept.retain(|k| k.condition != condition);
-                kept.push_front(Kept { condition: condition.to_string(), at: now, settled, round: round.clone() });
-                kept.truncate(KEEP);
-                Ok(round)
-            }
-            Err(why) => {
-                lock(&self.failed).insert(condition.to_string(), (now, why.clone()));
-                Err(LiveErr::Down(why))
-            }
-        }
+        self.ask(condition, have, || {
+            let round = Arc::new(pull()?);
+            let mut kept = lock(&self.kept);
+            kept.retain(|k| k.condition != condition);
+            kept.push_front(Kept { condition: condition.to_string(), at: Clock::now(), settled, round: round.clone() });
+            kept.truncate(KEEP);
+            Ok(round)
+        })
     }
 }
 

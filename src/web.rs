@@ -41,7 +41,7 @@ use crate::markets::{self, Market};
 use crate::out::Out;
 use crate::overall::Overall;
 use crate::report;
-use crate::store::{Agg, Store};
+use crate::store::{Agg, RoundRow, Store};
 use crate::sync::{lock, Engine, Notice};
 use conn::{PerIp, Stage, Timed, Waits};
 
@@ -63,7 +63,7 @@ const JS_APP: &str = include_str!("../web/js/app.js");
 /// 严格内容安全策略(所有页面无内联脚本、无内联样式)
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
-/// 钱包类型有新查出来的, 最多隔多久重新贴一遍
+/// 钱包类型有新查出来的、昵称有新的或者改了, 最多隔多久重新贴一遍
 const RETAG: Duration = Duration::from_secs(90);
 /// 数据刚变、但结果是刚算的: 算了多久, 就再用它的几倍那么久(最多 REUSE_MAX)。
 /// 几个人一起看、数据一直在变时不会各算各的; 算得快的几乎马上就是新的
@@ -94,6 +94,8 @@ const API_BODY_LIMIT: usize = 64 * 1024;
 /// 观察列表、备注名能一次存一批: 2000 个地址、每个 200 字的备注也放得下
 const LIST_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const MAX_CONNS: usize = 256;
+/// 停机时最多等正在发的响应多久(后台线程另外等, 见 main.rs 的 SHUTDOWN_WAIT; 加起来要比部署平台强杀的 10 秒短)
+const DRAIN: Duration = Duration::from_secs(3);
 /// 一个公网 IP 最多同时开几条(IPv6 按 /64 算); 反向代理、内网的不限, 那是很多人共用的
 const MAX_CONNS_PER_IP: usize = 64;
 const MAX_CONCURRENT_LOGINS: usize = 4;
@@ -140,8 +142,8 @@ impl Asset {
 struct Entry {
     /// 数据指纹: 变了就要重算
     fp: String,
-    /// 贴钱包类型时的版本
-    kver: u64,
+    /// 贴的钱包类型、写的昵称是第几版的
+    vers: (u64, u64),
     made: Instant,
     took: Duration,
     used: Instant,
@@ -415,11 +417,13 @@ fn bind_addr(host: &str, port: u16) -> String {
     }
 }
 
-/// `POLY_ALLOWED_HOSTS`: 逗号分隔的域名, 从浏览器地址栏整个复制来的(带 https://、带路径)也认; `*` 或者没写是都放行(None)。
+/// `POLY_ALLOWED_HOSTS`: 逗号分隔的域名(用分号、空格隔开, 外面带引号的也认), 从浏览器地址栏整个复制来的(带 https://、带路径)也认;
+/// `*` 或者没写是都放行(None)。
 /// 写得不对就报错, 不能悄悄丢掉: 全写错了等于没有限制。`local`: 只监听本机时总是放行本机的几个名字
 fn parse_allowed_hosts(raw: &str, local: bool) -> Result<Option<Vec<String>>, String> {
     let mut list = Vec::new();
-    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+    let parts = raw.split(|c: char| c.is_whitespace() || ",;，；、".contains(c)).map(|p| p.trim_matches(['"', '\'', '`'])).filter(|p| !p.is_empty());
+    for part in parts {
         if part == "*" {
             return Ok(None);
         }
@@ -574,8 +578,8 @@ async fn serve_listener<F: Future<Output = ()>>(listener: TcpListener, state: Ar
             }
         }
     }
-    // 等待最多 5 秒让在途连接释放
-    let _ = timeout(Duration::from_secs(5), conn_sem.acquire_many(MAX_CONNS as u32)).await;
+    // 等正在发的响应发完
+    let _ = timeout(DRAIN, conn_sem.acquire_many(MAX_CONNS as u32)).await;
 }
 
 /// 管一条连接, 到它断开或者看板要停了为止。`crowded`: 现在连接是不是太多了
@@ -598,34 +602,42 @@ where
     tokio::pin!(conn);
     if matches!(race2(conn.as_mut(), stop.changed()).await, Either::Right(_)) {
         conn.as_mut().graceful_shutdown();
-        let _ = timeout(Duration::from_secs(5), conn.as_mut()).await;
+        let _ = timeout(DRAIN, conn.as_mut()).await;
     }
 }
 
 pub fn serve(engine: Arc<Engine>, cfg: WebConfig) -> Result<(), String> {
-    let addr = bind_addr(&cfg.host, cfg.port);
     let state = build_state(engine, &cfg)?;
-    let max_blocking = cfg.threads.clamp(2, 64) + 12;
+    let shown = if cfg.host == "0.0.0.0" { "127.0.0.1" } else { &cfg.host };
+    let started = |port| crate::log_ts("看板", &format!("看板已启动: http://{}/  (Ctrl+C / SIGTERM 退出)", bind_addr(shown, port)));
+    serve_until(state, &bind_addr(&cfg.host, cfg.port), cfg.threads, started, wait_shutdown_signal())
+}
+
+/// 开网页服务, 一直到 `stop`。`started`: 开始监听了, 告诉它端口
+fn serve_until(state: Arc<State>, addr: &str, threads: usize, started: impl FnOnce(u16), stop: impl Future<Output = ()>) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
-        .max_blocking_threads(max_blocking)
+        .max_blocking_threads(threads.clamp(2, 64) + 12)
         .build()
         .map_err(|e| format!("建不了异步运行时: {e}"))?;
-    rt.block_on(async move {
-        let listener = TcpListener::bind(&addr).await.map_err(|e| format!("在 {addr} 上启动不了网页服务: {e}"))?;
-        let port = listener.local_addr().map(|a| a.port()).unwrap_or(cfg.port);
-        let shown = if cfg.host == "0.0.0.0" {
-            "127.0.0.1".to_string()
-        } else if cfg.host.contains(':') && !cfg.host.starts_with('[') {
-            format!("[{}]", cfg.host)
-        } else {
-            cfg.host.clone()
+    let engine = state.engine.clone();
+    let res = rt.block_on(async move {
+        let bound = TcpListener::bind(addr).await.and_then(|l| Ok((l.local_addr()?.port(), l)));
+        let (port, listener) = bound.map_err(|e| format!("在 {addr} 上启动不了网页服务: {e}"))?;
+        started(port);
+        let stop = async move {
+            stop.await;
+            // 后台同步和网页一起收尾, 不等网页停完才开始; 页面上正在等着重试接口的也马上放手
+            engine.shutdown();
         };
-        crate::log_ts("看板", &format!("看板已启动: http://{shown}:{port}/  (Ctrl+C / SIGTERM 退出)"));
-        serve_listener(listener, state, wait_shutdown_signal()).await;
+        serve_listener(listener, state, stop).await;
         Ok(())
-    })
+    });
+    // 还在算大查询、等接口回话的线程不等了(能拖十几二十秒, 部署平台 10 秒就强杀)。丢下它们没关系:
+    // 写缓存都在事务里, 写了一半的下次打开时撤掉; 观察列表、备注是写好了再换名
+    rt.shutdown_background();
+    res
 }
 
 #[derive(Clone)]
@@ -859,7 +871,8 @@ fn host_name(h: &str) -> Option<String> {
             return None;
         }
     }
-    if !host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.') {
+    // 下划线不合域名的规矩, 但 docker compose 里的服务名常有
+    if !host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._".contains(&b)) {
         return None;
     }
     Some(host.to_string())
@@ -1394,6 +1407,40 @@ fn ise_log(ctx: &str, e: impl std::fmt::Display) -> (u16, String) {
     crate::log_ts("看板", &format!("{ctx}: {e}"));
     (500, "服务内部出错，请稍后重试".into())
 }
+/// 缓存里没有的一轮: 现问接口, 问到了存进缓存。Polymarket 上没有的是 None, 十分钟内不再去问
+fn find_round(state: &State, m: &Market, slug: &str) -> Result<Option<RoundRow>, (u16, String)> {
+    let engine = &state.engine;
+    let have = || {
+        {
+            let now = Clock::now();
+            let mut none = lock(&state.no_round);
+            none.retain(|_, at| now - *at < 600);
+            if none.contains_key(slug) {
+                return Some(Ok(None));
+            }
+        }
+        store(state).and_then(|st| st.round(slug).map_err(dbe)).transpose().map(|r| r.map(Some))
+    };
+    if let Some(r) = have() {
+        return r;
+    }
+    // 外层的错是接口没给数据(几秒内不再去问), 里层的是自己读写缓存出错
+    let pull = || {
+        let Some(r) = engine.client.round_by_slug(slug, &Budget::page()).map_err(|e| e.to_string())? else {
+            let mut none = lock(&state.no_round);
+            while none.len() >= 1000 {
+                let Some(old) = none.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) else { break };
+                none.remove(&old);
+            }
+            none.insert(slug.to_string(), Clock::now());
+            return Ok(Ok(None));
+        };
+        let saved = store(state).and_then(|st| st.upsert_rounds(m.key, &[r], &engine.clock).and_then(|_| st.round(slug)).map_err(|e| ise_log("存轮次失败", e)));
+        Ok(saved.and_then(|r| r.map(Some).ok_or_else(|| ise_log("存轮次", "存不进缓存"))))
+    };
+    engine.live.ask(slug, have, pull).map_err(live_err)?
+}
+
 /// 单轮页去问接口没问到: 说清楚是接口的问题, 过一会儿再试就行
 fn live_err(e: LiveErr) -> (u16, String) {
     match e {
@@ -1449,13 +1496,13 @@ fn gate(state: &State, key: &str) -> Arc<Mutex<()>> {
     g.entry(key.to_string()).or_default().clone()
 }
 
-/// 还能用的结果: 数据没变的(钱包类型有新的, 过一阵才重新贴), 或者数据变了但刚算出来不久的
+/// 还能用的结果: 数据没变的(钱包类型、昵称有新的, 过一阵才重新贴), 或者数据变了但刚算出来不久的
 fn cache_hit(state: &State, key: &str, fp: &str) -> Option<Bytes> {
-    let kver = state.engine.kinds_ver.load(Ordering::Relaxed);
+    let vers = (state.engine.kinds_ver.load(Ordering::Relaxed), state.engine.names_ver.load(Ordering::Relaxed));
     let mut c = lock(&state.cache);
     let e = c.get_mut(key)?;
     let age = e.made.elapsed();
-    let good = e.fp == fp && (e.kver == kver || age < RETAG);
+    let good = e.fp == fp && (e.vers == vers || age < RETAG);
     if !good && age >= (e.took * REUSE_TIMES).min(REUSE_MAX) {
         return None;
     }
@@ -1474,7 +1521,9 @@ fn cached(state: &State, key: String, fp: String, compute: impl FnOnce(&mut Out)
         return Ok(Reply::Cached(gz));
     }
     let began = Instant::now();
-    let kver = state.engine.kinds_ver.load(Ordering::Relaxed);
+    // 昵称表最多 30 秒重读一次(见 all_names), 记的是读到的那一版, 不是现在最新的
+    let names = lock(&state.names).as_ref().map_or(0, |(ver, _, _)| *ver);
+    let vers = (state.engine.kinds_ver.load(Ordering::Relaxed), names);
     let kinds = state.engine.wallet_kinds();
     let mut out = Out::new(&kinds);
     compute(&mut out)?;
@@ -1482,7 +1531,7 @@ fn cached(state: &State, key: String, fp: String, compute: impl FnOnce(&mut Out)
     let now = Instant::now();
     if gz.len() <= state.cache_bytes {
         let mut c = lock(&state.cache);
-        c.insert(key, Entry { fp, kver, made: now, took: now - began, used: now, gz: gz.clone() });
+        c.insert(key, Entry { fp, vers, made: now, took: now - began, used: now, gz: gz.clone() });
         let mut total: usize = c.values().map(|e| e.gz.len()).sum();
         while total > state.cache_bytes {
             let Some(oldest) = c.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) else { break };
@@ -1786,12 +1835,10 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                 Some(a) => Some(resolve_wallet(state, &st, a)?),
                 None => None,
             };
-            // 整个市场的合计只跟着盈亏数据走; 又列完了一个市场只是进度变了, 不用重新加一遍
-            let rev = st.rev(None, &d1, &d2).map_err(dbe)?;
             let stamp = report::stamp_all(&st, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
             let key = format!("overall|{d1}|{d2}|{}", address.clone().unwrap_or_default());
             cached(state, key, stamp.clone(), |out| {
-                let all = overall_data(state, &st, &d1, &d2, &rev)?;
+                let all = overall_data(state, &st, &d1, &d2, report::data_rev(&stamp))?;
                 let names = all_names(state, &st)?;
                 let done = match &address {
                     Some(w) => out.write(&all.one(&st, &engine.markets, (&d1, &d2), w, &names, &stamp).map_err(dbe)?),
@@ -1869,43 +1916,10 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             let st = store(state)?;
             let row = match st.round(&slug).map_err(dbe)? {
                 Some(r) => r,
+                None if engine.offline => return Err((404, "离线模式，缓存里没有这一轮".into())),
                 None => {
-                    let now = Clock::now();
-                    {
-                        let mut miss = lock(&state.no_round);
-                        miss.retain(|_, at| now - *at < 600);
-                        if miss.contains_key(&slug) {
-                            return Err((404, "Polymarket 上没有这一轮".to_string()));
-                        }
-                    }
                     drop(st);
-                    let g_arc = gate(state, &format!("gamma-round|{slug}"));
-                    let _g = lock(&g_arc);
-                    let st2 = store(state)?;
-                    if let Some(r) = st2.round(&slug).map_err(dbe)? {
-                        r
-                    } else if engine.offline {
-                        return Err((404, "离线模式，缓存里没有这一轮".to_string()));
-                    } else {
-                        drop(st2);
-                        let _slot = engine.live.slot().map_err(live_err)?;
-                        let found = engine.client.round_by_slug(&slug, &Budget::page()).map_err(|e| live_err(LiveErr::Down(e.to_string())))?;
-                        let Some(r) = found else {
-                            let mut miss = lock(&state.no_round);
-                            if miss.len() >= 1000 {
-                                miss.retain(|_, at| now - *at < 600);
-                                while miss.len() >= 900 {
-                                    let Some(old) = miss.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) else { break };
-                                    miss.remove(&old);
-                                }
-                            }
-                            miss.insert(slug.clone(), now);
-                            return Err((404, "Polymarket 上没有这一轮".to_string()));
-                        };
-                        let st3 = store(state)?;
-                        st3.upsert_rounds(mk.key, &[r], &engine.clock).map_err(dbe)?;
-                        st3.round(&slug).map_err(dbe)?.ok_or_else(|| ise_log("存轮次", "存不进缓存"))?
-                    }
+                    find_round(state, mk, &slug)?.ok_or_else(|| (404, "Polymarket 上没有这一轮".to_string()))?
                 }
             };
             let st = store(state)?;
@@ -2534,7 +2548,11 @@ mod tests {
         assert_eq!(parse_allowed_hosts("a.com, *", true), Ok(None));
         assert_eq!(parse_allowed_hosts(" Poly.Example.com ,https://b.up.railway.app/board?x=1,c.com:8443", false), list(&["poly.example.com", "b.up.railway.app", "c.com"]));
         assert_eq!(parse_allowed_hosts("", true), list(&["127.0.0.1", "localhost", "[::1]"]));
-        for bad in ["a b.com", "https://", "*.example.com", "a.com;b.com"] {
+        // 别的隔开方式、外面带引号的(从别处复制来的常有)
+        assert_eq!(parse_allowed_hosts("\"a.com\"; b.com c.com，'d.com'\n", false), list(&["a.com", "b.com", "c.com", "d.com"]));
+        assert_eq!(parse_allowed_hosts("\"*\"", false), Ok(None));
+        assert_eq!(parse_allowed_hosts("my_app:8787", false), list(&["my_app"]));
+        for bad in ["https://", "*.example.com", "a.com:port", "例子.com"] {
             assert!(parse_allowed_hosts(&format!("ok.com,{bad}"), false).unwrap_err().contains(bad), "{bad}");
         }
     }

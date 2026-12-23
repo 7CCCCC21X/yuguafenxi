@@ -88,6 +88,10 @@ impl<S, C: Fn() -> bool> Timed<S, C> {
 
     /// 没东西可读: 等到什么时候再看; 等够了(该断了)是 None
     fn due(&self, now: Instant) -> Option<Instant> {
+        // 响应还没写完、对方暂时没收: 不是空着, 该不该断由写的那一边管
+        if self.write_timer.is_some() {
+            return Some(now + self.waits.look);
+        }
         let served = self.stage.served.load(Ordering::Acquire);
         if self.stage.busy.load(Ordering::Acquire) {
             return Some(self.last + self.waits.flight).filter(|t| *t > now);
@@ -237,6 +241,12 @@ mod tests {
         // 下一个请求正在收的不受影响
         c.head = Some((1, t + s(12)));
         assert_eq!(c.due(t + s(13)), Some(t + s(17)));
+        // 响应还没写完: 连接再多也不算空着
+        c.head = None;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let _in = rt.enter();
+        c.write_timer = Some(Box::pin(sleep_until(t + s(27))));
+        assert_eq!(c.due(t + s(20)), Some(t + s(25)));
     }
 
     #[test]
