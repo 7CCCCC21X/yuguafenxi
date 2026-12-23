@@ -1786,10 +1786,12 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                 Some(a) => Some(resolve_wallet(state, &st, a)?),
                 None => None,
             };
+            // 整个市场的合计只跟着盈亏数据走; 又列完了一个市场只是进度变了, 不用重新加一遍
+            let rev = st.rev(None, &d1, &d2).map_err(dbe)?;
             let stamp = report::stamp_all(&st, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
             let key = format!("overall|{d1}|{d2}|{}", address.clone().unwrap_or_default());
             cached(state, key, stamp.clone(), |out| {
-                let all = overall_data(state, &st, &d1, &d2, &stamp)?;
+                let all = overall_data(state, &st, &d1, &d2, &rev)?;
                 let names = all_names(state, &st)?;
                 let done = match &address {
                     Some(w) => out.write(&all.one(&st, &engine.markets, (&d1, &d2), w, &names, &stamp).map_err(dbe)?),
@@ -2257,8 +2259,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                 engine.clock.short(now).split(' ').next_back().unwrap_or(""),
             ));
             out.push_str("名次,地址,备注名,昵称,盈亏(USDC),成交额,轮数,赚钱的轮数,胜率,估算手续费,挂单成交额,吃单成交额,盘前成交额,交易类型,钱包类型\n");
-            // 金额两位小数: 和网页上的导出同一种取法(先 4 位再 2 位, 正好一半的进上去)
-            let c2 = |x: f64| (report::r4(x) * 100.0).round() / 100.0;
+            let c2 = report::cents;
             for (i, a) in bd.rows.iter().enumerate() {
                 let w = a.wallet.as_str();
                 let style = bd.styles[i];
@@ -2634,8 +2635,8 @@ mod tests {
             };
             store.upsert_rounds("btc-updown-4h", &[r4h], c).unwrap();
             store.upsert_rounds("sol-updown-1d", &[r1d], c).unwrap();
-            store.save_rounds(&[crate::store::RoundSave { slug: "btc-updown-4h-1796619600", pay: (1.0, 0.0), pos: Vec::new(), fills: 0, tape: crate::tape::encode(&[], 1796619600), audit: Default::default() }], &HashMap::new()).unwrap();
-            store.save_rounds(&[crate::store::RoundSave { slug: "sol-updown-1d-1796490000", pay: (0.0, 1.0), pos: Vec::new(), fills: 0, tape: crate::tape::encode(&[], 1796490000), audit: Default::default() }], &HashMap::new()).unwrap();
+            store.save_round("btc-updown-4h-1796619600", (1.0, 0.0), &[], 0, &HashMap::new(), &crate::tape::encode(&[], 1796619600)).unwrap();
+            store.save_round("sol-updown-1d-1796490000", (0.0, 1.0), &[], 0, &HashMap::new(), &crate::tape::encode(&[], 1796490000)).unwrap();
         }
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
         rt.block_on(async move {

@@ -172,9 +172,15 @@ pub struct RoundRow {
     pub taker_sh: Option<f64>,
 }
 
+/// 一轮的盈亏是按什么算的: 开盘、收盘时间, 手续费的费率和指数
+pub type Basis = (i64, i64, f64, f64);
+
 impl RoundRow {
     pub fn pay(&self) -> Option<(f64, f64)> {
         Some((self.pay_up?, self.pay_down?))
+    }
+    pub fn basis(&self) -> Basis {
+        (self.start_ts, self.end_ts, self.fee_rate, self.fee_exp)
     }
     /// 成交了多少份: Gamma 给的和自己数的取多的那个; 都不知道是 None
     pub fn shares(&self) -> Option<f64> {
@@ -334,6 +340,7 @@ impl KnownRound {
 pub struct RoundSave<'a> {
     pub slug: &'a str,
     pub pay: (f64, f64),
+    pub basis: Basis,
     pub pos: Vec<Pos>,
     pub fills: usize,
     pub tape: Vec<u8>,
@@ -1286,7 +1293,8 @@ impl Store {
     /// 一轮拉完了: 存每个地址的持仓和盈亏、逐笔成交, 记下昵称
     #[cfg(test)]
     pub fn save_round(&self, slug: &str, pay: (f64, f64), pos: &[Pos], fills: usize, names: &HashMap<String, String>, tape: &[u8]) -> Result<()> {
-        self.save_rounds(&[RoundSave { slug, pay, pos: pos.to_vec(), fills, tape: tape.to_vec(), audit: Audit::default() }], names).map(|_| ())
+        let Some(r) = self.round(slug)? else { return Ok(()) };
+        self.save_rounds(&[RoundSave { slug, pay, basis: r.basis(), pos: pos.to_vec(), fills, tape: tape.to_vec(), audit: Audit::default() }], names).map(|_| ())
     }
 
     /// 一批轮次拉完了(一个事务): 存每个地址的持仓和盈亏、逐笔成交, 记下昵称; 返回改了几个昵称
@@ -1296,7 +1304,7 @@ impl Store {
             let now = Clock::now();
             let mut renamed = 0;
             let mut touched: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut of = tx.prepare_cached("SELECT market, day, pay_up, pay_down FROM rounds WHERE slug = ?1")?;
+            let mut of = tx.prepare_cached("SELECT market, day, pay_up, pay_down, start_ts, end_ts, fee_rate, fee_exp FROM rounds WHERE slug = ?1")?;
             let mut unroll = tx.prepare_cached("DELETE FROM rollups WHERE market = ?1 AND day = ?2")?;
             let mut unroll_rows = tx.prepare_cached("DELETE FROM wday WHERE market = ?1 AND day = ?2")?;
             let mut del = tx.prepare_cached("DELETE FROM pos WHERE slug = ?1")?;
@@ -1315,11 +1323,15 @@ impl Store {
             for r in rounds {
                 let (slug, pay) = (r.slug, r.pay);
                 // 这一轮刚被 prune_before 清理了: 不写, 免得留下没有轮次的持仓、逐笔成交
-                type Now = ((String, String), Option<(f64, f64)>);
-                let now_is = of.query_row(params![slug], |r| Ok(((r.get(0)?, r.get(1)?), r.get::<_, Option<f64>>(2)?.zip(r.get(3)?)))).optional()?;
-                let Some((day, known)): Option<Now> = now_is else { continue };
-                // 拉成交的这一会儿结算价改了: 盈亏是按旧的算的, 不存, 下次按新的重新统计
-                if known.is_some_and(|k| k != pay) {
+                type Now = ((String, String), Option<(f64, f64)>, Basis);
+                let now_is = of
+                    .query_row(params![slug], |r| {
+                        Ok(((r.get(0)?, r.get(1)?), r.get::<_, Option<f64>>(2)?.zip(r.get(3)?), (r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+                    })
+                    .optional()?;
+                let Some((day, known, basis)): Option<Now> = now_is else { continue };
+                // 拉成交的这一会儿结算价、开收盘时间或费率改了: 盈亏是按旧的算的, 不存, 下次按新的重新统计
+                if known.is_some_and(|k| k != pay) || basis != r.basis {
                     continue;
                 }
                 done.execute(params![slug, pay.0, pay.1, r.fills as i64, r.pos.len() as i64, now, r.audit.flaw, r.audit.taker_sh])?;
@@ -1465,7 +1477,8 @@ impl Store {
     /// 一个市场在 [d1, d2] 里每个地址的合计(按盈亏从高到低)
     pub fn board(&self, market: &str, d1: &str, d2: &str) -> Result<Vec<Agg>> {
         let src = day_rows("market = ?1 AND day BETWEEN ?2 AND ?3", "r.market = ?1 AND r.day BETWEEN ?2 AND ?3", "CROSS JOIN");
-        let sql = format!("SELECT wallet, {} FROM ({src}) GROUP BY wallet ORDER BY SUM(pnl) DESC", agg_select("?2"));
+        // 盈亏一样的按地址排: 名次每次都一样, 和全部市场页也一样
+        let sql = format!("SELECT wallet, {} FROM ({src}) GROUP BY wallet ORDER BY SUM(pnl) DESC, wallet", agg_select("?2"));
         let mut st = self.conn.prepare_cached(&sql)?;
         let it = st.query_map(params![market, d1, d2], |r| agg_from(r, 0, 1))?;
         it.collect()
@@ -1610,7 +1623,7 @@ impl Store {
 
     /// 一轮里每个地址的持仓和盈亏(按盈亏从高到低)
     pub fn round_positions(&self, slug: &str) -> Result<Vec<(Pos, f64)>> {
-        let sql = format!("SELECT {POS_COLS} FROM pos p WHERE p.slug = ?1 ORDER BY p.pnl DESC");
+        let sql = format!("SELECT {POS_COLS} FROM pos p WHERE p.slug = ?1 ORDER BY p.pnl DESC, p.wallet");
         let mut st = self.conn.prepare_cached(&sql)?;
         let it = st.query_map(params![slug], |r| pos_from(r, 0))?;
         it.collect()
@@ -1826,6 +1839,47 @@ mod tests {
         assert!(s.round(slug).unwrap().is_none());
         assert!(s.round_positions(slug).unwrap().is_empty());
         assert!(s.tape(slug).unwrap().is_none());
+    }
+
+    /// 拉成交的那几秒里费率、开收盘时间更正了: 按旧的算出来的盈亏不存, 这一轮照样等着统计
+    #[test]
+    fn save_checks_what_it_was_computed_from() {
+        let c = clock();
+        let s = Store::memory(&c).unwrap();
+        let (m, ts) = ("btc-updown-5m", 1_796_573_700);
+        let first = Round { fee_rate: -1.0, ..round(ts, Some((1.0, 0.0))) };
+        s.upsert_rounds(m, std::slice::from_ref(&first), &c).unwrap();
+        let old = s.round(&first.slug).unwrap().unwrap().basis();
+        let save = |basis: Basis| {
+            let r = RoundSave { slug: &first.slug, pay: (1.0, 0.0), basis, pos: vec![pos(&first.slug, "0xa", 10.0, 6.0)], fills: 1, tape: vec![1], audit: Audit::default() };
+            s.save_rounds(&[r], &HashMap::new()).unwrap();
+            s.round(&first.slug).unwrap().unwrap().fetched
+        };
+        for fixed in [round(ts, None), Round { end_ts: ts + 600, ..round(ts, None) }] {
+            s.upsert_rounds(m, &[fixed], &c).unwrap();
+            assert!(!save(old));
+        }
+        assert!(save(s.round(&first.slug).unwrap().unwrap().basis()));
+    }
+
+    /// 盈亏一样的按地址排: 每次都一样, 和全部市场页也一样
+    #[test]
+    fn equal_pnl_is_ordered_by_address() {
+        let c = clock();
+        let s = Store::memory(&c).unwrap();
+        let (m, ts) = ("btc-updown-5m", 1_796_573_700);
+        let rounds: Vec<Round> = (0..4).map(|i| round(ts + i * 300, Some((1.0, 0.0)))).collect();
+        s.upsert_rounds(m, &rounds, &c).unwrap();
+        // 一半在汇总里, 一半现算; 地址故意倒着存
+        for (r, w) in rounds.iter().zip(["0xd", "0xb", "0xc", "0xa"]) {
+            s.save_round(&r.slug, (1.0, 0.0), &[pos(&r.slug, w, 10.0, 6.0)], 1, &HashMap::new(), &[1]).unwrap();
+        }
+        let day = c.day_of(ts);
+        let order = || s.board(m, &day, &day).unwrap().into_iter().map(|a| a.wallet).collect::<Vec<_>>();
+        assert_eq!(order(), ["0xa", "0xb", "0xc", "0xd"]);
+        s.mark_listed(m, &day, ts, true).unwrap();
+        s.build_rollup(m, &day).unwrap();
+        assert_eq!(order(), ["0xa", "0xb", "0xc", "0xd"]);
     }
 
     #[test]
@@ -2044,7 +2098,8 @@ mod tests {
         let r = round(ts, Some((1.0, 0.0)));
         s.upsert_rounds(m, std::slice::from_ref(&r), &c).unwrap();
         let bad = Audit { taker_sh: 5.0, flaw: "x".into() };
-        s.save_rounds(&[RoundSave { slug: &r.slug, pay: (1.0, 0.0), pos: Vec::new(), fills: 0, tape: vec![1], audit: bad.clone() }], &HashMap::new()).unwrap();
+        let basis = s.round(&r.slug).unwrap().unwrap().basis();
+        s.save_rounds(&[RoundSave { slug: &r.slug, pay: (1.0, 0.0), basis, pos: Vec::new(), fills: 0, tape: vec![1], audit: bad.clone() }], &HashMap::new()).unwrap();
         let due = |now: i64| s.flawed_due(now, 10).unwrap().len();
         assert_eq!(due(ts + 100 * 86_400), 1);
         let set = |at: i64| s.conn.execute("UPDATE rounds SET checked_at = ?1", params![at]).unwrap();

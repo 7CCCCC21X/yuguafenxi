@@ -24,6 +24,11 @@ pub fn r4(x: f64) -> f64 {
     (x * 10_000.0).round() / 10_000.0 + 0.0 // + 0.0 把 -0 变成 0
 }
 
+/// 金额写成两位小数时的取法: 和网页上一样(先 4 位再 2 位, 正好一半的进上去), 导出、命令行、网页才不会差一分
+pub fn cents(x: f64) -> f64 {
+    (r4(x) * 100.0).round() / 100.0
+}
+
 /// 胜率写成文字: 取整, 但不到 100% 的不写成 100%(299 / 300 写 99.6%), 不是 0 的不写成 0%。和页面上的 fmt.pct 一样
 pub fn win_pct(wins: i64, rounds: i64) -> String {
     if rounds <= 0 {
@@ -108,9 +113,11 @@ pub fn gaps(store: &Store, list: &[&'static Market], d1: &str, d2: &str) -> Resu
     Ok(json!({"markets": markets, "rounds": rounds, "days": days}))
 }
 
-/// 所有市场这段日期的数据指纹(全部市场、观察列表"全部市场"用)
+/// 所有市场这段日期的数据指纹(全部市场、观察列表"全部市场"用): 盈亏数据的版本, 加上一共列过多少个(市场, 日子)。
+/// 页面上写着"还有几个市场不完整": 最后才列完的市场要是没有轮次, 盈亏数据不会再变, 只看它的话页面就一直停在旧的
 pub fn stamp_all(store: &Store, d1: &str, d2: &str) -> Result<String> {
-    store.rev(None, d1, d2).map_err(e)
+    let listed: i64 = store.listed_days_by_market(d1, d2).map_err(e)?.values().sum();
+    Ok(format!("{}.{listed}", store.rev(None, d1, d2).map_err(e)?))
 }
 
 fn round_json(r: &RoundRow, p: &Pos, pnl: f64) -> Value {
@@ -258,8 +265,9 @@ pub fn rounds_day(store: &Store, m: &Market, day: &str) -> Result<Value> {
                 "slug": r.slug, "title": r.title, "start_ts": r.start_ts, "end_ts": r.end_ts,
                 "winner": winner_label(r.pay()), "volume": r4(r.volume), "shares": r.shares().map(r4), "fetched": r.fetched,
                 "fills": r.fills, "traders": r.traders, "fee_rate": r.fee_rate.max(0.0), "flaw": r.flaw,
-                "taker_volume": x.map(|x| r4(x.taker)),
-                "pre_volume": x.map(|x| r4(x.taker_pre)),
+                // 统计过、一笔成交都没有的是 0, 不是"还没统计好"
+                "taker_volume": r.fetched.then(|| x.map_or(0.0, |x| r4(x.taker))),
+                "pre_volume": r.fetched.then(|| x.map_or(0.0, |x| r4(x.taker_pre))),
                 "best": x.map(|x| json!({"who": named(&x.best.0), "pnl": r4(x.best.1)})),
                 "worst": x.map(|x| json!({"who": named(&x.worst.0), "pnl": r4(x.worst.1)})),
             })
@@ -364,6 +372,7 @@ mod tests {
     fn rounding() {
         assert_eq!(r4(1.234_56), 1.2346);
         assert_eq!(r4(f64::NAN), 0.0);
+        assert_eq!([cents(1013.885), cents(28.755), cents(-0.005), cents(0.124_96)], [1013.89, 28.76, -0.01, 0.13]);
         assert_eq!(winner_label(Some((0.0, 1.0))), json!("Down"));
         assert_eq!(winner_label(None), Value::Null);
     }
@@ -373,6 +382,55 @@ mod tests {
         let t = |w, n| win_pct(w, n);
         assert_eq!([t(299, 300), t(300, 300), t(1, 300), t(0, 300), t(1, 3000), t(1, 2), t(0, 0)], ["99.6%", "100%", "0.3%", "0%", "<0.1%", "50%", "-"]);
         assert_eq!([t(2999, 3000), t(99, 100), t(996, 1000), t(29, 3000)], ["99.9%", "99%", "99.6%", "1%"]);
+    }
+
+    /// 最后才列完、又没有轮次的市场, 全部市场页也要知道; 清理掉一天也是(老缓存的版本号全是 0)
+    #[test]
+    fn all_markets_stamp_follows_listing() {
+        let clock = Clock::new("Asia/Shanghai").unwrap();
+        let st = Store::memory(&clock).unwrap();
+        let day = ["2026-12-07".to_string()];
+        let stamp = || stamp_all(&st, "2026-12-07", "2026-12-08").unwrap();
+        let empty = stamp();
+        st.set_listed("doge-updown-1h", &day, 5).unwrap();
+        let one = stamp();
+        assert_ne!(one, empty);
+        // 又列了一遍、没有变化: 不用重画
+        st.set_listed("doge-updown-1h", &day, 9).unwrap();
+        assert_eq!(stamp(), one);
+        st.set_listed("btc-updown-1h", &day, 9).unwrap();
+        assert_ne!(stamp(), one);
+        st.prune_before("2026-12-08", i64::MAX, &[], &|| false).unwrap();
+        assert_eq!(stamp(), empty);
+    }
+
+    /// 轮次复盘: 统计过、一笔成交都没有的轮次写 0; 还没统计的才是空的
+    #[test]
+    fn empty_round_is_counted() {
+        let clock = Clock::new("Asia/Shanghai").unwrap();
+        let st = Store::memory(&clock).unwrap();
+        let m = crate::markets::find("btc-updown-5m").unwrap();
+        let mk = |ts: i64| crate::api::Round {
+            slug: format!("btc-updown-5m-{ts}"),
+            start_ts: ts,
+            end_ts: ts + 300,
+            event_id: "1".into(),
+            condition_id: format!("c{ts}"),
+            title: "t".into(),
+            pay: Some((1.0, 0.0)),
+            closed: true,
+            fee_rate: 0.05,
+            fee_exp: 1.0,
+            volume: 0.0,
+            token_up: "1".into(),
+            token_down: "2".into(),
+        };
+        let (a, b) = (mk(1_796_573_700), mk(1_796_574_000));
+        st.upsert_rounds(m.key, &[a.clone(), b], &clock).unwrap();
+        st.save_round(&a.slug, (1.0, 0.0), &[], 0, &HashMap::new(), &[1]).unwrap();
+        let v = rounds_day(&st, m, &clock.day_of(a.start_ts)).unwrap();
+        let of = |i: usize| (v["rounds"][i]["fetched"].clone(), v["rounds"][i]["taker_volume"].clone(), v["rounds"][i]["pre_volume"].clone());
+        assert_eq!((of(0), of(1)), ((json!(true), json!(0.0), json!(0.0)), (json!(false), Value::Null, Value::Null)));
     }
 
     /// 一轮的人太多时: 最赚的、最亏的都在, 写着一共几个; 一笔吃到几十个人的, 每个对手都列出来

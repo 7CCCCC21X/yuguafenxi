@@ -383,9 +383,10 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
 /// 停机时最多等后台线程多久
 const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// 金额: 两位小数、三位一逗号, 取法和网页一样(见 report::cents)
 fn money(x: f64) -> String {
     let sign = if x < 0.0 { "-" } else { "" };
-    let v = x.abs();
+    let v = report::cents(x.abs());
     let int = v.trunc() as u64;
     let frac = ((v - v.trunc()) * 100.0).round() as u64;
     let (int, frac) = if frac >= 100 { (int + 1, 0) } else { (int, frac) };
@@ -490,13 +491,13 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
                 web::csv_cell(r["wallet"].as_str().unwrap_or("")),
                 web::csv_cell(r["name"].as_str().unwrap_or("")),
                 r["pnl"].as_f64().unwrap_or(0.0),
-                r["volume"].as_f64().unwrap_or(0.0),
+                report::cents(r["volume"].as_f64().unwrap_or(0.0)),
                 r["rounds"],
                 r["wins"],
                 r["fee"].as_f64().unwrap_or(0.0),
-                r["maker"].as_f64().unwrap_or(0.0),
-                r["taker"].as_f64().unwrap_or(0.0),
-                r["pre_volume"].as_f64().unwrap_or(0.0)
+                report::cents(r["maker"].as_f64().unwrap_or(0.0)),
+                report::cents(r["taker"].as_f64().unwrap_or(0.0)),
+                report::cents(r["pre_volume"].as_f64().unwrap_or(0.0))
             ));
         }
         std::fs::write(&path, out).map_err(|e| format!("写不了 {}: {e}", path.display()))?;
@@ -722,6 +723,7 @@ mod tests {
     #[test]
     fn money_format() {
         assert_eq!(money(1234567.891), "1,234,567.89");
+        assert_eq!([money(1013.885), money(28.755)], ["1,013.89", "28.76"]);
         assert_eq!(money(-0.005), "-0.01");
         assert_eq!(money(999.999), "1,000.00");
         assert_eq!(money(0.0), "0.00");

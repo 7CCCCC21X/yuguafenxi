@@ -1027,7 +1027,7 @@ impl Engine {
             if !audit.ok() {
                 crate::log_ts("同步", &format!("{} 的成交没对上, 先这样统计, 页面上标着: {}", r.slug, audit.flaw));
             }
-            saves.push(RoundSave { slug: &r.slug, pay, pos: by_slug.remove(r.slug.as_str()).unwrap_or_default(), fills: these.len(), tape, audit });
+            saves.push(RoundSave { slug: &r.slug, pay, basis: r.basis(), pos: by_slug.remove(r.slug.as_str()).unwrap_or_default(), fills: these.len(), tape, audit });
         }
         if !saves.is_empty() {
             let renamed = self.saved(store.save_rounds(&saves, &names))?;
