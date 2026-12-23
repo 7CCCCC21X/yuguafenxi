@@ -90,6 +90,9 @@ pub fn encode(fills: &[&Fill], start_ts: i64) -> Vec<u8> {
         (first[keys[a].as_str()], keys[a].as_str(), !fa.taker, fa.ts, fa.wallet.as_str())
             .cmp(&(first[keys[b].as_str()], keys[b].as_str(), !fb.taker, fb.ts, fb.wallet.as_str()))
             .then(fa.size.total_cmp(&fb.size))
+            // 还一样的(同一笔里同一个地址两边都有): 排死, 不然接口给的顺序一变, 同样的成交会被当成内容变了
+            .then((fa.outcome, fa.buy).cmp(&(fb.outcome, fb.buy)))
+            .then(fa.price.total_cmp(&fb.price))
     });
     let mut index: HashMap<&str, u32> = HashMap::new();
     let mut wallets: Vec<[u8; 20]> = Vec::new();
@@ -255,6 +258,7 @@ impl Tape {
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn fill(w: &str, buy: bool, outcome: u8, size: f64, price: f64, ts: i64, tx: &str, taker: bool) -> Fill {
         Fill {
             condition_id: "c".into(),
@@ -276,7 +280,7 @@ mod tests {
         let a = "0x00000000000000000000000000000000000000aa";
         let b = "0x00000000000000000000000000000000000000bb";
         let c = "0x00000000000000000000000000000000000000cc";
-        let fills = vec![
+        let fills = [
             fill(b, true, 1, 100.0, 0.4, 1005, "t1", false),
             fill(a, true, 0, 150.0, 0.6, 1005, "t1", true),
             fill(c, false, 0, 50.0, 0.6, 1005, "t1", false),
@@ -301,6 +305,22 @@ mod tests {
         assert_eq!(back[2].tx, back[4].tx);
         assert!(decode(&blob[..blob.len() - 3], 1000).is_none());
         assert!(decode(&[], 0).is_none());
+    }
+
+    /// 接口给的顺序变了, 存出来的还是一个字节不差(同一笔里同一个地址有几份、份数还一样的也是), 不然会当成内容变了重新统计
+    #[test]
+    fn same_fills_in_any_order_encode_the_same() {
+        let (a, b) = ("0x00000000000000000000000000000000000000aa", "0x00000000000000000000000000000000000000bb");
+        let fills = [
+            fill(b, true, 0, 15.0, 0.6, 5, "t", true),
+            fill(a, true, 1, 5.0, 0.4, 5, "t", false),
+            fill(a, false, 0, 5.0, 0.6, 5, "t", false),
+            fill(a, false, 0, 5.0, 0.59, 5, "t", false),
+        ];
+        let want = encode(&fills.iter().collect::<Vec<_>>(), 0);
+        for order in [[1, 0, 2, 3], [3, 2, 1, 0], [2, 3, 0, 1], [0, 3, 1, 2]] {
+            assert_eq!(encode(&order.map(|i: usize| &fills[i]), 0), want, "{order:?}");
+        }
     }
 
     #[test]

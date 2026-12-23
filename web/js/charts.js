@@ -46,13 +46,19 @@
       t = h('div.charttip');
       t.id = 'charttip';
       document.body.appendChild(t);
+      // 触屏: 点到柱子、曲线以外的地方, 或者一滑动就收起来
+      document.addEventListener('pointercancel', hideTip);
+      window.addEventListener('scroll', hideTip, { passive: true });
       document.addEventListener('pointerdown', function (e) {
-        if (!e.target || !e.target.closest || !e.target.closest('svg.chart')) hideTip();
+        if (!e.target || !e.target.closest || !e.target.closest('svg.chart rect, svg.chart circle')) hideTip();
       });
     }
     return t;
   }
-  function showTip(evt, lines) {
+  var tipOff = null;   // 提示收起来时一起收的东西(曲线上的竖线)
+  function showTip(evt, lines, off) {
+    if (tipOff && tipOff !== off) tipOff();
+    tipOff = off || null;
     var t = tipBox();
     t.innerHTML = '';
     lines.forEach(function (l, i) { t.appendChild(h(i === 0 ? 'b' : 'div', l)); });
@@ -65,7 +71,12 @@
     if (y < 8) y = 8;
     t.style.left = x + 'px'; t.style.top = y + 'px';
   }
-  function hideTip() { var t = document.getElementById('charttip'); if (t) t.style.display = 'none'; }
+  function hideTip() {
+    var t = document.getElementById('charttip');
+    if (t) t.style.display = 'none';
+    if (tipOff) { tipOff(); tipOff = null; }
+  }
+  function tipShown() { var t = document.getElementById('charttip'); return !!t && t.style.display === 'block'; }
 
   // 图的宽度(SVG 坐标): 跟着容器真实宽度走(上限 1280), 让 1 个单位差不多就是 1 像素,
   // 宽屏不拉糊字体, 手机上刻度字也清晰可读
@@ -133,15 +144,15 @@
       var tip = d.tip || [d.label, fmt.signed(v)];
       [r, hit].forEach(function (el) {
         el.addEventListener('pointerdown', function (e) { lastTouch = e.pointerType === 'touch'; });
-        el.addEventListener('mousemove', function (e) { showTip(e, tip); });
-        el.addEventListener('mouseleave', hideTip);
+        // 触屏点一下, 浏览器会先补一个 mousemove、点完可能再补一个 mouseleave: 先看数再打开的图由 click 管, 都不理
+        el.addEventListener('pointermove', function (e) { if (e.pointerType !== 'touch') lastTouch = false; });
+        el.addEventListener('mousemove', function (e) { if (!lastTouch || !opts.touchTipFirst) showTip(e, tip); });
+        el.addEventListener('mouseleave', function () { if (!lastTouch) hideTip(); });
         if (d.onclick || opts.touchTipFirst) {
           el.addEventListener('click', function (e) {
-            var wasTouch = lastTouch;
-            lastTouch = false;
-            if (opts.touchTipFirst && wasTouch) {
+            if (opts.touchTipFirst && lastTouch) {
               var now = Date.now();
-              if (!d.onclick || lastTapIdx !== i || now - lastTapAt > 5000) {
+              if (!d.onclick || lastTapIdx !== i || !tipShown() || now - lastTapAt > 5000) {
                 lastTapIdx = i;
                 lastTapAt = now;
                 showTip(e, tip);
@@ -250,43 +261,43 @@
       var bx = X(best.x), by = Y(best.y);
       guide.setAttribute('x1', bx); guide.setAttribute('x2', bx); guide.setAttribute('visibility', 'visible');
       guideDot.setAttribute('cx', bx); guideDot.setAttribute('cy', by); guideDot.setAttribute('visibility', 'visible');
-      showTip(e, best.tip || [best.label || '', opts.yfmt ? opts.yfmt(best.y) : fmt.signed(best.y)]);
+      showTip(e, best.tip || [best.label || '', opts.yfmt ? opts.yfmt(best.y) : fmt.signed(best.y)], unfocus);
     }
-    var lineTouch = false, lastTapX = null, lastTapAt = 0;
+    function unfocus() {
+      guide.setAttribute('visibility', 'hidden');
+      guideDot.setAttribute('visibility', 'hidden');
+    }
+    var lineTouch = false, lastTapX = null, lastTapPx = 0, lastTapAt = 0;
     hit.addEventListener('pointerdown', function (e) { lineTouch = e.pointerType === 'touch'; });
-    hit.addEventListener('mousemove', function (e) { focusPoint(e, nearest(e)); });
+    hit.addEventListener('pointermove', function (e) { if (e.pointerType !== 'touch') lineTouch = false; });
+    hit.addEventListener('mousemove', function (e) { if (!lineTouch) focusPoint(e, nearest(e)); });
     hit.addEventListener('click', function (e) {
       var best = nearest(e);
-      var wasTouch = lineTouch;
-      lineTouch = false;
-      if (wasTouch || !best.onclick) {
+      if (lineTouch || !best.onclick) {
         var now = Date.now();
-        if (!best.onclick || (opts.touchTipFirst && (lastTapX !== best.x || now - lastTapAt > 5000))) {
+        // 点很密时同一个地方点两下也对不准同一个点: 离上次不远就算原处, 打开正显示着的那个
+        // (数已经收起来的不算: 点到别处、滚动过, 再点是重新看数)
+        if (!best.onclick || (opts.touchTipFirst && (lastTapX == null || !tipShown() || Math.abs(e.clientX - lastTapPx) > 20 || now - lastTapAt > 5000))) {
           lastTapX = best.x;
+          lastTapPx = e.clientX;
           lastTapAt = now;
           focusPoint(e, best);
           return;
         }
+        if (lineTouch && opts.touchTipFirst) best = points.filter(function (p) { return p.x === lastTapX; })[0] || best;
         lastTapX = null;
       }
       if (best.onclick) { hideTip(); best.onclick(); }
     });
-    hit.addEventListener('mouseleave', function () {
-      guide.setAttribute('visibility', 'hidden');
-      guideDot.setAttribute('visibility', 'hidden');
-      hideTip();
-    });
+    hit.addEventListener('mouseleave', function () { if (!lineTouch) hideTip(); });
     svg.appendChild(hit);
     (opts.dots || []).forEach(function (p) {
       var c = s('circle', { cx: X(p.x), cy: Y(p.y), r: p.r || 2.5, class: 'dot ' + (p.cls || '') });
       if (p.tip) {
-        c.addEventListener('mousemove', function (e) {
-          guide.setAttribute('visibility', 'hidden');
-          guideDot.setAttribute('visibility', 'hidden');
-          showTip(e, p.tip);
-        });
+        c.addEventListener('pointerdown', function (e) { lineTouch = e.pointerType === 'touch'; });
+        c.addEventListener('mousemove', function (e) { showTip(e, p.tip); });
         c.addEventListener('click', function (e) { e.stopPropagation(); showTip(e, p.tip); });
-        c.addEventListener('mouseleave', hideTip);
+        c.addEventListener('mouseleave', function () { if (!lineTouch) hideTip(); });
       }
       svg.appendChild(c);
     });
@@ -295,5 +306,5 @@
     return svg;
   }
 
-  PB.charts = { bars: bars, line: line, hideTip: hideTip };
+  PB.charts = { bars: bars, line: line, hideTip: hideTip, responsive: responsive, height: chartHeight };
 })();

@@ -7,9 +7,10 @@
 <link rel="stylesheet" href="/login.css">
 </head>
 <body>
-<form method="post" action="/login">
+<!-- 不写 action: 交回这个网址本身, # 后面那段(登录前想看的页面)浏览器会一直带着, 登录后直接打开 -->
+<form method="post">
   <h1><b>Poly</b> 盈亏看板</h1>
-  <p>Polymarket 加密涨跌市场 · 请输入访问密码</p>
+  <p>Polymarket 涨跌市场 · 请输入访问密码</p>
   <input type="password" name="password" placeholder="访问密码" autofocus autocomplete="current-password" required>
   <button type="submit">进入</button>
   <!--ERR-->

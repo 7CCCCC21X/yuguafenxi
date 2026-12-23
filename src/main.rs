@@ -1,13 +1,21 @@
-//! `poly`: Polymarket 加密涨跌市场的盈亏统计。
+//! `poly`: Polymarket 涨跌市场(加密货币、商品、股指、个股、外汇)的盈亏统计。
 //!
 //! - `poly web`  网页看板(排行榜、全部市场、地址页、轮次复盘、观察列表)
 //! - `poly rank` 某一天(或几天)某个市场所有地址的盈亏排行榜
 //! - `poly pnl`  一个(或几个)地址每天的盈亏
 
 mod api;
+mod audit;
+mod board;
 mod chain;
 mod clock;
+mod disk;
+#[cfg(test)]
+mod fake;
+mod live;
 mod markets;
+mod out;
+mod overall;
 mod pnl;
 mod report;
 mod store;
@@ -23,9 +31,10 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::api::Client;
+use crate::api::{Budget, Client};
 use crate::clock::Clock;
 use crate::markets::Market;
+use crate::store::TzRule;
 use crate::sync::Engine;
 
 #[derive(Parser)]
@@ -77,10 +86,10 @@ struct WebArgs {
     /// 端口(部署平台给的 PORT 优先)
     #[arg(long, env = "PORT", default_value_t = 8787)]
     port: u16,
-    /// 自动补拉今天往前几天(含今天)
+    /// 自动补拉今天往前几天(含今天; 1–400)
     #[arg(long, env = "POLY_BACKFILL", default_value_t = 2)]
     backfill: u32,
-    /// 同时拉几批成交
+    /// 几个线程同步(列轮次、拉成交; 1–16)
     #[arg(long, env = "POLY_WORKERS", default_value_t = 8)]
     workers: usize,
     /// 观察列表文件
@@ -96,21 +105,21 @@ struct WebArgs {
     #[arg(long, env = "POLY_WEB_PASSWORD_FILE")]
     password_file: Option<PathBuf>,
     /// 对外开放但不要密码(前面已经另有访问控制时才用)
-    #[arg(long, env = "POLY_WEB_NO_PASSWORD", default_value_t = false)]
+    #[arg(long, env = "POLY_WEB_NO_PASSWORD", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
     no_password: bool,
     /// 只看缓存, 不在后台拉新数据
     #[arg(long, default_value_t = false)]
     offline: bool,
     /// 查钱包类型(是不是私钥地址 / API 用户)用的 Polygon RPC; 设成 off 不查
-    #[arg(long, env = "POLY_RPC", default_value = chain::DEFAULT_RPC)]
+    #[arg(long, env = "POLY_RPC", default_value = chain::DEFAULT_RPC, hide_env_values = true)]
     rpc: String,
     /// 缓存只留最近几天(页面正在看的不删); 0 = 一直留着
     #[arg(long, env = "POLY_KEEP_DAYS", default_value_t = 0)]
     keep_days: u32,
-    /// 网页服务处理线程数
+    /// 网页服务处理线程数(2–64)
     #[arg(long, env = "POLY_WEB_THREADS", default_value_t = 16)]
     web_threads: usize,
-    /// 网页大查询响应缓存内存上限(MB, 16-512)
+    /// 网页大查询的缓存最多占多少内存(MB, 16-512): 算好的合计、压缩好的响应各不超过这么多
     #[arg(long, env = "POLY_CACHE_MB", default_value_t = 96)]
     cache_mb: usize,
 }
@@ -120,7 +129,7 @@ struct RankArgs {
     /// 哪一天(YYYY-MM-DD), 默认今天
     #[arg(long)]
     date: Option<String>,
-    /// 往前合计几天(含 --date 那天)
+    /// 往前合计几天(含 --date 那天; 最多 60)
     #[arg(long, default_value_t = 1)]
     days: u32,
     /// 列前多少名
@@ -135,6 +144,9 @@ struct RankArgs {
     /// 只看缓存, 不联网
     #[arg(long, default_value_t = false)]
     offline: bool,
+    /// 缓存是按别的时区分日期的时, 把它改成 --tz 的时区(看板也要改成同一个时区再重启); 不写就报错、不动缓存
+    #[arg(long, default_value_t = false)]
+    rewrite_tz: bool,
 }
 
 #[derive(Args)]
@@ -142,12 +154,41 @@ struct PnlArgs {
     /// 地址, 多个用逗号分隔
     #[arg(long, env = "POLY_ADDRESS")]
     address: String,
-    /// 看最近几天
+    /// 看最近几天(最多 400)
     #[arg(long, default_value_t = 7)]
     days: u32,
     /// 到哪一天为止(默认今天)
     #[arg(long)]
     end: Option<String>,
+    /// 缓存是按别的时区分日期的时, 把它改成 --tz 的时区(看板也要改成同一个时区再重启); 不写就报错、不动缓存
+    #[arg(long, default_value_t = false)]
+    rewrite_tz: bool,
+}
+
+/// 看板的参数写得超出范围: 写一行日志, 按离得最近的能用的数来(不拒绝启动: 别因为一个数写大了, 重新部署时看板起不来)
+fn within<T: Ord + Copy + std::fmt::Display>(name: &str, v: T, lo: T, hi: T) -> T {
+    let used = v.clamp(lo, hi);
+    if used != v {
+        log_ts("启动", &format!("{name} 写的是 {v}, 只能是 {lo} 到 {hi}, 按 {used} 来"));
+    }
+    used
+}
+
+/// 命令行的 --days: 超出范围直接报错, 免得少算了几天还不知道
+fn days_arg(days: u32, max: u32) -> Result<u32, String> {
+    if (1..=max).contains(&days) {
+        Ok(days)
+    } else {
+        Err(format!("--days 只能是 1 到 {max}(写的是 {days})"))
+    }
+}
+
+fn tz_rule(rewrite: bool) -> TzRule {
+    if rewrite {
+        TzRule::Rewrite
+    } else {
+        TzRule::Refuse
+    }
 }
 
 pub fn log_ts(tag: &str, msg: &str) {
@@ -187,7 +228,9 @@ fn load_env() {
             }
         }
     }
-    let empty: Vec<String> = std::env::vars().filter(|(k, v)| (k.starts_with("POLY_") || k == "PORT") && v.trim().is_empty()).map(|(k, _)| k).collect();
+    // 别的程序的环境变量里可能有不是文字的内容, 不能用 env::vars()(碰到就崩)
+    let ours = |k: &std::ffi::OsStr| k.to_str().is_some_and(|k| k.starts_with("POLY_") || k == "PORT");
+    let empty: Vec<_> = std::env::vars_os().filter(|(k, v)| ours(k) && v.to_str().is_some_and(|v| v.trim().is_empty())).map(|(k, _)| k).collect();
     for k in empty {
         std::env::remove_var(k);
     }
@@ -268,9 +311,15 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         ));
     }
     let remarks = a.remarks.unwrap_or_else(|| a.watchlist.with_file_name("remarks.json"));
-    let mut engine = Engine::new(client, db.clone(), clock, list.clone(), a.backfill, a.workers);
+    let backfill = within("--backfill(POLY_BACKFILL)", a.backfill, 1, 400);
+    let workers = within("--workers(POLY_WORKERS)", a.workers, 1, 16);
+    let threads = within("--web-threads(POLY_WEB_THREADS)", a.web_threads, 2, 64);
+    let cache_mb = within("--cache-mb(POLY_CACHE_MB)", a.cache_mb, 16, 512);
+    let mut engine = Engine::new(client, db.clone(), clock, list.clone(), backfill, workers);
     engine.keep_days = a.keep_days;
     engine.offline = a.offline;
+    // 等着接口的单轮页最多占网页线程的四分之一
+    engine.live = live::Live::new((threads / 4).clamp(1, 4));
     let rpc = a.rpc.trim();
     if !a.offline && !rpc.is_empty() && rpc != "off" {
         engine.rpc = Some(chain::Rpc::new(rpc));
@@ -285,8 +334,8 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             engine.clock.name,
             list.len(),
             list[0].label,
-            a.backfill,
-            a.cache_mb.clamp(16, 512)
+            backfill,
+            cache_mb
         ),
     );
     let maint_handle = {
@@ -308,24 +357,36 @@ fn cmd_web(a: WebArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             password,
             watch_path: a.watchlist,
             remarks_path: remarks,
-            threads: a.web_threads.clamp(2, 64),
-            cache_mb: a.cache_mb.clamp(16, 512),
+            threads,
+            cache_mb,
         },
     );
     log_ts("停机", "正在停止后台任务并回写 WAL ……");
     engine.shutdown();
-    if let Some(h) = sync_handle {
-        let _ = h.join();
+    // 正在等接口回话的线程停不下来(一次请求最多 20 秒), 部署平台可等不了那么久: 等几秒就走。
+    // 写了一半的事务 SQLite 下次打开时会自己撤掉, 那几轮重新拉
+    let until = std::time::Instant::now() + SHUTDOWN_WAIT;
+    let left = sync_handle.into_iter().chain([maint_handle]).filter(|h| {
+        while !h.is_finished() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        !h.is_finished()
+    });
+    if left.count() > 0 {
+        log_ts("停机", "还有请求没回来, 不等了");
     }
-    let _ = maint_handle.join();
     engine.checkpoint();
     log_ts("停机", "优雅退出完成");
     res
 }
 
+/// 停机时最多等后台线程多久
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 金额: 两位小数、三位一逗号, 取法和网页一样(见 report::cents)
 fn money(x: f64) -> String {
     let sign = if x < 0.0 { "-" } else { "" };
-    let v = x.abs();
+    let v = report::cents(x.abs());
     let int = v.trunc() as u64;
     let frac = ((v - v.trunc()) * 100.0).round() as u64;
     let (int, frac) = if frac >= 100 { (int + 1, 0) } else { (int, frac) };
@@ -345,30 +406,38 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
     if !Clock::valid_day(&end) {
         return Err(format!("日期写得不对: {end}"));
     }
-    let first = Clock::first_day(&end, a.days.clamp(1, 60)).ok_or("日期写得不对")?;
+    let first = Clock::first_day(&end, days_arg(a.days, 60)?).ok_or("日期写得不对")?;
     let days = Clock::days_between(&first, &end);
     let mut engine = Engine::new(client, db, clock, vec![m], 1, 4);
     engine.offline = a.offline;
+    engine.patient = true;
+    engine.tz_rule = tz_rule(a.rewrite_tz);
+    let mut partial = false;
     if !a.offline {
         eprintln!("同步 {} {first} ~ {end} ……", m.label);
-        let n = engine.sync_until_done(&days, true)?;
-        eprintln!("同步完了(这次拉了 {n} 轮)");
-        let fails = engine.pending_fail_count();
-        if fails > 0 {
-            eprintln!("警告: 仍有 {fails} 轮因接口失败处于退避中, 下表数据可能不完整");
+        let done = engine.sync_until_done(&days, true)?;
+        partial = !done.failed.is_empty();
+        for f in &done.failed {
+            eprintln!("警告: {f}");
         }
+        if done.held > 0 {
+            eprintln!("有 {} 轮的成交还没对上(刚收盘, 或者接口暂时没给全), 先没算在内, 过几分钟再跑一次就有了", done.held);
+        }
+        eprintln!("{}(这次拉了 {} 轮)", if partial { "没有同步全, 下面的数字不完整" } else { "同步完了" }, done.rounds);
     }
     let store = engine.open_store()?;
     // 老缓存升级后盘前成交额还没补算完的(看板在后台慢慢算): 这里先算完再出结果
-    loop {
+    while !store.look_only() {
         let (did, left) = store.backfill_pre_volume(sync::PRE_BATCH).map_err(|e| e.to_string())?;
         if did == 0 || left == 0 {
             break;
         }
         eprintln!("补算盘前成交额: 还剩 {left} 轮 ……");
     }
-    let v = report::board(&store, m, &first, &end)?;
     let prog = report::progress(&store, m, &first, &end, Clock::now())?;
+    let board = board::Board::load(&store, m.key, &first, &end).map_err(|e| format!("读缓存出错: {e}"))?;
+    let names = store.all_names().map_err(|e| format!("读缓存出错: {e}"))?;
+    let v = serde_json::to_value(board.json(m, &first, &end, &names, &prog)).map_err(|e| e.to_string())?;
     let rows = v["rows"].as_array().cloned().unwrap_or_default();
     println!(
         "\nPolymarket {}  {}{}  (时区 {})",
@@ -398,7 +467,7 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
             money(r["volume"].as_f64().unwrap_or(0.0)),
             money(r["pre_volume"].as_f64().unwrap_or(0.0)),
             rounds,
-            if rounds > 0 { format!("{:.0}%", wins as f64 * 100.0 / rounds as f64) } else { "-".into() },
+            report::win_pct(wins, rounds),
             name.chars().take(20).collect::<String>()
         );
     };
@@ -422,17 +491,21 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
                 web::csv_cell(r["wallet"].as_str().unwrap_or("")),
                 web::csv_cell(r["name"].as_str().unwrap_or("")),
                 r["pnl"].as_f64().unwrap_or(0.0),
-                r["volume"].as_f64().unwrap_or(0.0),
+                report::cents(r["volume"].as_f64().unwrap_or(0.0)),
                 r["rounds"],
                 r["wins"],
                 r["fee"].as_f64().unwrap_or(0.0),
-                r["maker"].as_f64().unwrap_or(0.0),
-                r["taker"].as_f64().unwrap_or(0.0),
-                r["pre_volume"].as_f64().unwrap_or(0.0)
+                report::cents(r["maker"].as_f64().unwrap_or(0.0)),
+                report::cents(r["taker"].as_f64().unwrap_or(0.0)),
+                report::cents(r["pre_volume"].as_f64().unwrap_or(0.0))
             ));
         }
         std::fs::write(&path, out).map_err(|e| format!("写不了 {}: {e}", path.display()))?;
         eprintln!("全部 {} 个地址写进了 {}", rows.len(), path.display());
+    }
+    if partial {
+        // 退出码不是 0: 拿它写脚本的能发现
+        return Err("没有同步全(见上面的警告), 这次的数字不完整, 过会儿再跑一次".into());
     }
     Ok(())
 }
@@ -442,10 +515,11 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
     if !Clock::valid_day(&end) {
         return Err(format!("日期写得不对: {end}"));
     }
-    let first = Clock::first_day(&end, a.days.clamp(1, 400)).ok_or("日期写得不对")?;
+    let first = Clock::first_day(&end, days_arg(a.days, 400)?).ok_or("日期写得不对")?;
     let (s, _) = clock.bounds(&first).ok_or("日期写得不对")?;
     let (_, e) = clock.bounds(&end).ok_or("日期写得不对")?;
-    let store = store::Store::open(&db, &clock).map_err(|e| e.to_string())?;
+    let store = store::Store::open_opts(&db, &clock, tz_rule(a.rewrite_tz)).map_err(|e| e.to_string())?;
+    let b = Budget::patient();
     let wanted: HashMap<&str, &Market> = list.iter().map(|m| (m.key, *m)).collect();
     for addr in a.address.split(',').map(|x| x.trim()) {
         if !addr.is_empty() && !web::is_address(&addr.to_ascii_lowercase()) {
@@ -470,8 +544,8 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         }
         if !synced {
             let (end_min, end_max) = m.end_window(s, e);
-            let rounds = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max).map_err(|e| e.to_string())?;
-            store.upsert_rounds(m.key, &rounds, &clock).map_err(|e| e.to_string())?;
+            let list = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max, &b).map_err(|e| e.to_string())?;
+            store.upsert_rounds(m.key, &list.rounds, &clock).map_err(|e| e.to_string())?;
         }
         for d in &days {
             dated_conds.extend(store.rounds_of(m.key, d).map_err(|e| e.to_string())?.into_iter().map(|r| r.condition_id));
@@ -480,9 +554,10 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
     for addr in a.address.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()) {
         eprintln!("拉 {addr} 在 {first} ~ {end} 的成交 ……");
         // 按时间戳命名的轮次一般开盘前 24 小时上架、最长开 24 小时; 保险起见往前多拉两天(以前有提前一天半上架的), 往后多拉一天
-        let fills = client.fills(&format!("user={addr}&start={}&end={}", s - 2 * 86_400, e + 86_400)).map_err(|e| e.to_string())?;
+        let fills = client.fills(&format!("user={addr}&start={}&end={}", s - 2 * 86_400, e + 86_400), &b).map_err(|e| e.to_string())?;
+        let mut lost = fills.lost_total();
         let mut by_slug: BTreeMap<String, Vec<api::Fill>> = BTreeMap::new();
-        for f in fills {
+        for f in fills.fills {
             if f.wallet != addr {
                 continue;
             }
@@ -497,9 +572,10 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             eprintln!("  再按轮次拉日涨跌 {} 轮的成交 ……", dated_conds.len());
         }
         for batch in dated_conds.chunks(20) {
-            let fills = client.fills(&format!("user={addr}&condition={}", batch.join(","))).map_err(|e| e.to_string())?;
-            for f in fills {
-                if markets::of_slug(&f.slug).is_some_and(|m| wanted.contains_key(m.key)) {
+            let fills = client.fills(&format!("user={addr}&condition={}", batch.join(",")), &b).map_err(|e| e.to_string())?;
+            lost += fills.lost_total();
+            for f in fills.fills {
+                if f.wallet == addr && markets::of_slug(&f.slug).is_some_and(|m| wanted.contains_key(m.key)) {
                     by_slug.entry(f.slug.clone()).or_default().push(f);
                 }
             }
@@ -536,18 +612,18 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
             let m = markets::find(mk).unwrap();
             let Some((ds, de)) = clock.bounds(day) else { continue };
             let (end_min, end_max) = m.end_window(ds, de);
-            let rounds = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max).map_err(|e| e.to_string())?;
-            store.upsert_rounds(m.key, &rounds, &clock).map_err(|e| e.to_string())?;
+            let list = client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max, &b).map_err(|e| e.to_string())?;
+            store.upsert_rounds(m.key, &list.rounds, &clock).map_err(|e| e.to_string())?;
         }
         for slug in &single {
-            if let Some(r) = client.round_by_slug(slug).map_err(|e| e.to_string())? {
+            if let Some(r) = client.round_by_slug(slug, &b).map_err(|e| e.to_string())? {
                 store.upsert_rounds(markets::of_slug(slug).unwrap().key, &[r], &clock).map_err(|e| e.to_string())?;
             }
         }
         for (slug, fills) in by_slug {
             let mut row = store.round(&slug).map_err(|e| e.to_string())?;
             if row.is_none() {
-                if let Some(r) = client.round_by_slug(&slug).map_err(|e| e.to_string())? {
+                if let Some(r) = client.round_by_slug(&slug, &b).map_err(|e| e.to_string())? {
                     let m = markets::of_slug(&slug).unwrap();
                     store.upsert_rounds(m.key, &[r], &clock).map_err(|e| e.to_string())?;
                     row = store.round(&slug).map_err(|e| e.to_string())?;
@@ -597,7 +673,7 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
                 money(x.1),
                 money(x.5),
                 x.2,
-                if x.2 > 0 { format!("{:.0}%", x.3 as f64 * 100.0 / x.2 as f64) } else { "-".into() },
+                report::win_pct(x.3, x.2),
                 money(x.4)
             );
         };
@@ -626,6 +702,9 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
         if open > 0 {
             println!("(另有 {open} 轮还没结算, 没算在内)");
         }
+        if lost > 0 {
+            println!("注意: 有 {lost} 行成交解不出来, 没算在内, 上面的数字可能不准");
+        }
     }
     Ok(())
 }
@@ -635,8 +714,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn numbers_out_of_range() {
+        assert_eq!([within("x", 0, 1, 16), within("x", 8, 1, 16), within("x", 99, 1, 16)], [1, 8, 16]);
+        assert_eq!(days_arg(60, 60), Ok(60));
+        assert!(days_arg(0, 60).is_err() && days_arg(61, 60).unwrap_err().contains("1 到 60(写的是 61)"));
+    }
+
+    #[test]
     fn money_format() {
         assert_eq!(money(1234567.891), "1,234,567.89");
+        assert_eq!([money(1013.885), money(28.755)], ["1,013.89", "28.76"]);
         assert_eq!(money(-0.005), "-0.01");
         assert_eq!(money(999.999), "1,000.00");
         assert_eq!(money(0.0), "0.00");

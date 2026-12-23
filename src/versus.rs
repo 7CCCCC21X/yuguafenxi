@@ -12,9 +12,10 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
+use crate::board::Board;
 use crate::pnl::Pos;
 use crate::report::{r4, winner_label};
-use crate::store::{Agg, RoundRow, Store};
+use crate::store::{RoundRow, Store};
 use crate::tape::{self, Tape};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -81,11 +82,9 @@ pub fn legs(tape: &Tape, me: u32) -> Vec<Leg> {
         }
         let mut t_rem: Vec<f64> = takers.iter().map(|&i| g[i].size).collect();
         let mut m_rem: Vec<f64> = makers.iter().map(|&i| g[i].size).collect();
-        // 第一轮: 多吃单同 tx 时优先按折算价格精确一致配对; 第二轮: 兼容价差兜底(含跨档扫单加权均价)
+        // 第一轮: 多吃单同 tx 时优先按折算价格精确一致配对; 第二轮: 兼容价差兜底(含跨档扫单加权均价)。
+        // 只有一个吃单时第一轮就不比价格, 跑完直接 break(见循环末尾), 不会跑第二遍
         for exact_price in [takers.len() > 1, false] {
-            if exact_price == false && takers.len() == 1 {
-                // 单吃单已经在首轮 exact_price=false 匹配完毕, 无需重复
-            }
             for (ti_idx, &gi) in takers.iter().enumerate() {
                 if t_rem[ti_idx] <= 1e-6 {
                     continue;
@@ -265,18 +264,14 @@ fn unweighted_stats(vals: &[i64]) -> (Option<f64>, Option<f64>) {
     (Some(r1(avg)), Some(r1(med)))
 }
 
-/// 地址 → (交易类型, 像到什么程度), 见 style.rs
-pub type Styles = HashMap<String, (&'static str, &'static str)>;
-
-/// 对手是哪类交易者(和排行榜的"类型"列同一个判断); 排行榜里没有它的是 unknown
-fn kind_of(styles: &Styles, w: &str) -> &'static str {
-    styles.get(w).map(|s| s.0).unwrap_or("unknown")
-}
-
 /// 一个地址在这些轮次里的对手方和按价位的盈亏。
-/// `rounds`: 它参与过的轮次(含它这一轮的持仓、盈亏); `board`: 同一市场同一段日期的排行榜; `styles`: 排行榜上每个地址的交易类型
-pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], board: &[Agg], styles: &Styles, max_cps: usize) -> Result<Value> {
-    let lite = max_cps == 0;
+/// `rounds`: 它参与过的轮次(含它这一轮的持仓、盈亏); `board`: 同一市场同一段日期的排行榜(对手是哪类交易者看它),
+/// 不给就只算价位和买入时间, 不列对手; `max_cps`: 最多列几个对手
+pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], board: Option<&Board>, max_cps: usize) -> Result<Value> {
+    let lite = board.is_none();
+    // 对手在排行榜上的合计和类型(和排行榜的"类型"列同一个判断); 榜上没有的是 unknown
+    let on_board = |w: &str| board.and_then(|b| b.find(w).map(|i| (&b.rows[i], b.styles[i])));
+    let kind_of = |w: &str| on_board(w).map(|(_, s)| s.0).unwrap_or("unknown");
     let mut cps: HashMap<String, CpAgg> = HashMap::new();
     let mut lv: HashMap<(i64, bool, u8), LevelAgg> = HashMap::new();
     let mut lv_merged: HashMap<(i64, bool), LevelAgg> = HashMap::new();
@@ -392,7 +387,6 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
         let wallet_name = store.names(&[wallet]).map_err(|e| format!("读缓存出错: {e}"))?.remove(wallet).unwrap_or_default();
         (0, 0, 0, 0.0, 0.0, 0.0, Vec::new(), Vec::new(), wallet_name)
     } else {
-        let by: HashMap<&str, &Agg> = board.iter().map(|a| (a.wallet.as_str(), a)).collect();
         let mut list: Vec<(String, CpAgg)> = cps.into_iter().collect();
         list.sort_by(|a, b| b.1.volume.partial_cmp(&a.1.volume).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
         // 合计(自成交不算对手)
@@ -405,7 +399,7 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
         // 按对手类型
         let mut types: Vec<(&'static str, usize, f64, f64, usize, usize)> = Vec::new();
         for (w, a) in &others {
-            let k = kind_of(styles, w);
+            let k = kind_of(w);
             let i = match types.iter().position(|t| t.0 == k) {
                 Some(i) => i,
                 None => {
@@ -431,15 +425,15 @@ pub fn analyze(store: &Store, wallet: &str, rounds: &[(RoundRow, Pos, f64)], boa
         let cps_json: Vec<Value> = shown
             .iter()
             .map(|(w, a)| {
-                let b = by.get(w.as_str()).copied();
+                let b = on_board(w);
                 json!({
                     "wallet": w, "name": names.get(w).cloned().unwrap_or_default(), "self": w == wallet,
-                    "kind": if w == wallet { "self" } else { kind_of(styles, w) },
-                    "lv": styles.get(w.as_str()).map(|s| s.1),
+                    "kind": if w == wallet { "self" } else { kind_of(w) },
+                    "lv": b.map(|(_, s)| s.1),
                     "pnl": r4(a.pnl), "shares": r4(a.shares), "volume": r4(a.volume), "n": a.legs,
                     "taker": r4(a.taker), "buy": r4(a.buy), "sell": r4(a.sell), "rounds": a.rounds,
                     "first_ts": a.first_ts, "last_ts": a.last_ts,
-                    "cp_pnl": b.map(|x| r4(x.pnl)), "cp_volume": b.map(|x| r4(x.volume)),
+                    "cp_pnl": b.map(|(x, _)| r4(x.pnl)), "cp_volume": b.map(|(x, _)| r4(x.volume)),
                 })
             })
             .collect();
@@ -512,7 +506,7 @@ mod tests {
     const C: &str = "0x00000000000000000000000000000000000000cc";
 
     fn sample() -> Tape {
-        let fills = vec![
+        let fills = [
             // A 吃单买 Up 150: 吃到 B(买 Down 100 @0.4, 铸造) 和 C(卖 Up 50 @0.6)
             fill(A, true, 0, 150.0, 0.6, "t1", true),
             fill(B, true, 1, 100.0, 0.4, "t1", false),
@@ -553,14 +547,6 @@ mod tests {
     }
 
     #[test]
-    fn kinds() {
-        let mut s = Styles::new();
-        s.insert(A.to_string(), ("maker", "strong"));
-        assert_eq!(kind_of(&s, A), "maker");
-        assert_eq!(kind_of(&s, B), "unknown");
-    }
-
-    #[test]
     fn level_agg_buy_sell_and_tie_win_rates() {
         let leg = |buy: bool, size: f64, price: f64| Leg { cp: None, buy, outcome: 0, size, price, taker: true, ts: 100 };
         // 买入 Up @0.4 结算 Up 赢(1.0) -> 赢
@@ -588,7 +574,7 @@ mod tests {
     #[test]
     fn legs_multi_taker_and_partial_unmatched() {
         // 同一个 tx 有两笔 taker, 其中 A 只匹配到 B 的 60 份, 剩余 40 份缺对手应吐出 cp=None
-        let fills = vec![
+        let fills = [
             fill(A, true, 0, 100.0, 0.6, "tm", true),
             fill(C, true, 1, 20.0, 0.4, "tm", true),
             fill(B, true, 1, 60.0, 0.4, "tm", false),
@@ -622,7 +608,7 @@ mod tests {
         s.save_round(&slug, (1.0, 0.0), &[pos], 2, &HashMap::new(), &blob).unwrap();
         let r = s.round(&slug).unwrap().unwrap();
         let p = s.round_positions(&slug).unwrap().pop().unwrap();
-        let out = analyze(&s, A, &[(r, p.0, p.1)], &[], &Styles::new(), 0).unwrap();
+        let out = analyze(&s, A, &[(r, p.0, p.1)], None, 0).unwrap();
         assert!(out["cps"].as_array().unwrap().is_empty());
         assert!(!out["levels"].as_array().unwrap().is_empty());
         assert_eq!(out["timing"]["buy_fills"].as_u64(), Some(1));
@@ -658,7 +644,7 @@ mod tests {
         }
         let rs = s.wallet_rounds(A, &c.day_of(mon), &c.day_of(tue)).unwrap();
         assert_eq!(rs.len(), 2);
-        let tm = &analyze(&s, A, &rs, &[], &Styles::new(), 0).unwrap()["timing"];
+        let tm = &analyze(&s, A, &rs, None, 0).unwrap()["timing"];
         assert_eq!(tm["round_secs_mixed"].as_bool(), Some(true));
         assert_eq!(tm["per_round"][&slug_mon][2].as_u64(), Some(1 << 1));
         assert_eq!(tm["per_round"][&slug_tue][2].as_u64(), Some(1 << 3));
@@ -704,7 +690,7 @@ mod tests {
 
         let day = c.day_of(ts1);
         let rs_a = s.wallet_rounds(A, &day, &day).unwrap();
-        let out_a = analyze(&s, A, &rs_a, &[], &Styles::new(), 0).unwrap();
+        let out_a = analyze(&s, A, &rs_a, None, 0).unwrap();
         let tm = &out_a["timing"];
         // 总买入 $100: (-60*10 + 120*30 + 240*60)/100 = 174.0s
         assert_eq!(tm["round_secs"].as_i64(), Some(300));
@@ -737,7 +723,7 @@ mod tests {
 
         // 只卖不买的地址 B: 买入统计应安全返回 0 / null
         let rs_b = s.wallet_rounds(B, &day, &day).unwrap();
-        let out_b = analyze(&s, B, &rs_b, &[], &Styles::new(), 0).unwrap();
+        let out_b = analyze(&s, B, &rs_b, None, 0).unwrap();
         assert_eq!(out_b["timing"]["buy_fills"].as_u64(), Some(0));
         assert!(out_b["timing"]["avg_dt"].is_null());
     }

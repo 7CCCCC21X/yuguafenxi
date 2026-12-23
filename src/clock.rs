@@ -46,7 +46,7 @@ impl Clock {
     /// 从 `end` 往前数 `days` 天(含 end), 返回最早的那一天
     pub fn first_day(end: &str, days: u32) -> Option<String> {
         let d: Date = end.parse().ok()?;
-        let back = jiff::Span::new().days(days.saturating_sub(1) as i64);
+        let back = jiff::Span::new().try_days(days.saturating_sub(1) as i64).ok()?;
         Some(d.checked_sub(back).ok()?.to_string())
     }
 

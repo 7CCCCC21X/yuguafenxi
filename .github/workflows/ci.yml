@@ -1,0 +1,47 @@
+# 每次推送: 静态检查、全部测试、网页脚本语法; 再照 Dockerfile 打一个镜像, 起起来看能不能用。
+name: 检查
+
+on: push
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 代码
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      # 和 Dockerfile 里的编译器一个版本
+      - run: rustup toolchain install 1.97 --profile minimal --component clippy && rustup default 1.97
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: for f in web/js/*.js; do node --check "$f" || exit 1; done
+      - run: node web/test.js
+
+  image:
+    name: 镜像
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t poly .
+      # 新建的卷属主是 root, 和 Railway 上一样: 看降权、写 /data、登录都正常
+      - name: 起一个容器
+        run: |
+          docker run -d --name poly -p 8787:8787 -v poly-data:/data -e POLY_WEB_PASSWORD=ci-test-password -e POLY_SERIES=btc-updown-5m poly
+          for i in $(seq 30); do curl -fsS http://127.0.0.1:8787/healthz && break; sleep 1; done
+          docker exec poly poly healthcheck
+          test "$(docker exec poly stat -c %U /data/cache/poly.sqlite3)" = poly
+          docker exec poly sh -c 'grep -E "^(Uid|CapEff|NoNewPrivs)" /proc/1/status'
+          docker exec poly sh -c 'grep -q "^NoNewPrivs:.1" /proc/1/status && grep -q "^Uid:.1000" /proc/1/status'
+          curl -fsS -o /dev/null -w '%{http_code} %{redirect_url}\n' -c jar -d password=ci-test-password -H 'Origin: http://127.0.0.1:8787' http://127.0.0.1:8787/login
+          curl -fsS -b jar -o status.json http://127.0.0.1:8787/api/status
+          head -c 300 status.json
+      - if: always()
+        run: docker logs poly

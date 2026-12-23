@@ -5,8 +5,6 @@
 //! 盘前预挂 → 做市商 → 尾盘扫货 → 挂单押方向 → 套利 / 对冲 → 短线倒手 → 程序化押方向 → 大户 → 散户。
 //! 排行榜的\"类型\"列、对手方的类型、地址页的\"交易类型\"卡片都用这里, 同一套数, 结论一定一样。
 
-use std::collections::HashMap;
-
 use serde_json::{json, Value};
 
 use crate::report::r4;
@@ -72,8 +70,8 @@ pub mod th {
     pub const ENOUGH: i64 = 30;
 }
 
-/// 一个市场在所选日期里每天的 (统计好的轮数, 这些轮次开盘落在几个钟点里), 见 `Store::day_hours`
-pub type DayHours = HashMap<String, (i64, i64)>;
+/// 一个市场在所选日期里每天(从第一天起)的 (统计好的轮数, 这些轮次开盘落在几个钟点里), 见 `Store::day_hours`
+pub type DayHours = Vec<(i64, i64)>;
 
 /// 判断要用的数
 #[derive(Debug, Clone, Default)]
@@ -119,8 +117,8 @@ fn ratio(a: f64, b: f64) -> Option<f64> {
 pub fn metrics(a: &Agg, days: &DayHours) -> Metrics {
     let n = a.rounds;
     let (mut active, mut settled, mut open) = (0, 0, 0);
-    for d in a.days.split(',').filter(|d| !d.is_empty()) {
-        if let Some((s, h)) = days.get(d) {
+    for (i, (s, h)) in days.iter().enumerate().take(64) {
+        if a.days >> i & 1 == 1 && *s > 0 {
             active += 1;
             settled += s;
             open += h;
@@ -307,17 +305,6 @@ pub fn classify(m: &Metrics) -> Style {
     Style { kind, level, checks: c, also, tags }
 }
 
-/// 排行榜每个地址的类型: 地址 → (类, 像到什么程度)
-pub fn of_board(board: &[Agg], days: &DayHours) -> HashMap<String, (&'static str, &'static str)> {
-    board
-        .iter()
-        .map(|a| {
-            let s = classify(&metrics(a, days));
-            (a.wallet.clone(), (s.kind, s.level))
-        })
-        .collect()
-}
-
 fn pct(x: Option<f64>) -> String {
     match x {
         None => "–".into(),
@@ -468,13 +455,11 @@ mod tests {
     use super::*;
 
     fn agg() -> Agg {
-        Agg { wallet: "0xa".into(), rounds: 50, volume: 1000.0, buy: 1000.0, buy_sh: 2000.0, taker: 1000.0, taker_rounds: 50, days: "2026-12-07".into(), active_hours: 5, ..Agg::default() }
+        Agg { wallet: "0xa".into(), rounds: 50, volume: 1000.0, buy: 1000.0, buy_sh: 2000.0, taker: 1000.0, taker_rounds: 50, days: 1, active_hours: 5, ..Agg::default() }
     }
 
     fn day() -> DayHours {
-        let mut d = HashMap::new();
-        d.insert("2026-12-07".to_string(), (288, 24));
-        d
+        vec![(288, 24)]
     }
 
     fn kind(a: &Agg) -> &'static str {
@@ -576,7 +561,7 @@ mod tests {
             maker: 0.0,
             taker: 1e-7,
             taker_rounds: 1,
-            days: "2026-12-07".into(),
+            days: 1,
             active_hours: 1,
             ..Agg::default()
         };
@@ -595,7 +580,7 @@ mod tests {
             maker: 0.0,
             taker: 500.0,
             taker_rounds: 40,
-            days: "2026-12-07".into(),
+            days: 1,
             active_hours: 4,
             ..Agg::default()
         };

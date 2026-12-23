@@ -77,7 +77,8 @@
     }
     box.appendChild(h('p.lvline', bits.join(' · ')));
 
-    var mode = opts.mode || 'vol'; // 'vol' | 'pnl'
+    var mem = ui.pageMem('timing');
+    var mode = mem.mode || 'vol'; // 'vol' | 'pnl'
     var activeBucket = opts.activeBucket != null ? opts.activeBucket : null;
     var chartTitle = h('span.muted.small');
     var chartBox = h('div');
@@ -119,7 +120,7 @@
     }
     function mkModeSeg() {
       return ui.seg([['vol', '按买入额'], ['pnl', '按盈亏']], mode, function (v) {
-        mode = v;
+        mode = mem.mode = v;
         var n = mkModeSeg(); modeSeg.replaceWith(n); modeSeg = n;
         drawChart();
       });
@@ -162,13 +163,14 @@
     if (sells.length) bits.push('卖出的 ' + sells.length + ' 个价位另算, 合计 ' + fmt.signed(sells.reduce(function (a, l) { return a + l.pnl; }, 0)));
     box.appendChild(h('p.lvline', bits.join(' · ') || '买入的价位都不赚不亏'));
 
-    // 表格与图表联动状态
+    // 表格与图表联动状态(选过的按这一页记住, 后台刷新重画时还在)
+    var mem = ui.pageMem('levels');
     var mode = PB.store.get('lvmode', 'merged');
-    var sideFilter = '';   // '' | 'buy' | 'sell'
-    var rangeFilter = null; // { lo, hi, side }
-    var chartSide = buys.length > 0 ? 'buy' : 'sell';
+    var sideFilter = mem.side || '';   // '' | 'buy' | 'sell'
+    var rangeFilter = mem.range || null; // { lo, hi, side }
+    var chartSide = mem.chart && (mem.chart === 'sell' ? sells : buys).length ? mem.chart : buys.length > 0 ? 'buy' : 'sell';
     var chartSrc = function () { return chartSide === 'sell' ? sells : buys; };
-    var step = chartSrc().length > 24 ? 5 : 1;
+    var step = mem.step || (chartSrc().length > 24 ? 5 : 1);
     var chartTitle = h('span.muted.small');
     var chartBox = h('div');
     var rangeChipBox = h('span');
@@ -252,7 +254,7 @@
     if (buys.length > 0 || sells.length > 0) {
       function mkStepSeg() {
         return ui.seg([[5, '5¢ 档'], [1, '1¢ 档']], step, function (v) {
-          step = v;
+          step = mem.step = v;
           if (rangeFilter) rangeFilter = null;
           var n = mkStepSeg(); stepSeg.replaceWith(n); stepSeg = n;
           drawChart();
@@ -264,7 +266,7 @@
       if (buys.length > 0 && sells.length > 0) {
         var mkChartSideSeg = function () {
           return ui.seg([['buy', '买入 (' + buys.length + ')'], ['sell', '卖出 (' + sells.length + ')']], chartSide, function (v) {
-            chartSide = v;
+            chartSide = mem.chart = v;
             if (rangeFilter && rangeFilter.side !== v) rangeFilter = null;
             var n = mkChartSideSeg(); chartSideSeg.replaceWith(n); chartSideSeg = n;
             drawChart();
@@ -278,6 +280,8 @@
     }
 
     function drawTable() {
+      mem.side = sideFilter;
+      mem.range = rangeFilter;
       tableBox.innerHTML = '';
       rangeChipBox.innerHTML = '';
       if (rangeFilter) {
@@ -348,7 +352,10 @@
     title: '对手方',
     load: function (ctx) {
       if (!ctx.arg) return Promise.resolve(null);
-      return PB.api('/api/versus?' + PB.qs({ wallet: ctx.arg, market: ctx.market, end: ctx.end, days: ctx.days, slug: ctx.params.r || '' }), { signal: ctx.signal }).catch(function (e) { return { error: e.message }; });
+      return PB.api('/api/versus?' + PB.qs({ wallet: ctx.arg, market: ctx.market, end: ctx.end, days: ctx.days, slug: ctx.params.r || '' }), { signal: ctx.signal }).catch(function (e) {
+        if (!PB.badAsk(e)) throw e;
+        return { error: e.message };
+      });
     },
     render: function (ctx, d, el) {
       el.appendChild(ui.lookupForm('versus', ctx.arg, '查对手方'));
@@ -366,6 +373,7 @@
       if (PB.rememberWallet) PB.rememberWallet(d.wallet, d.name);
       var round = d.round;
       if (round && round.market !== ctx.market && PB.hasMarket(round.market)) PB.setMarketQuiet(round.market);
+      if (round) PB.setDayQuiet(PB.dayOf(round.start_ts));
       var label = ui.displayName(d.wallet, d.name) || fmt.addr(d.wallet);
       var tab = ctx.params.v === 'lv' ? 'lv' : 'cp';
       var s = d.summary;
@@ -386,9 +394,14 @@
       if (!round) el.appendChild(ui.progress(d.progress, ui.marketLabel(d.market)));
       if (d.missing) {
         var isOff = !!(PB.meta && PB.meta.offline);
-        el.appendChild(h('div.progress' + (isOff ? '' : '.busy'), h('span', '还有 ' + d.missing + ' 轮的逐笔成交没存下来(老版本的缓存, 或者存的数据坏了), ' + (isOff ? '离线模式不自动补拉; 下面先按已有的 ' + d.rounds + ' 轮算' : '后台正在补拉; 下面先按已有的 ' + d.rounds + ' 轮算, 补完会自己更新'))));
+        el.appendChild(h('div.progress' + (isOff ? '' : '.busy'), h('span', '还有 ' + d.missing + ' 轮的逐笔成交没存下来(老版本的缓存, 或者存的数据坏了), ',
+          isOff ? '离线模式不自动补拉' : ui.whenLive('后台正在补拉', '后台恢复以后会补拉'), '; 下面先按已有的 ' + d.rounds + ' 轮算' + (isOff ? '' : ', 补完会自己更新'))));
       }
-      if (!d.rounds && !d.missing) { el.appendChild(ui.empty('这个地址在所选日期、这个市场没有统计到的成交')); return; }
+      if (!d.rounds && !d.missing) {
+        var none = round ? '没有统计到它这一轮的成交' : '这个地址在所选日期、这个市场没有统计到的成交';
+        el.appendChild(ui.card(null, round ? ui.empty(none) : ui.otherDays(ctx, none)));
+        return;
+      }
       var flatCp = s.cps - s.win - s.lose;
       el.appendChild(h('div.stats',
         ui.stat('对手', fmt.int(s.cps), '它赢 ' + fmt.int(s.win) + ' 个 · 输 ' + fmt.int(s.lose) + ' 个' + (flatCp > 0 ? ' · ' + fmt.int(flatCp) + ' 个持平' : '')),
