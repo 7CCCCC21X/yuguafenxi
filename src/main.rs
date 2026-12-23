@@ -444,7 +444,7 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
             money(r["volume"].as_f64().unwrap_or(0.0)),
             money(r["pre_volume"].as_f64().unwrap_or(0.0)),
             rounds,
-            if rounds > 0 { format!("{:.0}%", wins as f64 * 100.0 / rounds as f64) } else { "-".into() },
+            report::win_pct(wins, rounds),
             name.chars().take(20).collect::<String>()
         );
     };
@@ -650,7 +650,7 @@ fn cmd_pnl(a: PnlArgs, client: Arc<Client>, db: PathBuf, clock: Clock, list: Vec
                 money(x.1),
                 money(x.5),
                 x.2,
-                if x.2 > 0 { format!("{:.0}%", x.3 as f64 * 100.0 / x.2 as f64) } else { "-".into() },
+                report::win_pct(x.3, x.2),
                 money(x.4)
             );
         };

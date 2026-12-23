@@ -24,6 +24,20 @@ pub fn r4(x: f64) -> f64 {
     (x * 10_000.0).round() / 10_000.0 + 0.0 // + 0.0 把 -0 变成 0
 }
 
+/// 胜率写成文字: 取整, 但不到 100% 的不写成 100%(299 / 300 写 99.6%), 不是 0 的不写成 0%。和页面上的 fmt.pct 一样
+pub fn win_pct(wins: i64, rounds: i64) -> String {
+    if rounds <= 0 {
+        return "-".into();
+    }
+    let p = wins as f64 * 100.0 / rounds as f64;
+    match p {
+        p if p > 0.0 && p < 0.05 => "<0.1%".into(),
+        p if p > 0.0 && p < 1.0 => format!("{}%", (p * 10.0).round() / 10.0),
+        p if p > 99.0 && p < 100.0 => format!("{}%", (p * 10.0).floor() / 10.0),
+        p => format!("{}%", p.round()),
+    }
+}
+
 pub fn winner_label(pay: Option<(f64, f64)>) -> Value {
     match pay {
         Some((u, d)) if u > d => json!("Up"),
@@ -58,6 +72,23 @@ pub fn progress(store: &Store, m: &Market, d1: &str, d2: &str, now: i64) -> Resu
         "last_fetched": last_fetched, "last_resolved": last_resolved,
         "stamp": rev, "rounds_stamp": format!("{rev}.{total}.{resolved}.{flawed}"),
     }))
+}
+
+/// 进度写成一句话, 放在导出文件的第一行: 过后再看, 也知道当时统计到哪、全不全
+pub fn progress_text(p: &Value, clock: &Clock) -> String {
+    let n = |k: &str| p[k].as_i64().unwrap_or(0);
+    let mut s = format!("已统计 {} / {} 轮", n("fetched"), n("total"));
+    if n("fetched") > 0 {
+        s += &format!("、到 {} 收盘的那一轮", clock.short(n("last_fetched")));
+    }
+    if n("resolved") > n("fetched") {
+        s += &format!("、还差 {} 轮", n("resolved") - n("fetched"));
+    }
+    let unlisted = p["days"].as_array().map_or(0, |d| d.iter().filter(|x| x["listed"] == json!(false)).count());
+    if unlisted > 0 {
+        s += &format!("、还有 {unlisted} 天没列过轮次");
+    }
+    s
 }
 
 /// 这段日期还没统计完的: 几个市场、一共差几轮成交、差几天没列过轮次(地址页"各市场盈亏"、观察列表"全部市场"用)。
@@ -326,5 +357,21 @@ mod tests {
         assert_eq!(r4(f64::NAN), 0.0);
         assert_eq!(winner_label(Some((0.0, 1.0))), json!("Down"));
         assert_eq!(winner_label(None), Value::Null);
+    }
+
+    #[test]
+    fn win_rate_is_not_rounded_to_the_ends() {
+        let t = |w, n| win_pct(w, n);
+        assert_eq!([t(299, 300), t(300, 300), t(1, 300), t(0, 300), t(1, 3000), t(1, 2), t(0, 0)], ["99.6%", "100%", "0.3%", "0%", "<0.1%", "50%", "-"]);
+        assert_eq!([t(2999, 3000), t(99, 100), t(996, 1000), t(29, 3000)], ["99.9%", "99%", "99.6%", "1%"]);
+    }
+
+    #[test]
+    fn progress_in_words() {
+        let clock = Clock::new("Asia/Shanghai").unwrap();
+        let p = json!({"total": 288, "resolved": 100, "fetched": 98, "last_fetched": 1_797_300_000, "days": [{"listed": true}, {"listed": false}]});
+        assert_eq!(progress_text(&p, &clock), format!("已统计 98 / 288 轮、到 {} 收盘的那一轮、还差 2 轮、还有 1 天没列过轮次", clock.short(1_797_300_000)));
+        let p = json!({"total": 1, "resolved": 0, "fetched": 0, "last_fetched": 0, "days": [{"listed": true}]});
+        assert_eq!(progress_text(&p, &clock), "已统计 0 / 1 轮");
     }
 }

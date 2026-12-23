@@ -72,9 +72,15 @@
       }
       return (x < 0 && nonZero(body) ? '-' : '') + body;
     },
+    // a 占 b 多少(胜率、收益率 ……), 取整。不到 100% 的不写成 100%(299 胜 1 负写 99.6%), 不是 0 的不写成 0%。
+    // 差不到万分之一个百分点的不算差: 份数、金额是分开加起来的, 全中的比出来可能是 99.99999999999997%
     pct: function (a, b) {
-      if (!b) return '–';
-      return Math.round(a * 100 / b) + '%';
+      if (!b || a == null || isNaN(a)) return '–';
+      var p = a * 100 / b, t = Math.abs(p), r = Math.round(t);
+      if (t > 99 && t < 100 - 1e-4) r = Math.floor(t * 10 + 1e-6) / 10;
+      else if (t > 1e-4 && t < 1) r = Math.round(t * 10) / 10;
+      if (!r) return p > 1e-4 ? '<0.1%' : '0%';
+      return (p < 0 ? '-' : '') + r + '%';
     },
     shares: function (x) {
       if (x == null || isNaN(x)) return '–';
@@ -159,7 +165,13 @@
   };
 
   PB.dates = {
-    valid: function (s) { return /^\d{4}-\d{2}-\d{2}$/.test(s || '') && !isNaN(Date.parse(s + 'T00:00:00Z')); },
+    // 最早能选的一天: 涨跌市场都在这以后。年份打到一半会出现 0002 年, 这种不算
+    first: '2020-01-01',
+    valid: function (s) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(s || '') || s < PB.dates.first) return false;
+      var t = Date.parse(s + 'T00:00:00Z');
+      return !isNaN(t) && new Date(t).toISOString().slice(0, 10) === s;   // 2 月 31 日有的浏览器会当成 3 月 3 日
+    },
     add: function (s, n) {
       var d = new Date(Date.parse(s + 'T00:00:00Z') + n * 86400000);
       return d.toISOString().slice(0, 10);
@@ -212,7 +224,8 @@
     }
     function done() { clearTimeout(timer); if (opts.signal && giveUp) opts.signal.removeEventListener('abort', giveUp); }
     return fetch(path, init).then(function (r) {
-      if (r.status === 401) { window.location.href = '/login'; throw apiError('需要登录', 401); }
+      // 登录过期: 把正在看的页面(# 后面那段)带过去, 登录后回到这一页
+      if (r.status === 401) { window.location.href = '/login' + window.location.hash; throw apiError('需要登录', 401); }
       return r.json().catch(function (e) { if (PB.aborted(e)) throw e; return { error: '接口返回的不是 JSON (HTTP ' + r.status + ')' }; }).then(function (j) {
         if (!r.ok || (j && j.error)) throw apiError((j && j.error) || ('HTTP ' + r.status), r.status);
         collectKinds(j, 0);

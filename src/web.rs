@@ -2247,11 +2247,22 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             let rem = remarks(state);
             let kinds = engine.wallet_kinds();
             let mut out = String::from("\u{feff}");
-            out.push_str(&format!("# Polymarket {} 盈利排行榜 {d1} ~ {d2} (时区 {}); 手续费为按费率估算\n", m.label, engine.clock.name));
+            let now = Clock::now();
+            out.push_str(&format!(
+                "# Polymarket {} 盈利排行榜 {d1} ~ {d2} (时区 {}); {}; {} {} 导出; 手续费为按费率估算\n",
+                m.label,
+                engine.clock.name,
+                report::progress_text(&p, &engine.clock),
+                engine.clock.day_of(now),
+                engine.clock.short(now).split(' ').next_back().unwrap_or(""),
+            ));
             out.push_str("名次,地址,备注名,昵称,盈亏(USDC),成交额,轮数,赚钱的轮数,胜率,估算手续费,挂单成交额,吃单成交额,盘前成交额,交易类型,钱包类型\n");
+            // 金额两位小数: 和网页上的导出同一种取法(先 4 位再 2 位, 正好一半的进上去)
+            let c2 = |x: f64| (report::r4(x) * 100.0).round() / 100.0;
             for (i, a) in bd.rows.iter().enumerate() {
                 let w = a.wallet.as_str();
                 let style = bd.styles[i];
+                let win = if a.rounds > 0 { a.wins as f64 * 100.0 / a.rounds as f64 } else { 0.0 };
                 out.push_str(&format!(
                     "{},{},{},{},{:.4},{:.2},{},{},{:.1}%,{:.4},{:.2},{:.2},{:.2},{}{},{}\n",
                     i + 1,
@@ -2259,14 +2270,14 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                     csv_cell(rem.get(w).map(String::as_str).unwrap_or("")),
                     csv_cell(names.get(w).map(String::as_str).unwrap_or("")),
                     report::r4(a.pnl),
-                    a.volume,
+                    c2(a.volume),
                     a.rounds,
                     a.wins,
-                    if a.rounds > 0 { a.wins as f64 * 100.0 / a.rounds as f64 } else { 0.0 },
-                    a.fee,
-                    a.maker,
-                    a.taker,
-                    a.pre_volume(),
+                    if win > 99.9 && win < 100.0 { 99.9 } else { (win * 10.0).round() / 10.0 }, // 没到 100% 的不写成 100.0%
+                    report::r4(a.fee),
+                    c2(a.maker),
+                    c2(a.taker),
+                    c2(a.pre_volume()),
                     crate::style::name(style.0),
                     if style.1 == "weak" { "(仅供参考)" } else { "" },
                     crate::chain::name(kinds.get(w).unwrap_or("")),

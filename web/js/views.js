@@ -25,11 +25,12 @@
     });
     return el;
   };
-  // 下载 CSV(Excel 认 BOM)
-  ui.downloadCsv = function (name, rows) {
-    var text = rows.map(function (r) {
+  // 下载 CSV(Excel 认 BOM)。note: 第一行的说明("# "开头, 和 /api/export.csv 一样)
+  ui.downloadCsv = function (name, rows, note) {
+    var text = (note ? '# ' + note.replace(/[\r\n]+/g, ' ') + '\n' : '') + rows.map(function (r) {
       return r.map(function (c) {
         if (c == null) return '';
+        if (c.num != null) return c.num;   // 写好了小数位的数: 负数前面不能加 '
         var isNum = typeof c === 'number';
         var s = String(c);
         if (!isNum && (/^[=+\-@|\t\r\n]/.test(s) || /^\s+[=+\-@|]/.test(s))) s = "'" + s;   // 防公式注入
@@ -443,11 +444,26 @@
     return '还有 ' + g.markets + ' 个市场在这段日期没统计完(' + parts.join('、') + ')';
   };
 
+  // 所选日期没东西看(一天一轮的市场当天要等收盘, 商品、股指周末休市): 说明 + 一点就能换的日子。dayOnly: 这一页只看一天
+  ui.otherDays = function (ctx, text, dayOnly) {
+    var prev = PB.dates.add(ctx.end, -1);
+    var wider = dayOnly ? 0 : [7, 30].filter(function (n) { return n > ctx.days; })[0];
+    return h('div.empty', h('p', text), h('div.emptybtns',
+      ctx.days === 1 || dayOnly ? h('button', { type: 'button', onclick: function () { PB.setSpan(prev, ctx.days); } }, '看前一天 (' + PB.dates.label(prev) + ')') : null,
+      wider ? h('button', { type: 'button', onclick: function () { PB.setSpan(ctx.end, wider); } }, '看近 ' + wider + ' 天') : null));
+  };
+
   // 成交没对上的轮次(后台核对见 src/audit.rs)
   var FLAW_TIP = '拉到的成交要核对过才算数: 每笔撮合两边都在、份数相等, 所有人的盈亏加起来是 0, 总份数不比 Polymarket 记的少。没对上的后台会隔一阵再查(收盘后最多查 3 天)';
   function flawTag(flaw) {
     return flaw ? h('span.tag.wait', { title: '成交没对上: ' + flaw + '。\n' + FLAW_TIP }, '没对上') : null;
   }
+
+  // 图、小表自己的选择(看哪一档、买入还是卖出 ……)也按"这一页"记住, 后台刷新重画时接着用。返回一个对象, 改它的字段就是记住
+  ui.pageMem = function (id) {
+    var k = (PB.ctxKey || '') + '|' + id;
+    return PB.tableMem[k] || (PB.tableMem[k] = {});
+  };
 
   // 能排序的表: cols = [{label, key, num, get(row) 排序用, cell(row, i), cls}], opts = {id, limit, rowClick, sortKey, desc, urlSort, onSort}
   // id: 这一页里固定的表名(记排序用, 每个调用的地方都给); urlSort: sortKey 来自地址栏, 以地址栏为准, 不用记住的排序
@@ -570,6 +586,10 @@
   function spanLabel(ctx) {
     return ctx.d1 === ctx.d2 ? PB.dates.label(ctx.d2) : ctx.d1.slice(5) + ' ~ ' + ctx.d2.slice(5) + '(' + ctx.days + ' 天)';
   }
+  function marketSecs(key) {
+    var m = (PB.meta.markets || []).filter(function (x) { return x.key === key; })[0];
+    return (m && m.secs) || 0;
+  }
 
   // ---------- 排行榜 ----------
   views.board = {
@@ -609,6 +629,11 @@
         h('div.pagesub', spanLabel(ctx) + ' · 时区 ' + PB.meta.tz + ' · 手续费按费率估算, 不含返佣'),
         presetWrap));
       el.appendChild(ui.progress(data.progress));
+      // 一轮都没统计好(一天一轮的市场当天要等收盘): 不摆一排 0, 直接给能看的日子
+      if (!rows.length) {
+        el.appendChild(ui.card(null, ui.otherDays(ctx, '这段日期还没有统计好的轮次' + (marketSecs(ctx.market) >= 86400 ? ': 这个市场一天一轮, 收盘、结算以后才算进来' : ''))));
+        return;
+      }
       var flat = s.addresses - s.winners - s.losers;
       el.appendChild(h('div.stats',
         ui.stat('地址', fmt.int(s.addresses), fmt.int(s.winners) + ' 个赚 · ' + fmt.int(s.losers) + ' 个亏' + (flat > 0 ? ' · ' + fmt.int(flat) + ' 个持平' : '')),
@@ -693,7 +718,8 @@
         { label: '手续费', key: 'fee', num: true, get: function (r) { return r.fee; }, cell: function (r) { return fmt.money(r.fee); }, cls: 'hide-m' },
         { label: '最后成交', key: 'last', num: true, get: function (r) { return r.last_ts; }, cell: function (r) { return fmt.time(r.last_ts, ctx.days > 1); }, cls: 'hide-m' }
       ];
-      function exportFilteredCsv(list) {
+      // 导出现在看到的这些(筛过、排过的), 第一行写清楚是什么、统计到哪
+      function exportCsv(list) {
         var outList = list.slice();
         if (curSortKey) {
           var col = boardCols.filter(function (c) { return c.key === curSortKey; })[0];
@@ -708,20 +734,26 @@
             });
           }
         }
+        // 和 /api/export.csv 同一种取法
+        function n2(x) { return { num: (Math.round((x || 0) * 100) / 100).toFixed(2) }; }
+        function n4(x) { return { num: (x || 0).toFixed(4) }; }
         var head = ['名次', '地址', '备注名', '昵称', '盈亏(USDC)', '成交额', '轮数', '赚钱的轮数', '胜率', '估算手续费', '挂单成交额', '吃单成交额', '盘前成交额', '交易类型', '钱包类型'];
         var csvRows = [head].concat(outList.map(function (r) {
-          var wk = r.wk && ui.walletKinds[r.wk] ? ui.walletKinds[r.wk].name : '';
-          var winPct = r.rounds ? (r.wins * 100 / r.rounds).toFixed(1) + '%' : '0.0%';
+          var wk = r.wk && ui.walletKinds[r.wk] ? ui.walletKinds[r.wk].name + (r.wk === 'eoa' ? '(API)' : '') : '';
+          var win = r.rounds ? r.wins * 100 / r.rounds : 0;
+          var winPct = (win > 99.9 && win < 100 ? 99.9 : Math.round(win * 10) / 10).toFixed(1) + '%';   // 没到 100% 的不写成 100.0%
           return [
             r.rank, r.wallet, PB.remarks[r.wallet] || '', r.name || '',
-            Number(r.pnl.toFixed(4)), Number(r.volume.toFixed(2)), r.rounds, r.wins, winPct,
-            Number(r.fee.toFixed(4)), Number(r.maker.toFixed(2)), Number((r.taker || 0).toFixed(2)),
-            Number((r.pre_volume || 0).toFixed(2)),
+            n4(r.pnl), n2(r.volume), r.rounds, r.wins, winPct, n4(r.fee), n2(r.maker), n2(r.taker), n2(r.pre_volume),
             ui.styleName(r.kind) + (r.lv === 'weak' ? '(仅供参考)' : ''), wk
           ];
         }));
-        var spanTag = ctx.d1 === ctx.d2 ? ctx.d2 : ctx.d1 + '_' + ctx.d2;
-        ui.downloadCsv('poly_' + ctx.market + '_' + spanTag + '_filtered.csv', csvRows);
+        var p = data.progress, now = Date.now() / 1000;
+        var left = (p.days || []).filter(function (x) { return !x.listed; }).length;
+        ui.downloadCsv('poly-rank-' + ctx.market + '-' + (ctx.d1 === ctx.d2 ? ctx.d2 : ctx.d1 + '_' + ctx.d2) + (list.length < rows.length ? '-filtered' : '') + '.csv', csvRows,
+          'Polymarket ' + ui.marketLabel(ctx.market) + ' 排行榜 ' + ctx.d1 + ' ~ ' + ctx.d2 + ' (时区 ' + PB.meta.tz + '); 已统计 ' + p.fetched + ' / ' + p.total + ' 轮'
+          + (p.fetched ? '、到 ' + fmt.time(p.last_fetched, true) + ' 收盘的那一轮' : '') + (p.resolved > p.fetched ? '、还差 ' + (p.resolved - p.fetched) + ' 轮' : '') + (left ? '、还有 ' + left + ' 天没列过轮次' : '')
+          + '; ' + PB.dayOf(now) + ' ' + fmt.time(now) + ' 导出; 手续费为按费率估算' + (list.length < rows.length ? '; 只有筛出的 ' + list.length + ' 个地址(一共 ' + rows.length + ' 个)' : ''));
       }
       function apply() {
         var text = search.value.trim().toLowerCase(), min = +minSel.value, w = watchBox.firstChild.checked, kind = kindBox.value, wk = wkBox.value;
@@ -742,20 +774,9 @@
         filterStat.hidden = !activeFilter;
         resetBtn.hidden = !activeFilter;
         exportSlot.innerHTML = '';
-        if (activeFilter) {
-          exportSlot.appendChild(h('button', {
-            type: 'button',
-            disabled: !list.length,
-            title: '导出当前筛选并排序后的 ' + list.length + ' 条记录',
-            onclick: function () { exportFilteredCsv(list); }
-          }, '导出筛选 CSV (' + fmt.int(list.length) + ')'));
-        } else {
-          exportSlot.appendChild(h('a.button' + (rows.length ? '' : '.disabled'), {
-            href: rows.length ? '/api/export.csv?' + PB.qs({ market: ctx.market, end: ctx.end, days: ctx.days }) : '#',
-            'aria-disabled': rows.length ? null : 'true',
-            onclick: function (e) { if (!rows.length) e.preventDefault(); }
-          }, '导出 CSV'));
-        }
+        exportSlot.appendChild(h('button', {
+          type: 'button', disabled: !list.length, title: '导出下面这张榜(按现在的筛选和排序)', onclick: function () { exportCsv(list); }
+        }, '导出 CSV' + (list.length < rows.length ? ' (筛出的 ' + fmt.int(list.length) + ' 个)' : '')));
         tableBox.innerHTML = '';
         tableBox.appendChild(ui.table(boardCols, list, {
           id: 'main', limit: 200, note: wk && nChecked < rows.length ? '钱包类型已查 ' + nChecked + ' / ' + rows.length + ' 个地址(后台在查, 成交额大的先查)' : null, sortKey: curSortKey, desc: curSortDesc, urlSort: true,
@@ -764,7 +785,7 @@
             PB.setParams({ s: key === 'rank' && !desc ? '' : key + (desc ? '' : '.up') });
             drawPreset();
           },
-          rowClick: function (r) { PB.go('address', r.wallet); }, empty: rows.length ? '没有符合条件的地址' : '这段日期还没有统计好的轮次'
+          rowClick: function (r) { PB.go('address', r.wallet); }, empty: '没有符合条件的地址'
         }));
       }
       // 谁在赚钱: 各类交易者各自赚了还是亏了; 点一行, 下面的榜单只看这一类
@@ -835,16 +856,20 @@
   };
 
   // ---------- 全部市场 ----------
+  var allMemo = null;   // 最近取过的整张榜: {key, at, data}
   views.all = {
     title: '全部市场',
     keepsParams: true,
     load: function (ctx) {
-      var main = PB.api('/api/overall?' + PB.qs({ end: ctx.end, days: ctx.days }), { signal: ctx.signal });
+      // 整张榜好几 MB: 点开、换一个地址时, 一分钟内取过的接着用, 只取那个地址的; 后台刷新时才重新取
+      var key = ctx.end + '|' + ctx.days;
+      var main = !ctx.fresh && allMemo && allMemo.key === key && Date.now() - allMemo.at < 60000 ? Promise.resolve(allMemo)
+        : PB.api('/api/overall?' + PB.qs({ end: ctx.end, days: ctx.days }), { signal: ctx.signal }).then(function (x) { return (allMemo = { key: key, at: Date.now(), data: x }); });
       var one = ctx.params.a ? PB.api('/api/overall?' + PB.qs({ end: ctx.end, days: ctx.days, address: ctx.params.a }), { signal: ctx.signal }).catch(function (e) {
         if (!PB.badAsk(e)) throw e;
         return { error: e.message };
       }) : Promise.resolve(null);
-      return Promise.all([main, one]).then(function (x) { return { main: x[0], one: x[1] }; });
+      return Promise.all([main, one]).then(function (x) { return { main: x[0].data, one: x[1], at: x[0].at }; });
     },
     render: function (ctx, data, el) {
       var main = data.main;
@@ -938,6 +963,7 @@
           return true;
         });
         box.innerHTML = '';
+        var nothing = rows.length ? '没有符合条件的地址' : ui.otherDays(ctx, '这段日期还没有统计好的轮次');
         var rankCol = { label: '名次', key: 'rank', num: true, get: rk, cell: function (r) { return String(rk(r)); }, cls: 'rank hide-s' };
         var whoCol = { label: '地址', key: 'who', cell: function (r) {
           var ms = byVol ? r.markets.slice().sort(function (a, b) { return b[2] - a[2]; }) : r.markets;
@@ -945,7 +971,8 @@
             return ui.marketLabel(m[0]) + ' ' + (byVol ? fmt.compact(m[2]) : fmt.signed(m[1], 0));
           }).join(' · ') + (ms.length > 2 ? ' · +' + (ms.length - 2) : '');
           return h('div',
-            h('span.nw', h('span.show-s.muted', '#' + rk(r) + ' '), ui.who(r.wallet, r.name)),
+            // 地址页只看一个市场: 去它最大的那个, 不然打开的可能是它没玩过的市场
+            h('span.nw', h('span.show-s.muted', '#' + rk(r) + ' '), ui.who(r.wallet, r.name, { market: ms.length ? ms[0][0] : null })),
             subTxt ? h('div.show-s.rsub', subTxt) : null);
         } };
         var preCol = { label: '盘前成交', key: 'pre', num: true, get: function (r) { return r.pre_volume; }, cell: function (r) { return ui.preCell(r.pre_volume, r.volume); }, cls: 'hide-m',
@@ -962,7 +989,7 @@
             { label: '盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
             { label: '轮数', key: 'rounds', num: true, get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); }, cls: 'hide-m' },
             marketCol
-          ], list, { id: 'vol', limit: 150, sortKey: 'rank', desc: false, rowClick: function (r) { PB.setParams({ a: r.wallet }, true, 'top'); }, empty: rows.length ? '没有符合条件的地址' : '这段日期还没有统计好的轮次' }));
+          ], list, { id: 'vol', limit: 150, sortKey: 'rank', desc: false, rowClick: function (r) { PB.setParams({ a: r.wallet }, true, 'top'); }, empty: nothing }));
           return;
         }
         box.appendChild(ui.table([
@@ -973,7 +1000,7 @@
           { label: '轮数', key: 'rounds', num: true, get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); }, cls: 'hide-s' },
           { label: '胜率', key: 'win', num: true, get: function (r) { return r.wins / Math.max(1, r.rounds); }, cell: function (r) { return fmt.pct(r.wins, r.rounds); }, cls: 'hide-m' },
           marketCol
-        ], list, { id: 'main', limit: 150, rowClick: function (r) { PB.setParams({ a: r.wallet }, true, 'top'); }, empty: rows.length ? '没有符合条件的地址' : '这段日期还没有统计好的轮次' }));
+        ], list, { id: 'main', limit: 150, rowClick: function (r) { PB.setParams({ a: r.wallet }, true, 'top'); }, empty: nothing }));
       }
       [sel, multiBox.firstChild, wkBox].forEach(function (x) { x.addEventListener('change', apply); });
       var t = null;
@@ -1012,12 +1039,17 @@
       if (!mode) x.addrs = m.addresses;
     });
     rows.forEach(function (r) {
-      var per = {};
-      r.markets.forEach(function (m) { var g = groupOf(m[0]); if (groups[g]) per[g] = (per[g] || 0) + m[2]; });
+      var per = {}, top = {};   // top: 它在这一组里成交最多的那个市场(链接去这个市场的地址页)
+      r.markets.forEach(function (m) {
+        var g = groupOf(m[0]);
+        if (!groups[g]) return;
+        per[g] = (per[g] || 0) + m[2];
+        if (!top[g] || m[2] > top[g][2]) top[g] = m;
+      });
       Object.keys(per).forEach(function (g) {
         var x = groups[g];
         if (mode) x.addrs++;
-        if (!x.best || per[g] > x.best.v) x.best = { w: r.wallet, n: r.name, v: per[g] };
+        if (!x.best || per[g] > x.best.v) x.best = { w: r.wallet, n: r.name, v: per[g], m: top[g][0] };
       });
     });
     var list = order.map(function (g) { return groups[g]; });
@@ -1039,7 +1071,7 @@
       { label: '地址', key: 'n', num: true, get: function (x) { return x.addrs; }, cell: function (x) { return fmt.int(x.addrs); }, cls: 'hide-s', tip: mode ? '这几个市场里有成交的地址(同一个地址只算一次)' : null },
       { label: '平均每轮', key: 'a', num: true, get: function (x) { return x.fetched ? x.volume / x.fetched : null; }, cell: function (x) { return x.fetched ? fmt.money(x.volume / x.fetched, 0) : '–'; }, cls: 'hide-m', tip: '成交额 / 已统计的轮数' },
       { label: '成交最多的地址', key: 'b', get: function (x) { return x.best ? x.best.v : null; }, cell: function (x) {
-        return x.best ? h('div.duo', ui.who(x.best.w, x.best.n, x.market ? { market: x.market } : undefined), h('span.num.muted', fmt.compact(x.best.v))) : h('span.muted', '–');
+        return x.best ? h('div.duo', ui.who(x.best.w, x.best.n, { market: x.best.m }), h('span.num.muted', fmt.compact(x.best.v))) : h('span.muted', '–');
       }, cls: 'hide-s' },
       { label: '估算手续费', key: 'f', num: true, get: function (x) { return x.fees; }, cell: function (x) { return fmt.money(x.fees, 0); }, cls: 'hide-m' },
       { label: '轮次', key: 'r', num: true, get: function (x) { return x.rounds; }, cell: function (x) {
@@ -1063,7 +1095,10 @@
     var me = one.me;
     var partial = one.markets.some(function (m) { return m.fetched < m.resolved || (m.total_days && m.listed_days < m.total_days); });
     if (!me) return ui.card(fmt.addr(one.address), ui.empty('这个地址在所选日期没有统计到成交' + (partial ? '(还有市场没统计完, 见上面)' : '')));
-    var head = h('div.addrhead', ui.who(one.address, me.name), h('span.muted', byVol ? ' 成交额第 ' + fmt.int(me.vrank) + ' / ' + fmt.int(one.addresses) + ' · 盈亏第 ' + fmt.int(me.rank) : ' 总排名 第 ' + fmt.int(me.rank) + ' / ' + fmt.int(one.addresses)));
+    // 地址页只看一个市场: 去它最大的那个(按盈亏看的是盈亏最大的, 按成交额看的是成交最多的)
+    var main = me.markets.slice().sort(function (a, b) { return byVol ? b[2] - a[2] : Math.abs(b[1]) - Math.abs(a[1]); })[0];
+    var where = main ? { market: main[0] } : {};
+    var head = h('div.addrhead', ui.who(one.address, me.name, where), h('span.muted', byVol ? ' 成交额第 ' + fmt.int(me.vrank) + ' / ' + fmt.int(one.addresses) + ' · 盈亏第 ' + fmt.int(me.rank) : ' 总排名 第 ' + fmt.int(me.rank) + ' / ' + fmt.int(one.addresses)));
     var stats = h('div.stats',
       ui.stat('总盈亏', ui.money(me.pnl), null, 'big'),
       ui.stat('成交额', fmt.money(me.volume, 0), '盘前 ' + fmt.money(me.pre_volume, 0) + ' (' + ui.prePct(me.pre_volume, me.volume) + ')'),
@@ -1086,7 +1121,7 @@
     }), { kind: 'vol', height: 160 }) : null;
     return ui.card(null, h('div', head, stats, h('div.cols', h('div', h('h4', '各市场盈亏'), tbl),
       h('div', h('h4', '每天的成交额 (所有市场)'), chart || h('p.muted', ctx.days > 1 ? '' : '只看一天; 选近 7 天、近 30 天可以看每天的成交额'))),
-      h('p', h('a.button', { href: PB.link('address', one.address) }, '打开地址页'))));
+      h('p', h('a.button', { href: PB.link('address', one.address, where) }, '打开地址页' + (main ? ' (' + ui.marketLabel(main[0]) + ')' : '')))));
   }
 
   // 地址页"交易类型"卡片: 结论、特征标签、解释、对上的关键几条; 全部依据和"十类是怎么分的"收着
@@ -1296,7 +1331,10 @@
         el.appendChild(h('p.muted', gapsText + ', 上面的各市场盈亏可能不全。', PB.meta.offline ? '离线模式不会补。'
           : ['打开', h('a', { href: PB.link('all', '', { params: { a: d.wallet } }) }, '全部市场'), '页看这段日期, 后台会把每个市场都补上。']));
       }
-      if (!t.rounds) return;
+      if (!t.rounds) {
+        el.appendChild(ui.card(null, ui.otherDays(ctx, unfinished ? '还没统计到它在这个市场、这段日期的成交' : '它在这个市场、这段日期没有成交' + (d.markets.length ? '; 别的市场的在上面, 点市场名切过去' : ''))));
+        return;
+      }
       // 累计盈亏 + 风控指标(最大回撤 / 盈亏比 / 连赢连亏 / 买入收益率)
       var rounds = d.rounds.slice().reverse();
       var cum = 0, peak = 0, maxDD = 0, winSum = 0, winN = 0, lossSum = 0, lossN = 0;
@@ -1400,7 +1438,7 @@
       // 每一轮(支持结果 + 买法 + 时段柱图联动筛选; 手机端自带双行摘要)
       var rf = ctx.params.rf || '';
       var bf = ctx.params.bf || '';
-      var bucketFilter = null;
+      var bucketFilter = /^[0-5]$/.test(ctx.params.bt || '') ? +ctx.params.bt : null;
       var lastVersus = null;
       var perRoundTiming = null;
       var bucketChipBox = h('span');
@@ -1459,14 +1497,18 @@
         { label: '盈亏', key: 'p', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
         { label: '', key: 'vs', cell: function (r) { return h('a.small.button', { href: PB.link('versus', d.wallet, { params: { r: r.slug } }), title: '它这一轮和谁成交、在哪些价位' }, '对手方'); } }
       ];
+      function pickBucket(bid) {
+        bucketFilter = bid;
+        PB.setParams({ bt: bid == null ? '' : bid });
+        drawRounds();
+      }
       function drawTiming() {
         if (!lastVersus) return;
         tmBox.innerHTML = '';
         tmBox.appendChild(ui.timing(lastVersus, {
           activeBucket: bucketFilter,
           onPickBucket: function (bid) {
-            bucketFilter = bid;
-            drawRounds();
+            pickBucket(bid);
             if (bid != null) {
               var rc = document.getElementById('addr-rounds');
               if (rc) rc.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -1481,7 +1523,7 @@
           var lb = ui.timingBucketLabel(bucketFilter, lastVersus.timing.round_secs || 0, lastVersus.timing.round_secs_mixed);
           bucketChipBox.appendChild(h('span.chip',
             '买入时段: ' + lb.label + ' ',
-            h('button.cp-more', { type: 'button', onclick: function () { bucketFilter = null; drawTiming(); drawRounds(); } }, '✕')));
+            h('button.cp-more', { type: 'button', onclick: function () { pickBucket(null); drawTiming(); } }, '✕')));
         }
         var list = d.rounds.filter(function (r) {
           if (rf === 'win' && !(r.pnl > 0.005)) return false;
@@ -1493,8 +1535,9 @@
           if (bf === 'down' && !(hasD && !hasU)) return false;
           if (bf === 'both' && !(hasU && hasD)) return false;
           if (bf === 'pre' && !(r.pre_volume > 0)) return false;
-          if (bucketFilter != null) {
-            var pr = perRoundTiming && perRoundTiming[r.slug];
+          // 每一轮的买入时段要等 /api/versus 回来才知道, 没回来时先不筛
+          if (bucketFilter != null && perRoundTiming) {
+            var pr = perRoundTiming[r.slug];
             if (!pr) return false;
             if (pr.length >= 3) {
               if (!((pr[2] & (1 << bucketFilter)) !== 0)) return false;
@@ -1727,8 +1770,14 @@
       var mapView = ctx.params.mv === 'chart' ? 'chart' : 'map';
       var rawSt = ctx.params.st;
       var stMode = (rawSt === '0' || rawSt === 'max' || rawSt === '4' || rawSt === '5' || rawSt === '6') ? rawSt : '4';
-      var selectedRunId = 0;
+      // 选中的那一段连涨 / 连跌: 地址栏里记它第一轮的开盘时间(段会变长, 编号会变, 开头不变)
+      var pickedRun = allRuns.filter(function (run) { return String(run.start_ts) === ctx.params.run; })[0];
+      var selectedRunId = pickedRun ? pickedRun.id : 0;
       var hoveredRunId = 0;
+      function pickRun(id) {
+        selectedRunId = id;
+        PB.setParams({ run: id ? runById[id].start_ts : '' });
+      }
 
       function isRunMarked(run) {
         if (!run || stMode === '0') return false;
@@ -1777,7 +1826,8 @@
       // 悬停卡片(即时浮窗, 鼠标扫过色块或走势节点零延迟查看详情与连涨跌位置)
       var hoverTip = h('div.charttip');
       document.body.appendChild(hoverTip);
-      function hideTip() { hoverTip.style.display = 'none'; }
+      var tipOff = null;   // 走势图上的竖线, 跟着提示一起收
+      function hideTip() { hoverTip.style.display = 'none'; if (tipOff) tipOff(); }
       function posTip(e) {
         var tw = hoverTip.offsetWidth || 220, th = hoverTip.offsetHeight || 80;
         var x = e.clientX + 14, y = e.clientY + 14;
@@ -1814,9 +1864,13 @@
         hoverTip.style.display = 'block';
         posTip(e);
       }
+      // 触屏: 点图以外的地方就收起来
+      function tapAway(e) { if (!chartWrap || !chartWrap.contains(e.target)) hideTip(); }
       window.addEventListener('scroll', hideTip, { passive: true });
+      document.addEventListener('pointerdown', tapAway);
       if (PB.onCleanup) PB.onCleanup(function () {
         window.removeEventListener('scroll', hideTip);
+        document.removeEventListener('pointerdown', tapAway);
         if (hoverTip.parentNode) hoverTip.parentNode.removeChild(hoverTip);
       });
       function bindTip(node, r) {
@@ -1932,7 +1986,7 @@
         if (mapView === 'chart' && chartWrap) renderTrendChart();
       }
       function selectRun(runId) {
-        selectedRunId = selectedRunId === runId ? 0 : runId;
+        pickRun(selectedRunId === runId ? 0 : runId);
         if (selectedRunId) {
           hourFilter = '';
           if (hourSel) hourSel.value = '';
@@ -1976,7 +2030,7 @@
         updateMapFooter();
       }
       function applyHourSelection(hk) {
-        selectedRunId = 0;
+        pickRun(0);
         hourFilter = hk;
         var flippedFut = false;
         if (hourFilter && !showFut) {
@@ -2008,9 +2062,18 @@
         if (text != null) n.textContent = text;
         return n;
       }
+      // 按卡片的实际宽度画(手机上也是正常大小的字), 转屏、窗口变宽时重画
       function renderTrendChart() {
         if (!chartWrap) return;
+        hideTip();
         chartWrap.innerHTML = '';
+        if (!settledCount) {
+          chartWrap.appendChild(h('div.empty', '暂无已结算轮次，等待首轮结算后生成走势图'));
+          return;
+        }
+        chartWrap.appendChild(charts.responsive(trendSvg));
+      }
+      function trendSvg(W) {
         var pts = [{ idx: 0, y: 0, up: 0, dn: 0, r: null, st: null, si: null }];
         var cumUp = 0, cumDn = 0;
         rounds.forEach(function (r) {
@@ -2020,16 +2083,12 @@
           pts.push({ idx: pts.length, y: cumUp - cumDn, up: cumUp, dn: cumDn, r: r, st: roundState(r), si: streakOf[r.slug] });
         });
         var n = pts.length - 1;
-        if (n < 1) {
-          chartWrap.appendChild(h('div.empty', '暂无已结算轮次，等待首轮结算后生成走势图'));
-          return;
-        }
         var minY = 0, maxY = 0;
         pts.forEach(function (p) { if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y; });
         var rawSpan = Math.max(4, maxY - minY);
         var yPad = Math.max(1, Math.ceil(rawSpan * 0.16));
         var yLo = minY - yPad, yHi = maxY + yPad;
-        var W = 920, H = 260, pL = 42, pR = 24, pT = 22, pB = 28;
+        var H = charts.height(260, W), pL = 42, pR = W < 480 ? 12 : 24, pT = 22, pB = 28;
         var pw = W - pL - pR, ph = H - pT - pB;
         function xOf(i) { return pL + (i / n) * pw; }
         function yOf(v) { return pT + (1 - (v - yLo) / (yHi - yLo)) * ph; }
@@ -2052,7 +2111,7 @@
           svg.appendChild(svgEl('text', { class: 'tick', x: pL - 7, y: (zy + 3.5).toFixed(1), 'text-anchor': 'end' }, '0'));
         }
         // X 轴时间刻度
-        var tickCount = Math.min(n, 7);
+        var tickCount = Math.min(n, 7, Math.max(1, Math.floor(pw / 72)));
         var lastTx = -999;
         for (var ti = 0; ti <= tickCount; ti++) {
           var pi = ti === 0 ? 1 : Math.min(n, Math.round((ti / tickCount) * n));
@@ -2112,15 +2171,14 @@
         // 交互辅助线与点击进入单轮
         var guide = svgEl('line', { class: 'guide', x1: pL, y1: pT, x2: pL, y2: pT + ph, visibility: 'hidden' });
         var gdot = svgEl('circle', { class: 'rm-dot up', cx: pL, cy: yOf(0), r: '4.5', visibility: 'hidden' });
-        var activePt = null;
         var hit = svgEl('rect', { class: 'hit click', x: pL, y: pT, width: pw, height: ph });
-        hit.addEventListener('pointermove', function (e) {
+        function pointAt(e) {
           var rect = svg.getBoundingClientRect();
-          if (!rect.width) return;
-          var sx = (e.clientX - rect.left) * (W / rect.width);
-          var idx = Math.max(1, Math.min(n, Math.round(((sx - pL) / pw) * n)));
-          var pt = pts[idx];
-          activePt = pt;
+          var sx = rect.width ? (e.clientX - rect.left) * (W / rect.width) : pL;
+          return pts[Math.max(1, Math.min(n, Math.round(((sx - pL) / pw) * n)))];
+        }
+        function focusPt(e, pt) {
+          var idx = pt.idx;
           var gx = xOf(idx).toFixed(1), gy = yOf(pt.y).toFixed(1);
           guide.setAttribute('x1', gx); guide.setAttribute('x2', gx);
           guide.setAttribute('visibility', 'visible');
@@ -2129,23 +2187,36 @@
           gdot.setAttribute('visibility', 'visible');
           var netStr = '累计净涨跌 ' + (pt.y > 0 ? '+' + pt.y : String(pt.y)) + ' (Up ' + pt.up + ' / Down ' + pt.dn + ')';
           showTip(e, pt.r, netStr);
-        });
-        hit.addEventListener('pointerleave', function () {
+        }
+        tipOff = function () {
           guide.setAttribute('visibility', 'hidden');
           gdot.setAttribute('visibility', 'hidden');
-          activePt = null;
-          hideTip();
-        });
-        hit.addEventListener('click', function () {
-          if (activePt && activePt.r) {
-            hideTip();
-            PB.go('round', activePt.r.slug);
+        };
+        // 鼠标: 扫过看数, 点一下打开。触屏: 点一下看数, 在原处再点一下才打开(手指一离开就会收到 pointerleave, 不能当成移走了)
+        var touch = false, tapped = null, tapX = 0, tapAt = 0;
+        hit.addEventListener('pointerdown', function (e) { touch = e.pointerType === 'touch'; });
+        hit.addEventListener('pointermove', function (e) { if (e.pointerType !== 'touch') focusPt(e, pointAt(e)); });
+        hit.addEventListener('pointerleave', function (e) { if (e.pointerType !== 'touch') hideTip(); });
+        hit.addEventListener('click', function (e) {
+          var pt = pointAt(e), now = Date.now();
+          if (touch) {
+            // 一屏几百轮, 一轮只有一两个像素: 离上次点的地方不远就算原处, 打开的是正显示着的那一轮。
+            // 数已经收起来的不算(点到别处、滚动过), 再点是重新看数
+            if (!tapped || hoverTip.style.display !== 'block' || Math.abs(e.clientX - tapX) > 20 || now - tapAt > 5000) {
+              tapped = pt; tapX = e.clientX; tapAt = now;
+              focusPt(e, pt);
+              hoverTip.appendChild(h('div.muted', '再点一下打开这一轮'));
+              return;
+            }
+            pt = tapped;
           }
+          hideTip();
+          PB.go('round', pt.r.slug);
         });
         svg.appendChild(guide);
         svg.appendChild(gdot);
         svg.appendChild(hit);
-        chartWrap.appendChild(svg);
+        return svg;
       }
 
       // ---------- KPI 概览卡片 ----------
@@ -2170,12 +2241,17 @@
           waitCount ? '等结算 ' + waitCount : null
         ].filter(Boolean).join(' · ');
 
+        // "当前"只在今天、而且最近结算的那一轮就在这一段里时才说; 后来平了的、看过去日子的换个说法
+        var lastSettled = rounds.filter(function (r) { return r.winner; }).pop();
+        var isToday = day === PB.meta.today;
+        var stillOn = !!(latestRun && isToday && streakOf[lastSettled.slug] && streakOf[lastSettled.slug].runId === latestRun.id);
+        var runName = latestRun ? (stillOn ? '当前' : isToday ? '最近一段' : '最后一段') + '连' + (latestRun.side === 'Up' ? '涨' : '跌') : '';
         var streakVal = latestRun
           ? h('button.streak-jump.' + (latestRun.side === 'Up' ? 'up' : 'down'), {
               type: 'button',
-              title: '点击高亮并定位到当前这段连' + (latestRun.side === 'Up' ? '涨' : '跌') + ' (' + fmt.time(latestRun.start_ts) + '–' + fmt.time(latestRun.end_ts) + ')',
+              title: '点击高亮' + runName + ' (' + fmt.time(latestRun.start_ts) + '–' + fmt.time(latestRun.end_ts) + '; 只数这一天的轮次)',
               onclick: function () { selectRun(latestRun.id); }
-            }, (latestRun.side === 'Up' ? '▲ 当前连涨 ' : '▼ 当前连跌 ') + latestRun.len + ' 轮')
+            }, (latestRun.side === 'Up' ? '▲ ' : '▼ ') + runName + ' ' + latestRun.len + ' 轮')
           : h('span.muted', '暂无连涨/连跌');
         var streakSubNodes = [];
         if (longestUpRun || longestDnRun) {
@@ -2397,7 +2473,7 @@
         if (cSet < cAll || resFilter === 'settled') opts.push(['settled', '已结算 (' + cSet + ')']);
         return ui.seg(opts, resFilter, function (v) {
           resFilter = v;
-          selectedRunId = 0;
+          pickRun(0);
           PB.setParams({ rf: v });
           refreshResSeg();
           syncVisualFilter();
@@ -2418,24 +2494,32 @@
         return h('option', { value: hk, selected: hk === hourFilter }, hk + ':00 – ' + hk + ':59 (' + hrByKey[hk] + ')');
       }))) : null;
 
+      // 打字时等停下 200 毫秒再筛; 那时页面已经换掉了就不做(不然会把 q 写进下一页的地址栏)
+      var searchTimer = null;
+      if (PB.onCleanup) PB.onCleanup(function () { clearTimeout(searchTimer); });
       var searchInput = h('input.search', {
         type: 'search',
         placeholder: '搜时间(如 14:30) / 赢家或输家地址、昵称',
         value: searchQ,
         oninput: function () {
-          searchQ = searchInput.value.trim();
-          PB.setParams({ q: searchQ });
-          drawTable();
+          clearTimeout(searchTimer);
+          searchTimer = setTimeout(function () {
+            if (!el.isConnected) return;
+            searchQ = searchInput.value.trim();
+            PB.setParams({ q: searchQ });
+            drawTable();
+          }, 200);
         }
       });
 
       var resetBtn = h('button.small', {
         type: 'button',
         onclick: function () {
+          clearTimeout(searchTimer);
           resFilter = '';
           hourFilter = '';
           searchQ = '';
-          selectedRunId = 0;
+          pickRun(0);
           searchInput.value = '';
           if (hourSel) hourSel.value = '';
           PB.setParams({ rf: '', h: '', q: '' });
@@ -2517,6 +2601,7 @@
             : (dayListed && isNonCrypto
               ? '这一天没有轮次（商品 / 股指 / 个股 / 外汇仅在交易日开盘，周末或节假日无轮次）'
               : '这一天还没有轮次(或者还在列)'));
+        if (!rounds.length) emptyMsg = ui.otherDays(ctx, emptyMsg, true);
         tableBox.appendChild(ui.table(roundCols, list, {
           id: 'rounds',
           limit: 300,
@@ -2572,6 +2657,16 @@
   }
   views.round = {
     title: '单轮复盘',
+    // 几秒后页面自己再取一次(0 = 不用, app.js 按这个来): 没结算、没进缓存的一直在变。
+    // 快开盘到收盘后半小时勤一点; 一天一轮的成交多、变得慢, 只在快收盘时才勤。没对上的后台收盘后 3 天内还会再查
+    every: function (d) {
+      var r = d && d.round;
+      if (!r || PB.meta.offline) return 0;
+      var now = Date.now() / 1000;
+      if (r.winner && r.fetched) return r.flaw && now - r.end_ts < 3 * 86400 ? 120 : 0;
+      var near = now > r.end_ts - Math.min(r.end_ts - r.start_ts + 60, 3600) && now < r.end_ts + 1800;
+      return near ? 15 : 60;
+    },
     load: function (ctx) {
       if (!ctx.arg) return Promise.resolve(null);
       return PB.api('/api/round?' + PB.qs({ slug: ctx.arg }), { signal: ctx.signal }).catch(function (e) {
@@ -2665,7 +2760,7 @@
         el.appendChild(h('div.progress', h('span.flawtext', { title: FLAW_TIP }, '这一轮的成交没对上: ' + r.flaw + '。下面的数字可能不准; 后台会隔一阵再查, 对上了会自己更新。')));
       }
       if (d.live_flaw) {
-        el.appendChild(h('div.progress', h('span.flawtext', { title: FLAW_TIP }, '现拉的成交还没对上: ' + d.live_flaw + '。' + (r.end_ts > now ? '正在交易的轮次常有, ' : '刚收盘时常有, ') + '过一会儿刷新一下')));
+        el.appendChild(h('div.progress', h('span.flawtext', { title: FLAW_TIP }, '现拉的成交还没对上: ' + d.live_flaw + '。' + (r.end_ts > now ? '正在交易的轮次常有, ' : '刚收盘时常有, ') + '页面会自己更新')));
       }
       var focusBarSlot = h('div');
       el.appendChild(focusBarSlot);
@@ -2701,7 +2796,7 @@
         var earlyPre = trades.filter(function (t) { return t[0] < cutoff; });
         var liveTrades = trades.filter(function (t) { return t[0] >= cutoff && t[0] <= r.end_ts + 60; });
         var hasEarly = earlyPre.length > 0 && liveTrades.length > 0;
-        var chartMode = hasEarly ? 'live' : 'all';
+        var chartMode = hasEarly && ctx.params.cm !== 'all' ? 'live' : 'all';
         var priceBox = h('div');
         var preNote = h('span.muted.small');
         function sampleIdx(arr, maxDots, fw) {
@@ -2785,6 +2880,7 @@
           var mkPriceSeg = function () {
             return ui.seg([['live', '盘中走势'], ['all', '含盘前全部']], chartMode, function (v) {
               chartMode = v;
+              PB.setParams({ cm: v === 'all' ? 'all' : '' });
               var n = mkPriceSeg(); pSeg.replaceWith(n); pSeg = n;
               drawPrice();
             });
@@ -2795,9 +2891,10 @@
         el.appendChild(ui.card('成交价走势 (按 Up 折算; 蓝点是 Up 的成交, 橙点是 Down 的)', priceBox, priceExtra));
       }
       // 参与的地址(支持搜索 + 结算后按盈亏筛选 + 一键聚焦看它的成交)
+      // 下面几个筛选都写进地址栏: 页面自己刷新、点进地址再返回时还在
       var parts = d.participants;
-      var partSearch = h('input.search', { type: 'search', placeholder: '搜地址 / 备注名 / 昵称' });
-      var pf = '';
+      var partSearch = h('input.search', { type: 'search', placeholder: '搜地址 / 备注名 / 昵称', value: ctx.params.pq || '' });
+      var pf = r.winner && /^(win|loss)$/.test(ctx.params.pf || '') ? ctx.params.pf : '';
       var partStat = h('span.filter-stat.muted');
       var partsBox = h('div');
       var partCols = [
@@ -2837,12 +2934,17 @@
       }
       var partTimer = null;
       if (PB.onCleanup) PB.onCleanup(function () { clearTimeout(partTimer); });
-      partSearch.addEventListener('input', function () { clearTimeout(partTimer); partTimer = setTimeout(function () { if (el.isConnected) drawParts(); }, 180); });
+      partSearch.addEventListener('input', function () { clearTimeout(partTimer); partTimer = setTimeout(function () {
+        if (!el.isConnected) return;
+        PB.setParams({ pq: partSearch.value.trim() });
+        drawParts();
+      }, 200); });
       var pfSeg = null;
       if (r.winner) {
         var mkPfSeg = function () {
           return ui.seg([['', '全部'], ['win', '盈利'], ['loss', '亏损']], pf, function (v) {
             pf = v;
+            PB.setParams({ pf: v });
             var n = mkPfSeg(); pfSeg.replaceWith(n); pfSeg = n;
             drawParts();
           });
@@ -2851,9 +2953,9 @@
       }
       // 逐笔(聚焦地址时切到该地址第一视角并自动置顶; 未聚焦时展示全轮吃单一方与对手挂单)
       var list = trades.slice().reverse();
-      var tradeSearch = h('input.search', { type: 'search', placeholder: '搜对手或吃单地址 / 备注名 / 昵称' });
-      var tradeSide = '';
-      var preOnlyBox = h('label.check', h('input', { type: 'checkbox' }), '仅盘前');
+      var tradeSearch = h('input.search', { type: 'search', placeholder: '搜对手或吃单地址 / 备注名 / 昵称', value: ctx.params.tq || '' });
+      var tradeSide = /^(bu|su|bd|sd)$/.test(ctx.params.ts || '') ? ctx.params.ts : '';
+      var preOnlyBox = h('label.check', h('input', { type: 'checkbox', checked: ctx.params.po === '1' && pre.length > 0 }), '仅盘前');
       var tradeStat = h('span.filter-stat.muted');
       var tradesTitle = h('span');
       var tradesBox = h('div');
@@ -2975,6 +3077,7 @@
       function mkTradeSideSeg() {
         return ui.seg([['', '全部'], ['bu', '买 Up'], ['su', '卖 Up'], ['bd', '买 Down'], ['sd', '卖 Down']], tradeSide, function (v) {
           tradeSide = v;
+          PB.setParams({ ts: v });
           var n = mkTradeSideSeg(); tradeSideSeg.replaceWith(n); tradeSideSeg = n;
           drawTrades();
         });
@@ -3007,8 +3110,12 @@
       }
       var tradeTimer = null;
       if (PB.onCleanup) PB.onCleanup(function () { clearTimeout(tradeTimer); });
-      tradeSearch.addEventListener('input', function () { clearTimeout(tradeTimer); tradeTimer = setTimeout(function () { if (el.isConnected) drawTrades(); }, 180); });
-      preOnlyBox.firstChild.addEventListener('change', drawTrades);
+      tradeSearch.addEventListener('input', function () { clearTimeout(tradeTimer); tradeTimer = setTimeout(function () {
+        if (!el.isConnected) return;
+        PB.setParams({ tq: tradeSearch.value.trim() });
+        drawTrades();
+      }, 200); });
+      preOnlyBox.firstChild.addEventListener('change', function () { PB.setParams({ po: preOnlyBox.firstChild.checked ? '1' : '' }); drawTrades(); });
       drawFocusBar();
       drawParts();
       drawTrades();
@@ -3106,11 +3213,9 @@
           .then(function (res) { PB.toast(res.added ? '已加入观察列表' : n ? '已经在观察列表里, 备注改好了' : '已经在观察列表里了'); return PB.reloadLists(); }).then(PB.refresh)
           .catch(function (err) { PB.toast(err.message, true); });
       } }, addr, note, h('button.primary', { type: 'submit' }, '加入观察'), batchBtn, h('span.grow'), exportBtn, importBtn, fileInput));
-      // 点一行: 全部市场时去它盈亏最大的那个市场的地址页
-      function open(r) {
-        if (all && r.markets && r.markets.length) window.location.hash = PB.link('address', r.wallet, { market: r.markets[0][0] });
-        else PB.go('address', r.wallet);
-      }
+      // 看全部市场时, 链接去它盈亏最大的那个市场(不然打开的可能是它没玩过的市场)
+      function where(r) { return all && r.markets && r.markets.length ? { market: r.markets[0][0] } : {}; }
+      function open(r) { window.location.hash = PB.link('address', r.wallet, where(r)); }
       function editNote(r) {
         return function (e) {
           if (e && e.stopPropagation) e.stopPropagation();
@@ -3148,7 +3253,7 @@
       var cols = [
         { label: '地址', key: 'who', cell: function (r) {
           var noteM = ui.makeKeyClickable(h('span.editable', { title: '点一下修改观察备注' }, r.note || h('span.muted', '添加备注…')), editNote(r));
-          return h('div', ui.who(r.wallet, r.name), h('div.watch-note-m', noteM));
+          return h('div', ui.who(r.wallet, r.name, where(r)), h('div.watch-note-m', noteM));
         } },
         { label: '观察备注', key: 'note', cls: 'hide-s', cell: function (r) {
           return ui.makeKeyClickable(h('span.editable', { title: '点一下修改观察备注' }, r.note || h('span.muted', '添加备注…')), editNote(r));
@@ -3179,7 +3284,7 @@
         { label: '操作', key: 'x', cell: function (r) {
           return h('span.actbtns',
             h('button.small.hide-s', { type: 'button', title: '设置全局备注名(各页统一显示)', onclick: editRemark(r) }, '备注名'),
-            h('a.small.button.hide-s', { href: PB.link('versus', r.wallet), title: '查看这个地址的对手方' }, '对手方'),
+            h('a.small.button.hide-s', { href: PB.link('versus', r.wallet, where(r)), title: '查看这个地址的对手方' }, '对手方'),
             h('button.small', { type: 'button', onclick: function (e) {
               e.stopPropagation();
               ui.askUnwatch(r.wallet, r.name, r.note, function () { PB.toast('已从观察列表移除'); return PB.reloadLists().then(PB.refresh); });
@@ -3210,7 +3315,7 @@
         h('p', '手续费: Polymarket 只收吃单的, 份数 × 费率 × p × (1 − p); 费率按每一轮写的(BTC 5 / 15 分钟和商品、股指、个股、外汇的日涨跌 0.05, 其余 0.01)。成交接口不直接给手续费, 这里是按公式估的。'),
         h('p', '没算返佣: Polymarket 每天另外发两种, 一种给挂单的(按挂单成交量分档), 一种给吃单的(最近 30 天成交量够大的地址返一部分手续费, 从 10% 到 60%)。所以做市商、大户实际赚的会比这里多一点。'),
         h('p', '拉到的成交先核对再算: 每笔撮合的吃单方、挂单方都在, 两边份数相等; 一轮里所有人的盈亏(不算手续费)加起来是 0; 总份数不比 Polymarket 记的少。没对上的先不统计, 过会儿重新拉; 收盘 15 分钟还没对上的先算出来、标上"没对上", 之后隔一阵再查。'),
-        h('p', '一轮算在它开盘那一刻(' + PB.meta.tz + ')所在的那一天。只统计已经结算的轮次; 收盘后一般半分钟左右能看到(偶尔有结算很慢的, 最多等 3 天)。'),
+        h('p', '一轮算在它开盘那一刻(' + PB.meta.tz + ')所在的那一天。只统计已经结算的轮次; 收盘后一般半分钟左右能看到(偶尔有结算很慢的, 最多等 3 天)。没结算的单轮页会自己更新。'),
         h('p', '商品、股指、个股、外汇只在交易时段 / 交易日开, 周末、节假日没有轮次。它们的日涨跌开盘、收盘时间以 Polymarket 写的为准: 股指、个股美东 9:30–16:00; 外汇从前一天美东 17:00 起, 周一那轮从上周五算起, 72 小时。'))));
       el.appendChild(ui.card('对手方与按成交价位的盈亏', h('div.prose',
         h('p', '每一笔链上撮合都正好有一个吃单方(taker)和若干个被吃到的挂单方(maker)。对手方页把同一笔撮合里的双方配对：吃单方的对手是挂单方，挂单方的对手是吃单方。'),
@@ -3240,6 +3345,8 @@
       el.appendChild(ui.card('快捷键与表格排序', h('div.prose',
         h('p', '1–7：切换顶部页面（在「地址」和「对手方」间切换会自动带入当前地址）'),
         h('p', '← / →：切换前一天 / 后一天（在「单轮复盘」页改为切换上一轮 / 下一轮）'),
+        h('p', '日期框：用键盘打的日期按回车才换，Esc 恢复原来的 · 右上角 ◐：跟随系统 / 浅色 / 深色'),
+        h('p', '链接里带着市场、日期、排序和筛选，收藏或发给别人，打开是同一个样子 · 手机上看图：点一下看数，在原处再点一下打开'),
         h('p', '/：聚焦当前页面的搜索框 · Tab / Enter / 空格：键盘操作表头排序与行跳转 · Esc：关闭弹窗'),
         h('p.muted', '表格：点表头排序，再点一下反过来(↓ 降序 / ↑ 升序)；手机、平板上收起来的列可在表格上方的「排序」下拉里选择并临时展开。'))));
     }

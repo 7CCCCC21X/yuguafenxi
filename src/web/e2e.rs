@@ -183,6 +183,9 @@ fn from_trades_to_pages() {
 
     // 导出
     let csv = text(&st, Method::GET, "/api/export.csv", &format!("end={DAY}&market=btc-updown-5m"), None).unwrap();
+    // 第一行写着统计到哪、什么时候导的; 只占一格(没有英文逗号)
+    let head = csv.lines().next().unwrap();
+    assert!(head.starts_with("\u{feff}# Polymarket BTC 5 分钟 盈利排行榜") && head.contains("已统计 2 / 2 轮、到 ") && head.contains(" 导出;") && !head.contains(','), "{head}");
     assert!(csv.lines().any(|l| l.starts_with(&format!("1,{WB},,bob,66.6400,130.00,2,1,50.0%,3.3600,50.00,80.00,50.00,"))), "{csv}");
 
     // 又多了一轮: 页面上的合计跟着变
