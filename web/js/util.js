@@ -81,6 +81,11 @@
       var s = group(x, Math.abs(x) >= 100 ? 0 : 2);
       return (x < 0 && nonZero(s) ? '-' : '') + s;
     },
+    // 文件大小: "430 MB"、"4.31 GB"
+    bytes: function (b) {
+      if (b == null || isNaN(b)) return '–';
+      return b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : Math.floor(b / 1048576) + ' MB';
+    },
     price: function (p) {
       if (p == null || isNaN(p)) return '–';
       var c = p * 100;

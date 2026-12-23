@@ -7,6 +7,7 @@
 mod api;
 mod chain;
 mod clock;
+mod disk;
 #[cfg(test)]
 mod fake;
 mod markets;

@@ -3113,6 +3113,7 @@
       el.appendChild(ui.card('后台同步', h('div',
         h('p', PB.meta.offline ? '当前以 --offline 离线模式运行，仅展示本地缓存数据，不会请求外部接口。' : (e.busy ? '正在: ' + (e.task || '同步') : '空闲(每隔几秒看一次有没有新收盘的轮次)')),
         h('p.muted', '跟着的日期: ', dayNodes, ' · 已用接口请求 ' + e.requests + ' 次'),
+        e.disk ? h('p.muted', '缓存占 ' + fmt.bytes(e.disk.db) + ' · 磁盘还剩 ' + fmt.bytes(e.disk.free) + '(共 ' + fmt.bytes(e.disk.total) + ')') : null,
         e.last_error ? h('p.error', '最近一次出错(' + fmt.time(e.last_error_at, true) + '): ' + e.last_error) : null)));
       el.appendChild(ui.card('盈亏怎么算', h('div.prose',
         h('p', '每一轮、每个地址: 盈亏 = 卖出收到的钱 − 买入花的钱 + 结算时手里的份数 × 每份拿回的钱(赢的一边 1 USDC, 输的 0) − 手续费。'),

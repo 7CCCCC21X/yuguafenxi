@@ -4,7 +4,8 @@
 //! 先向 Gamma 列这一天的轮次(拿结算结果、费率), 再把已经结算还没拉过的轮次分批拉成交。
 //! 常用的市场、今天的轮次排在前面; 一圈最多处理一定数量的批次, 好让新收盘的轮次不用等补拉完。
 //!
-//! 另外两个后台线程: 查钱包类型(kinds_forever)、维护缓存(maintain_forever: 按天汇总、写回 WAL、清理老数据)。
+//! 另外两个后台线程: 查钱包类型(kinds_forever)、维护缓存(maintain_forever: 清理老数据、按天汇总、写回 WAL)。
+//! 磁盘剩得不多时不补以前的日子, 快写满时停止同步(见 disk.rs)。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Deref;
@@ -19,6 +20,7 @@ use serde::Serialize;
 use crate::api::{Client, Fill};
 use crate::chain::Rpc;
 use crate::clock::Clock;
+use crate::disk::{Disk, Room};
 use crate::markets::Market;
 use crate::pnl::{aggregate, RoundInfo};
 use crate::store::{RoundRow, RoundSave, Store, TzRule};
@@ -81,10 +83,15 @@ pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 /// 页面顶上的提示(接口要停用、磁盘快满、停更 ……)
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Notice {
+    /// 是哪件事(点过"知道了"的按它记, 文字里的数字变了也算同一件)
+    pub key: String,
     /// "bad" = 数据已经停更或者会算错; "warn" = 提醒
     pub level: &'static str,
     pub text: String,
 }
+
+/// 看磁盘还剩多少的函数(测试时换成假的)
+type SpaceFn = Box<dyn Fn(&std::path::Path) -> Option<(u64, u64)> + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct EngineStatus {
@@ -99,6 +106,7 @@ pub struct EngineStatus {
     pub requests: u64,
     pub days: Vec<String>,
     pub notices: Vec<Notice>,
+    pub disk: Option<Disk>,
 }
 
 /// 从连接池借的连接, 用完自动还回去
@@ -149,6 +157,9 @@ pub struct Engine {
     pub tz_rule: TzRule,
     /// 别的程序把缓存改成了另一个时区(记着是哪个): 停止同步, 页面上提示
     other_tz: Mutex<Option<String>>,
+    /// 磁盘还剩多少(同步前、维护时各看一次)
+    disk: Mutex<Option<Disk>>,
+    space: SpaceFn,
     /// 页面上要看的别的日期 → 最后一次有人看的时间
     extra_days: Mutex<BTreeMap<String, i64>>,
     status: Mutex<EngineStatus>,
@@ -195,6 +206,8 @@ impl Engine {
             offline: false,
             tz_rule: TzRule::Rewrite,
             other_tz: Mutex::new(None),
+            disk: Mutex::new(None),
+            space: Box::new(crate::disk::space),
             extra_days: Mutex::new(BTreeMap::new()),
             status: Mutex::new(EngineStatus::default()),
             workers: workers.clamp(1, 16),
@@ -235,6 +248,7 @@ impl Engine {
         s.requests = self.client.requests.load(Ordering::Relaxed);
         s.days = self.days();
         s.notices = self.notices();
+        s.disk = *lock(&self.disk);
         s
     }
 
@@ -243,12 +257,53 @@ impl Engine {
         let mut out = Vec::new();
         if let Some(tz) = lock(&self.other_tz).as_ref() {
             out.push(Notice {
+                key: "tz".into(),
                 level: "bad",
                 text: format!("缓存被别的程序改成按 {tz} 分日期了, 这个看板按 {} 算, 日期对不上, 已经停止同步。重启看板会自动改回来; 命令行请用和看板一样的时区。", self.clock.name),
             });
         }
-        out.extend(self.client.retiring().iter().map(|r| Notice { level: "warn", text: format!("{r}。停用以后看板会停更, 请留意更新程序。") }));
+        // 只看缓存时不会再涨, 不用提醒
+        if let Some(d) = lock(&self.disk).filter(|_| !self.offline) {
+            let what = match d.room() {
+                Room::Plenty => None,
+                Room::Low => Some(("disk-low", "warn", "剩得不多了, 再少就不补以前的日子。")),
+                Room::Tight => Some(("disk-tight", "warn", "已经不补以前的日子了, 今天、昨天的照常同步。")),
+                Room::Full => Some(("disk-full", "bad", "快写满了, 已经停止同步, 腾出地方以后会自动接着来。")),
+            };
+            if let Some((key, level, what)) = what {
+                let tip = match self.keep_days {
+                    0 => "可以给卷扩容, 或者设 POLY_KEEP_DAYS 只留最近几天(比如 14)。".to_string(),
+                    n => format!("可以给卷扩容, 或者把 POLY_KEEP_DAYS 调小(现在留 {n} 天)。"),
+                };
+                out.push(Notice { key: key.into(), level, text: format!("{}: {what}{tip}", d.describe()) });
+            }
+        }
+        out.extend(self.client.retiring().iter().map(|r| Notice {
+            key: format!("retiring {}", r.path),
+            level: "warn",
+            text: format!("{r}。停用以后看板会停更, 请留意更新程序。"),
+        }));
         out
+    }
+
+    /// 看一眼磁盘还剩多少, 记下来给页面用; 看不到的系统按够用算
+    fn check_disk(&self, store: &Store) -> Room {
+        // 不带目录的文件名: 看当前目录
+        let dir = self.db_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let Some((free, total)) = (self.space)(dir) else { return Room::Plenty };
+        let d = Disk { db: crate::disk::db_size(&self.db_path), spare: store.spare_bytes().unwrap_or(0), free, total };
+        let before = lock(&self.disk).replace(d).map(|d| d.room()).unwrap_or(Room::Plenty);
+        let room = d.room();
+        if room != before {
+            let what = match room {
+                Room::Plenty => "够用了",
+                Room::Low => "剩得不多了",
+                Room::Tight => "不够了, 先不补以前的日子",
+                Room::Full => "快写满了, 停止同步, 等腾出地方",
+            };
+            crate::log_ts("磁盘", &format!("{what}: {}", d.describe()));
+        }
+        room
     }
 
     /// 缓存还是不是按这个程序的时区分日期的; 不是就停止同步(再写进去日期会乱), 页面上提示
@@ -401,71 +456,102 @@ impl Engine {
         }
     }
 
-    /// 维护缓存(单独一个线程; 只看缓存时也跑): 统计完的日子按天汇总、老缓存升级后补算盘前成交额、空闲时把 WAL 写回主库、每小时整理一次
+    /// 维护缓存(单独一个线程; 只看缓存时也跑): 清理老数据、统计完的日子按天汇总、老缓存升级后补算盘前成交额、空闲时把 WAL 写回主库。
+    /// 每一步单独算: 一步出错不耽误后面的。清理排在最前面, 磁盘快满时靠它腾地方
     pub fn maintain_forever(self: Arc<Self>) {
         let mut last_hourly = 0i64;
         let mut last_ckpt = 0i64;
-        loop {
-            if self.stop.load(Ordering::Acquire) {
-                return;
+        while !self.stop.load(Ordering::Acquire) {
+            let now = Clock::now();
+            let hourly = now - last_hourly >= 3600;
+            if hourly {
+                last_hourly = now;
             }
-            let r = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
-                let st = self.open_store()?;
-                let same_tz = self.same_tz(&st)?;
-                let now = Clock::now();
-                let mut built = 0;
-                for (m, d) in st.rollups_missing(4).map_err(|e| e.to_string())? {
-                    if self.stop.load(Ordering::Acquire) {
-                        return Ok(false);
+            let mut ok = true;
+            let mut room = Room::Plenty;
+            ok &= self.upkeep("看磁盘", |st| {
+                room = self.check_disk(st);
+                Ok(())
+            });
+            if hourly && self.keep_days > 0 {
+                ok &= self.upkeep("清理老数据", |st| self.prune(st));
+            }
+            let mut more = false;
+            // 快写满时先不做要写东西的
+            if room < Room::Full {
+                ok &= self.upkeep("按天汇总", |st| {
+                    more |= self.build_rollups(st)?;
+                    Ok(())
+                });
+                ok &= self.upkeep("补算盘前成交额", |st| {
+                    // 老缓存升级: 分批补算, 一批一个短事务, 不长时间占着写锁
+                    let (did, left) = st.backfill_pre_volume(PRE_BATCH).map_err(|e| e.to_string())?;
+                    if did > 0 && left == 0 {
+                        crate::log_ts("缓存", "升级: 盘前成交额补算完了");
                     }
-                    st.build_rollup(&m, &d).map_err(|e| format!("汇总 {m} {d} 失败: {e}"))?;
-                    built += 1;
-                }
-                // 老缓存升级: 盘前成交额在这里分批补算(一批一个短事务, 不长时间占着写锁)
-                let (did, left) = st.backfill_pre_volume(PRE_BATCH).map_err(|e| format!("补算盘前成交额失败: {e}"))?;
-                if did > 0 && left == 0 {
-                    eprintln!("缓存升级: 盘前成交额补算完了");
-                }
-                built += (left > 0) as usize;
-                let idle = !lock(&self.status).busy;
-                if idle && now - last_ckpt >= 60 {
-                    last_ckpt = now;
-                    let _ = st.checkpoint();
-                } else if !idle && now - last_ckpt >= 120 {
-                    last_ckpt = now;
-                    let _ = st.checkpoint_passive();
-                }
-                if now - last_hourly >= 3600 {
-                    last_hourly = now;
-                    if self.keep_days > 0 && same_tz {
-                        let today = self.clock.today();
-                        if let Some(first) = Clock::first_day(&today, self.keep_days) {
-                            let n = st.prune_before(&first, &self.days()).map_err(|e| e.to_string())?;
-                            if n > 0 {
-                                eprintln!("[缓存] 删掉了 {first} 以前的 {n} 天(--keep-days {})", self.keep_days);
-                            }
-                        }
-                    }
-                    let _ = st.optimize();
-                }
-                Ok(built > 0)
-            }));
-            let more = match r {
-                Ok(Ok(more)) => more,
-                Ok(Err(e)) => {
-                    eprintln!("[缓存] {e}");
-                    false
-                }
-                Err(p) => {
-                    eprintln!("[缓存] 维护出了意外(已恢复): {}", panic_text(&*p));
-                    false
-                }
-            };
-            // 还有没汇总的接着来(中间歇一下, 别一直占着写锁)
-            if !self.pause(if more { 1 } else { 10 }) {
+                    more |= left > 0;
+                    Ok(())
+                });
+            }
+            let idle = !lock(&self.status).busy;
+            if now - last_ckpt >= if idle { 60 } else { 120 } {
+                last_ckpt = now;
+                // 有人在读时写不回来很平常, 下次再说
+                self.upkeep("写回 WAL", |st| {
+                    let _ = if idle { st.checkpoint() } else { st.checkpoint_passive() };
+                    Ok(())
+                });
+            }
+            if hourly && room < Room::Full {
+                ok &= self.upkeep("更新统计信息", |st| st.optimize().map_err(|e| e.to_string()));
+            }
+            // 还有没汇总的接着来(中间歇一下, 别一直占着写锁); 出错了的隔一分钟再试
+            if !self.pause(match (ok, more) {
+                (false, _) => 60,
+                (_, true) => 1,
+                _ => 10,
+            }) {
                 return;
             }
         }
+    }
+
+    /// 维护的一步: 出错、panic 都只记日志, 返回成没成
+    fn upkeep(&self, what: &str, f: impl FnOnce(&Store) -> Result<(), String>) -> bool {
+        let r = catch_unwind(AssertUnwindSafe(|| f(&*self.open_store()?)));
+        let err = match r {
+            Ok(Ok(())) => return true,
+            Ok(Err(e)) => e,
+            Err(p) => format!("出了意外(已恢复): {}", panic_text(&*p)),
+        };
+        crate::log_ts("缓存", &format!("{what}失败: {err}"));
+        false
+    }
+
+    /// 只留最近 keep_days 天(页面正在看的不删)
+    fn prune(&self, st: &Store) -> Result<(), String> {
+        if !self.same_tz(st)? {
+            return Ok(());
+        }
+        let Some(first) = Clock::first_day(&self.clock.today(), self.keep_days) else { return Ok(()) };
+        let n = st.prune_before(&first, &self.days(), &|| self.stop.load(Ordering::Acquire)).map_err(|e| e.to_string())?;
+        if n > 0 {
+            crate::log_ts("缓存", &format!("删掉了 {first} 以前的 {n} 天(只留 {} 天)", self.keep_days));
+            self.version.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// 统计完的日子按天汇总, 一次几天; 返回做了没有
+    fn build_rollups(&self, st: &Store) -> Result<bool, String> {
+        let list = st.rollups_missing(4).map_err(|e| e.to_string())?;
+        for (m, d) in &list {
+            if self.stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            st.build_rollup(m, d).map_err(|e| format!("{m} {d}: {e}"))?;
+        }
+        Ok(!list.is_empty())
     }
 
     /// 已经查过的钱包类型(地址 → eoa / deposit / proxy / safe / contract / none)
@@ -674,10 +760,22 @@ impl Engine {
         }
         let now = Clock::now();
         let today = self.clock.today();
-        let days = match only_days {
+        let room = self.check_disk(&store);
+        if room == Room::Full {
+            return match only_days {
+                Some(_) => Err(format!("没有同步, 磁盘快写满了: {}", lock(&self.disk).map(|d| d.describe()).unwrap_or_default())),
+                None => Ok(0),
+            };
+        }
+        let mut days = match only_days {
             Some(d) => d.to_vec(),
             None => self.days(),
         };
+        if room == Room::Tight && only_days.is_none() {
+            // 以前的日子先不补, 地方留给今天、昨天
+            let yesterday = Clock::first_day(&today, 2).unwrap_or_else(|| today.clone());
+            days.retain(|d| *d >= yesterday);
+        }
         let mut hist_lists = 0usize;
         let mut batches: Vec<Batch> = Vec::new();
         for day in &days {
@@ -1095,6 +1193,44 @@ mod tests {
         drop(Store::open(&db, &clock).unwrap());
         e.cycle(None).unwrap();
         assert!(!f.seen().is_empty() && e.notices().is_empty());
+        rm_db(&db);
+    }
+
+    /// 磁盘剩得不多: 只同步今天、昨天; 快写满了: 一个请求也不发、页面上提示, 命令行报错; 腾出地方自动接着同步
+    #[test]
+    fn low_disk_stops_history_then_everything() {
+        const GB: u64 = 1 << 30;
+        let f = Fake::start(|_| Reply::json(json!({"events": []})));
+        let db = std::env::temp_dir().join(format!("poly_sync_{}_disk.db", std::process::id()));
+        rm_db(&db);
+        let m = crate::markets::find("btc-updown-1h").unwrap();
+        let clock = Clock::new("Asia/Shanghai").unwrap();
+        let free = Arc::new(AtomicU64::new(3 * GB));
+        let mut e = Engine::new(Arc::new(Client::with_bases(&f.base, &f.base)), db.clone(), clock.clone(), vec![m], 2, 1);
+        let free2 = free.clone();
+        e.space = Box::new(move |_| Some((free2.load(Ordering::Relaxed), 5 * GB)));
+        let today = clock.today();
+        let old = Clock::first_day(&today, 6).unwrap();
+        let asked = |e: &Engine| {
+            let n = f.seen().len();
+            lock(&e.narrow_at).clear();
+            e.open_store().unwrap().conn.execute("DELETE FROM days", []).unwrap();
+            let r = e.cycle(None);
+            assert!(r.is_ok());
+            f.seen().len() - n
+        };
+        e.want(&old, &old);
+        assert_eq!((asked(&e), e.notices().len()), (3, 0));
+        free.store(GB * 9 / 10, Ordering::Relaxed);
+        assert_eq!((asked(&e), e.notices()[0].key.as_str()), (3, "disk-low"));
+        free.store(GB / 3, Ordering::Relaxed);
+        assert_eq!((asked(&e), e.notices()[0].key.as_str()), (2, "disk-tight"));
+        free.store(GB / 20, Ordering::Relaxed);
+        assert_eq!((asked(&e), e.notices()[0].level), (0, "bad"));
+        assert!(e.notices()[0].text.contains("POLY_KEEP_DAYS") && e.status().disk.unwrap().total == 5 * GB);
+        assert!(e.sync_until_done(&[today], false).unwrap_err().contains("磁盘快写满了"));
+        free.store(3 * GB, Ordering::Relaxed);
+        assert_eq!((asked(&e), e.notices().len()), (3, 0));
         rm_db(&db);
     }
 

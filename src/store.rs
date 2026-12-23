@@ -104,6 +104,15 @@ fn refused(msg: String) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(msg))
 }
 
+/// 是不是磁盘写满了
+#[cfg(test)]
+pub fn is_full(e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
+}
+
+/// 清理老数据时一个事务删几轮
+const PRUNE_BATCH: i64 = 16;
+
 /// 收盘后多久再补抓一次成交(接口偶尔晚几十秒才把最后几笔收进去)
 pub const REFETCH_AFTER: i64 = 600;
 
@@ -1072,32 +1081,61 @@ impl Store {
         })
     }
 
-    /// 删掉 before 之前的日子(keep 里的不删: 页面正在看); 返回删了几天
-    pub fn prune_before(&self, before: &str, keep: &[String]) -> Result<usize> {
-        let days: Vec<String> = {
+    /// 缓存文件里空着、可以接着用的地方(字节)
+    pub fn spare_bytes(&self) -> Result<u64> {
+        let one = |sql: &str| self.conn.query_row(sql, [], |r| r.get::<_, i64>(0));
+        Ok((one("PRAGMA freelist_count")? * one("PRAGMA page_size")?).max(0) as u64)
+    }
+
+    /// 删掉 before 之前的日子(keep 里的不删: 页面正在看); 返回删了几天。
+    /// 一次只删十几轮、一个短事务: 事务越小要的 WAL 越少, 磁盘快满了也删得动, 也不长时间占着写锁; `stop` 返回 true 就停在两个事务之间
+    pub fn prune_before(&self, before: &str, keep: &[String], stop: &dyn Fn() -> bool) -> Result<usize> {
+        let todo: Vec<(String, String)> = {
             let mut st = self.conn.prepare(
-                "SELECT DISTINCT day FROM rounds WHERE day < ?1
-                 UNION SELECT DISTINCT day FROM days WHERE day < ?1
-                 UNION SELECT DISTINCT day FROM rollups WHERE day < ?1",
+                "SELECT day, market FROM rounds WHERE day < ?1
+                 UNION SELECT day, market FROM days WHERE day < ?1
+                 UNION SELECT day, market FROM rollups WHERE day < ?1
+                 ORDER BY 1, 2",
             )?;
-            let it = st.query_map(params![before], |r| r.get(0))?;
+            let it = st.query_map(params![before], |r| Ok((r.get(0)?, r.get(1)?)))?;
             it.collect::<Result<_>>()?
         };
-        let mut n = 0;
-        for d in days.iter().filter(|d| !keep.contains(d)) {
-            // 一天一个事务, 别把写锁占太久
-            let tx = self.conn.unchecked_transaction()?;
-            tx.execute("DELETE FROM pos WHERE slug IN (SELECT slug FROM rounds WHERE day = ?1)", params![d])?;
-            tx.execute("DELETE FROM tapes WHERE slug IN (SELECT slug FROM rounds WHERE day = ?1)", params![d])?;
-            tx.execute("DELETE FROM pre_todo WHERE slug IN (SELECT slug FROM rounds WHERE day = ?1)", params![d])?;
-            tx.execute("DELETE FROM wday WHERE day = ?1", params![d])?;
-            tx.execute("DELETE FROM rollups WHERE day = ?1", params![d])?;
-            tx.execute("DELETE FROM days WHERE day = ?1", params![d])?;
-            tx.execute("DELETE FROM rounds WHERE day = ?1", params![d])?;
-            tx.commit()?;
-            n += 1;
+        let mut gone = BTreeSet::new();
+        for (day, market) in todo.iter().filter(|(d, _)| !keep.contains(d)) {
+            // 先去掉这一天的汇总和"统计完了"的标记: 删到一半停下来, 也不会拿剩下的几轮去汇总
+            self.immediate(|| {
+                for sql in ["DELETE FROM wday WHERE market = ?1 AND day = ?2", "DELETE FROM rollups WHERE market = ?1 AND day = ?2", "DELETE FROM days WHERE market = ?1 AND day = ?2"] {
+                    self.conn.prepare_cached(sql)?.execute(params![market, day])?;
+                }
+                Ok(())
+            })?;
+            loop {
+                if stop() {
+                    return Ok(gone.len());
+                }
+                let n = self.immediate(|| {
+                    let slugs: Vec<String> = {
+                        let mut st = self.conn.prepare_cached("SELECT slug FROM rounds WHERE market = ?1 AND day = ?2 LIMIT ?3")?;
+                        let it = st.query_map(params![market, day, PRUNE_BATCH], |r| r.get(0))?;
+                        it.collect::<Result<_>>()?
+                    };
+                    for sql in ["DELETE FROM pos WHERE slug = ?1", "DELETE FROM tapes WHERE slug = ?1", "DELETE FROM pre_todo WHERE slug = ?1", "DELETE FROM rounds WHERE slug = ?1"] {
+                        let mut st = self.conn.prepare_cached(sql)?;
+                        for s in &slugs {
+                            st.execute(params![s])?;
+                        }
+                    }
+                    Ok(slugs.len())
+                })?;
+                if n == 0 {
+                    break;
+                }
+                // 让一让: 别的连接在排队等写锁
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            gone.insert(day);
         }
-        Ok(n)
+        Ok(gone.len())
     }
 
     /// 一个市场在 [d1, d2] 里每个地址的合计(按盈亏从高到低)
@@ -1637,9 +1675,70 @@ mod tests {
         s.mark_listed("btc-updown-5m", "2026-01-01", 100, true).unwrap();
         s.mark_listed("btc-updown-5m", "2026-01-05", 200, true).unwrap();
         let keep = vec!["2026-01-05".to_string()];
-        let n = s.prune_before("2026-01-03", &keep).unwrap();
+        let n = s.prune_before("2026-01-03", &keep, &|| false).unwrap();
         assert_eq!(n, 1);
         assert_eq!(s.listed_days_by_market("2026-01-01", "2026-01-06").unwrap().get("btc-updown-5m").copied(), Some(1));
+    }
+
+    /// 清理老数据: 超过一批的一天也删干净(每张表都不留), 正在看的日子和新的日子不动; 中途停下来, 剩下的不会被当成统计完的一天
+    #[test]
+    fn prune_removes_old_days_in_small_batches() {
+        let c = clock();
+        let s = Store::memory(&c).unwrap();
+        let m = "btc-updown-5m";
+        let fill_day = |ts: i64, n: i64| {
+            let rounds: Vec<Round> = (0..n).map(|i| round(ts + i * 300, Some((1.0, 0.0)))).collect();
+            s.upsert_rounds(m, &rounds, &c).unwrap();
+            for r in &rounds {
+                s.save_round(&r.slug, (1.0, 0.0), &[pos(&r.slug, "0xa", 10.0, 6.0)], 1, &HashMap::new(), &[1]).unwrap();
+            }
+            let day = c.day_of(ts);
+            s.mark_listed(m, &day, ts, true).unwrap();
+            s.build_rollup(m, &day).unwrap();
+            day
+        };
+        let day0 = 1_796_572_800; // 2026-12-07 00:00 北京
+        let (d1, d2, d3) = (fill_day(day0, 40), fill_day(day0 + 86_400, 20), fill_day(day0 + 2 * 86_400, 3));
+        assert_eq!((d1.as_str(), d3.as_str()), ("2026-12-07", "2026-12-09"));
+        // 删了一批就停
+        let calls = std::cell::Cell::new(0);
+        let stop = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        assert_eq!(s.prune_before(&d3, std::slice::from_ref(&d2), &stop).unwrap(), 0);
+        assert_eq!(s.rounds_of(m, &d1).unwrap().len(), 40 - PRUNE_BATCH as usize);
+        assert!(!s.day_status(m, &d1, 0).unwrap().complete && s.rollups_missing(9).unwrap().is_empty());
+        // 接着删完; 正在看的 d2 留着
+        assert_eq!(s.prune_before(&d3, std::slice::from_ref(&d2), &|| false).unwrap(), 1);
+        let count = |t: &str| s.conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(["rounds", "pos", "tapes", "days", "rollups", "wday"].map(count), [23, 23, 23, 2, 2, 2]);
+        assert_eq!(s.board(m, &d1, &d1).unwrap().len(), 0);
+        assert_eq!(s.board(m, &d2, &d3).unwrap()[0].rounds, 23);
+        assert!(s.spare_bytes().unwrap() > 0);
+    }
+
+    /// 写满了: 这一批整个不算, 原来的数据不坏; 腾出地方以后接着能写, 不用重启
+    #[test]
+    fn full_disk_fails_cleanly_and_recovers() {
+        let c = clock();
+        let s = Store::memory(&c).unwrap();
+        let rounds = two_rounds(&s, &c);
+        let before = s.board("btc-updown-5m", "2026-12-07", "2026-12-07").unwrap();
+        let pages: i64 = s.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        s.conn.query_row(&format!("PRAGMA max_page_count = {}", pages + 2), [], |r| r.get::<_, i64>(0)).unwrap();
+        let next = round(rounds[0].start_ts + 300, Some((1.0, 0.0)));
+        s.upsert_rounds("btc-updown-5m", std::slice::from_ref(&next), &c).unwrap();
+        let big: Vec<Pos> = (0..3000).map(|i| pos(&next.slug, &format!("0x{i:040x}"), 1.0, 0.5)).collect();
+        let save = || s.save_round(&next.slug, (1.0, 0.0), &big, 3000, &HashMap::new(), &[7; 5000]);
+        let err = save().unwrap_err();
+        assert!(is_full(&err), "{err}");
+        assert!(s.conn.is_autocommit());
+        assert_eq!(format!("{before:?}"), format!("{:?}", s.board("btc-updown-5m", "2026-12-07", "2026-12-07").unwrap()));
+        s.conn.query_row("PRAGMA max_page_count = 1000000", [], |r| r.get::<_, i64>(0)).unwrap();
+        save().unwrap();
+        assert_eq!(s.round_positions(&next.slug).unwrap().len(), 3000);
+        assert_eq!(s.conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
     }
 
     #[test]

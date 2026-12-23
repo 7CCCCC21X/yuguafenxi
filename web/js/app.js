@@ -381,7 +381,7 @@
   function drawNotices(list) {
     if (!nodes.notices) return;
     var seen = PB.store.get('noticeSeen', {}) || {}, now = Date.now();
-    var show = (list || []).filter(function (n) { return n.level === 'bad' || !(now - (seen[n.text] || 0) < 86400000); });
+    var show = (list || []).filter(function (n) { return n.level === 'bad' || !(now - (seen[n.key] || 0) < 86400000); });
     var key = JSON.stringify(show);
     if (key === noticeKey) return;
     noticeKey = key;
@@ -391,7 +391,7 @@
         n.level === 'bad' ? null : h('button.small', { type: 'button', onclick: function () {
           var keep = {};
           Object.keys(seen).forEach(function (t) { if (now - seen[t] < 86400000) keep[t] = seen[t]; });
-          keep[n.text] = Date.now();
+          keep[n.key] = Date.now();
           PB.store.set('noticeSeen', keep);
           drawNotices(list);
         } }, '知道了')));
