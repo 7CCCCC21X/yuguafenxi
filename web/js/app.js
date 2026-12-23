@@ -161,18 +161,24 @@
       }
     });
   };
+  // 页面参数都存成文字, 和从地址栏读回来的一样: 页面拿它和文字比, 存成数字的重画一次就认不出来了
+  function asText(params) {
+    var out = {};
+    Object.keys(params || {}).forEach(function (k) { out[k] = params[k] == null ? '' : String(params[k]); });
+    return out;
+  }
   PB.go = function (view, arg, params) {
     scrollMemo[hashFor(route.view, route.arg, route.params)] = window.scrollY;
     pendingScroll = null;
     if (route.view !== view && PB.views[route.view] && PB.views[route.view].keepsParams) lastParams[route.view] = route.params;
-    route = { view: view, arg: arg || '', params: params || (PB.views[view] && PB.views[view].keepsParams ? (lastParams[view] || {}) : {}) };
+    route = { view: view, arg: arg || '', params: asText(params || (PB.views[view] && PB.views[view].keepsParams ? lastParams[view] : null)) };
     writeHash(false);
     render();
     window.scrollTo(0, 0);
   };
   // 页面自己的参数(筛选之类): 只改地址栏, 不重画; redraw=true 时重画(keepCache 时优先复用缓存、保持滚动)
   PB.setParams = function (patch, redraw, keepCache) {
-    Object.keys(patch).forEach(function (k) { route.params[k] = patch[k]; });
+    Object.assign(route.params, asText(patch));
     writeHash(true);
     if (redraw) render(!keepCache, keepCache === 'top' ? 0 : (keepCache ? window.scrollY : null));
   };
@@ -190,11 +196,24 @@
   PB.setMarketQuiet = function (m) {
     market = m;
     PB.store.set('market', market);
+    quietly();
+  };
+  // 这一轮不在所选日期里(别人发的链接、用 ←/→ 走到了前一天): 日期跟过去, 再去轮次复盘、排行榜看的就是它那天的; 在里面的不动
+  PB.setDayQuiet = function (day) {
+    var end = endDay();
+    if (day <= end && day >= PB.dates.add(end, -(span.days - 1))) return;
+    var to = day < PB.meta.today ? day : null;
+    if (to === span.end) return;
+    span.end = to;
+    quietly();
+  };
+  function quietly() {
     writeHash(true);
     PB.ctxKey = ctxKeyOf(ctx());
     drawHeader();
-  };
-  PB.refresh = function () { render(true); };
+  }
+  // auto: 页面自己要刷新的(不是你点的), 数据回来时你正忙着就先不换
+  PB.refresh = function (auto) { render(true, null, auto === true); };
 
   // 观察、备注改过了: 重新读名单。页面数据里带着观察、备注的(地址页、单轮、观察列表)作废;
   // 排行榜这些大页面的数据里没有, 画的时候现查名单, 留着不用重新下载
@@ -209,10 +228,13 @@
     }).catch(function () { /* 不影响看数据 */ });
   };
 
+  // 手机上导航条比屏幕宽: 把当前页那一项滚进来。只动导航条自己(scrollIntoView 会连整页一起滚回顶上)
   function scrollActiveNav() {
-    if (!nodes.top) return;
-    var el = nodes.top.querySelector('.nav a.on');
-    if (el && el.scrollIntoView) el.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    var bar = nodes.top && nodes.top.querySelector('nav.nav'), on = bar && bar.querySelector('a.on');
+    if (!on) return;
+    var b = bar.getBoundingClientRect(), a = on.getBoundingClientRect();
+    if (a.left < b.left) bar.scrollLeft -= b.left - a.left;
+    else if (a.right > b.right) bar.scrollLeft += a.right - b.right;
   }
 
   function applySyncNode() {
@@ -245,22 +267,25 @@
         market = sel.value;
         PB.store.set('market', market);
         // 单轮页换市场: 去那一天的轮次; 单轮的对手方换市场: 那一轮不是新市场的, 改看所选日期的
+        // 选中的那一段连涨 / 连跌也是原来那个市场的
         if (route.view === 'round') route = { view: 'rounds', arg: '', params: {} };
-        else if (oneRound()) route = { view: route.view, arg: route.arg, params: Object.assign({}, route.params, { r: '' }) };
+        else route = { view: route.view, arg: route.arg, params: Object.assign({}, route.params, { r: '', run: '' }) };
         writeHash(false); drawHeader(); render();
       }
     }, Object.keys(groups).map(function (g) {
       return h('optgroup', { label: g }, groups[g].map(function (m) { return h('option', { value: m.key }, m.label); }));
     }));
-    // 日期框: 在日历里点的马上换; 用键盘打的等按回车、或者离开日期框才换(每打一位浏览器都报一次"改了", 年份还没打完)
+    // 日期框: 在日历里点的马上换; 用键盘打的等按回车、或者离开日期框才换(每打一位浏览器都报一次"改了", 年份还没打完)。
+    // 打了几位又去日历里点的也算点的: 打字报的"改了"紧跟着按键
+    var keyAt = 0;
     var date = nodes.date = h('input.date', {
       type: 'date', min: PB.dates.first, 'aria-label': '日期',
       onkeydown: function (e) {
         if (e.key === 'Enter') { e.preventDefault(); pickDate(); }
         else if (e.key === 'Escape') { nodes.dateTyping = false; date.value = endDay(); }
-        else if (!e.altKey && /^(\d|Backspace|Delete|ArrowUp|ArrowDown)$/.test(e.key)) nodes.dateTyping = true;
+        else if (!e.altKey && /^(\d|Backspace|Delete|ArrowUp|ArrowDown)$/.test(e.key)) { nodes.dateTyping = true; keyAt = Date.now(); }
       },
-      onchange: function () { if (!nodes.dateTyping) pickDate(); },
+      onchange: function () { if (!nodes.dateTyping || Date.now() - keyAt > 300) pickDate(); },
       onblur: function () { if (nodes.dateTyping) pickDate(); }
     });
     function pickDate() {
@@ -362,9 +387,11 @@
     }
     return bits.join(' · ') + ' · Poly 盈亏看板';
   }
-  // quiet: 后台刷新(不清空页面、保持滚动位置); scrollTo: 画完滚到哪(返回时用)
-  function render(quiet, scrollTo) {
+  // quiet: 后台刷新(不清空页面、保持滚动位置); scrollTo: 画完滚到哪(返回时用); auto: 页面自己刷新的, 不是你点的
+  function render(quiet, scrollTo, auto) {
     var my = ++token;
+    var rolled = dayPending;
+    if (current) current.held = false;
     dayPending = false;   // 画的就是当前的"今天"
     var v = PB.views[route.view];
     var c = ctx();
@@ -398,6 +425,13 @@
     Promise.resolve(hit ? hit.data : v.load(c)).then(function (data) {
       if (my !== token) return;
       loading = false;
+      // 自动刷新的数据到了, 可这会儿你刚开始打字、选文字: 先不换, 亮"有新数据", 忙完了再换(见 poll)
+      if (auto && userBusy()) {
+        if (current) current.held = true;
+        dayPending = dayPending || rolled;
+        staleChip(true);
+        return;
+      }
       var at = hit ? hit.at : (data && data.at) || Date.now();
       if (!hit && data && !data.error) {
         dataCache[key] = { data: data, at: at, view: c.view };
@@ -506,6 +540,7 @@
 
   // ---------- 后台状态 / 自动刷新 ----------
   // 用户正在操作(文本输入、刚点过、选中了文字、开了弹窗)时不重画, 先亮"有新数据"按钮; 下拉/勾选框失焦后不永久锁死自动刷新
+  PB.busy = userBusy;
   function userBusy() {
     if (document.querySelector('.modal-bg')) return true;
     var ae = document.activeElement;
@@ -544,7 +579,7 @@
   function rollDay() {
     if (!dayPending || loading) return;
     if (userBusy()) { staleChip(true); return; }
-    render(true);
+    render(true, null, true);
   }
   function poll() {
     // 上一次还没回来、标签页在后台: 不问(切回来时会马上问一次)
@@ -566,11 +601,13 @@
       // 刚才没打开的页: 连上了, 自动再打开
       if (failed && failed.key === k && !loading && Date.now() - failed.at > 5000) { render(); return; }
       if (loading || !current || current.key !== k) return;
-      // 上次没刷新成功的: 数据变没变都再取一次, 成功了提示才收起来
-      var again = current.retry && Date.now() - current.at > 10000;
-      // 正在进行、等结算的单轮页: 从进度里看不出它变没变, 隔一会儿取一次(正在操作就先不取)
+      // 上次没刷新成功的、取来了没换上的: 数据变没变都再取一次, 成功了提示才收起来
+      var again = current.held || (current.retry && Date.now() - current.at > 10000);
+      // 正在进行、等结算的单轮页: 从进度里看不出它变没变, 隔一会儿取一次(正在操作就先不取; 一直停在搜索框里的, 过一阵说一声)
       if (current.every && !again) {
-        if (Date.now() - PB.dataAt > Math.max(current.every * 1000, current.took * 4) && !userBusy()) render(true);
+        var late = Date.now() - PB.dataAt - Math.max(current.every * 1000, current.took * 4);
+        if (late > 0 && !userBusy()) render(true, null, true);
+        else if (late > 25000) staleChip(true);
         return;
       }
       var now = current.stamp && AUTO.indexOf(route.view) >= 0 ? stampNow(s) : null;
@@ -580,7 +617,7 @@
       }
       if (userBusy()) { staleChip(true); return; }
       // 别在用户刚打开时刷; 大页面不要刷太勤
-      if (again || Date.now() - current.at > Math.max(12000, current.took * 4)) render(true);
+      if (again || Date.now() - current.at > Math.max(12000, current.took * 4)) render(true, null, true);
     }, function (e) {
       polling = 0;
       // 连不上、服务器自己出错、问得不对(比如市场的名字改了)是三回事

@@ -373,6 +373,7 @@
       if (PB.rememberWallet) PB.rememberWallet(d.wallet, d.name);
       var round = d.round;
       if (round && round.market !== ctx.market && PB.hasMarket(round.market)) PB.setMarketQuiet(round.market);
+      if (round) PB.setDayQuiet(PB.dayOf(round.start_ts));
       var label = ui.displayName(d.wallet, d.name) || fmt.addr(d.wallet);
       var tab = ctx.params.v === 'lv' ? 'lv' : 'cp';
       var s = d.summary;

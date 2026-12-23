@@ -128,6 +128,12 @@ pub fn data_rev(stamp: &str) -> &str {
     stamp.rsplit_once('.').map_or(stamp, |(rev, _)| rev)
 }
 
+/// 一轮的盈亏: 4 位小数; 小到会写成 0 的照原样给(页面按正负数赢了几轮、筛赢的轮次, 要和这里数的一样)
+fn pnl4(x: f64) -> f64 {
+    let r = r4(x);
+    if r == 0.0 && x.is_finite() { x + 0.0 } else { r }
+}
+
 fn round_json(r: &RoundRow, p: &Pos, pnl: f64) -> Value {
     json!({
         "slug": r.slug,
@@ -149,7 +155,7 @@ fn round_json(r: &RoundRow, p: &Pos, pnl: f64) -> Value {
         "fills": p.fills,
         "first_ts": p.first_ts,
         "last_ts": p.last_ts,
-        "pnl": r4(pnl),
+        "pnl": pnl4(pnl),
         "flaw": r.flaw,
     })
 }
@@ -332,7 +338,7 @@ pub fn round_detail(store: &Store, r: &RoundRow, fills: &[Fill]) -> Result<Value
                 "down_buy": [r4(p.buy_sh[1]), r4(p.buy_usd[1])], "down_sell": [r4(p.sell_sh[1]), r4(p.sell_usd[1])],
                 "up_net": r4(p.net(0)), "down_net": r4(p.net(1)), "cash": r4(p.cash()),
                 "fee": r4(p.fee), "maker": r4(p.maker_usd), "taker": r4(p.taker_usd), "pre_volume": r4(p.pre_volume()), "fills": p.fills,
-                "first_ts": p.first_ts, "last_ts": p.last_ts, "pnl": pnl.map(r4),
+                "first_ts": p.first_ts, "last_ts": p.last_ts, "pnl": pnl.map(pnl4),
             })
         })
         .collect();
@@ -383,6 +389,13 @@ mod tests {
         assert_eq!([cents(1013.885), cents(28.755), cents(-0.005), cents(0.124_96)], [1013.89, 28.76, -0.01, 0.13]);
         assert_eq!(winner_label(Some((0.0, 1.0))), json!("Down"));
         assert_eq!(winner_label(None), Value::Null);
+    }
+
+    /// 赚了、亏了一丁点的: 写成 0 就看不出正负了
+    #[test]
+    fn tiny_pnl_keeps_its_sign() {
+        assert_eq!([0.000_03, -0.000_03, 1.234_56, 0.0, f64::NAN].map(pnl4), [0.000_03, -0.000_03, 1.2346, 0.0, 0.0]);
+        assert!(pnl4(-0.0).is_sign_positive());
     }
 
     #[test]

@@ -327,16 +327,29 @@
     close = mountModal(box, cancelBtn);
   };
 
-  // 问一声再取消观察(观察备注会一起删掉)。done: 取消掉以后接着做什么
+  // 问一声再取消观察(观察备注会一起删掉)。done: 取消掉以后接着做什么。
+  // note 是给你看的备注: 服务端现在的和它不一样(别的设备上刚写的)就先不删, 换成新的再问
   ui.askUnwatch = function (wallet, name, note, done) {
+    var noteBox = h('span');
+    function show(text) {
+      note = text || '';
+      noteBox.innerHTML = '';
+      if (note) noteBox.appendChild(h('span', h('br'), '它的观察备注会一起删掉, 找不回来: ', h('b', note)));
+    }
+    show(note);
     ui.confirmModal({
       title: '取消观察',
-      message: h('span', '确定不再观察 ', h('b', ui.displayName(wallet, name) || fmt.addr(wallet)), ' 吗? 所有市场都不再标 ★。',
-        note ? [h('br'), '它的观察备注会一起删掉, 找不回来: ', h('b', note)] : null),
+      message: h('span', '确定不再观察 ', h('b', ui.displayName(wallet, name) || fmt.addr(wallet)), ' 吗? 所有市场都不再标 ★。', noteBox),
       confirmText: '确认取消',
       cancelText: '再想想',
       danger: true,
-      onConfirm: function () { return PB.api('/api/watch', { method: 'POST', body: { wallet: wallet, remove: true } }).then(done); }
+      onConfirm: function () {
+        return PB.api('/api/watch', { method: 'POST', body: { wallet: wallet, remove: true, ask: true, seen: note } }).then(function (r) {
+          if (!r.note) return done();
+          show(r.note);
+          throw new Error('它的观察备注刚在别处改过, 看过再点确认');
+        });
+      }
     });
   };
   // 点 ★ 取消观察: 没写备注的直接取消; 写了的服务端先不删, 问过再删
@@ -454,7 +467,7 @@
   };
 
   // 成交没对上的轮次(后台核对见 src/audit.rs)
-  var FLAW_TIP = '拉到的成交要核对过才算数: 每笔撮合两边都在、份数相等, 所有人的盈亏加起来是 0, 总份数不比 Polymarket 记的少。没对上的后台会隔一阵再查(收盘后最多查 3 天)';
+  var FLAW_TIP = '拉到的成交要核对过才算数: 每笔撮合两边都在、份数相等, 所有人的盈亏加起来是 0, 总份数不比 Polymarket 记的少。没对上的后台会隔一阵再查(最多查 3 天)';
   function flawTag(flaw) {
     return flaw ? h('span.tag.wait', { title: '成交没对上: ' + flaw + '。\n' + FLAW_TIP }, '没对上') : null;
   }
@@ -464,6 +477,10 @@
     var k = (PB.ctxKey || '') + '|' + id;
     return PB.tableMem[k] || (PB.tableMem[k] = {});
   };
+
+  // 最近一次按下鼠标的位置: 分得清是点了一下、还是拖着选字
+  var pressed = { x: 0, y: 0 };
+  document.addEventListener('mousedown', function (e) { pressed = { x: e.clientX, y: e.clientY }; }, true);
 
   // 能排序的表: cols = [{label, key, num, get(row) 排序用, cell(row, i), cls}], opts = {id, limit, rowClick, sortKey, desc, urlSort, onSort}
   // id: 这一页里固定的表名(记排序用, 每个调用的地方都给); urlSort: sortKey 来自地址栏, 以地址栏为准, 不用记住的排序
@@ -535,17 +552,26 @@
         if (c.key === state.key && !/\brank\b/.test(s)) s = s.replace(hides, '').trim();
         return s ? '.' + s : '';
       });
+      // 能排序的: 点整格都行; 键盘、读屏用里面的按钮(按钮的角色不能直接放在格子上, 那样读屏就不当它是列标题、也不念排序了)
       var head = h('tr', cols.map(function (c, j) {
-        var on = state.key === c.key;
-        var doSort = c.get ? function () { setSort(c.key, on ? !state.desc : c.num !== false); } : null;
+        var on = state.key === c.key, name = [c.label, on ? (state.desc ? ' ↓' : ' ↑') : ''];
+        function doSort() { setSort(c.key, on ? !state.desc : c.num !== false); }
         return h('th' + (c.num ? '.num' : '') + (c.get ? '.sortable' : '') + cls[j], {
-          tabindex: c.get ? '0' : null,
-          role: c.get ? 'button' : null,
-          'aria-sort': c.get ? (on ? (state.desc ? 'descending' : 'ascending') : 'none') : null,
-          onclick: doSort,
-          onkeydown: doSort ? function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); doSort(); } } : null,
+          'aria-sort': c.get && on ? (state.desc ? 'descending' : 'ascending') : null,
+          onclick: c.get ? doSort : null,
           title: c.tip || null
-        }, c.label, on ? (state.desc ? ' ↓' : ' ↑') : '');
+        }, c.get ? h('span', {
+          role: 'button',
+          tabindex: '0',
+          onkeydown: function (e) {
+            if (e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
+            doSort();
+            // 表重画了: 光标还停在这一列, 接着按能反过来
+            var again = wrap.querySelectorAll('thead th')[j].querySelector('[role="button"]');
+            if (again) again.focus();
+          }
+        }, name) : name);
       }));
       var body = h('tbody', list.slice(0, state.limit).map(function (r, i) {
         var tr = h('tr' + (opts.rowClick ? '.click' : '') + (opts.rowClass ? opts.rowClass(r) : ''),
@@ -554,7 +580,14 @@
             return h('td' + (c.num ? '.num' : '') + cls[j], c.cell(r, i));
           }));
         if (opts.rowClick) {
-          tr.addEventListener('click', function (e) { if (e.target.closest('a,button,input,.editable')) return; opts.rowClick(r); });
+          tr.addEventListener('click', function (e) {
+            if (e.target.closest('a,button,input,.editable')) return;
+            // 拖着选这一行里的字(想复制一个数), 松开时浏览器也报一次点击: 不打开。在选中的字上点一下(没拖)的还是打开
+            var sel = window.getSelection && window.getSelection();
+            var dragged = Math.abs(e.clientX - pressed.x) + Math.abs(e.clientY - pressed.y) > 4;
+            if (dragged && sel && !sel.isCollapsed && tr.contains(sel.anchorNode)) return;
+            opts.rowClick(r);
+          });
           tr.addEventListener('keydown', function (e) {
             if (e.target !== tr) return;
             if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); opts.rowClick(r); }
@@ -682,6 +715,7 @@
                 btn.classList.toggle('on', !was);
                 btn.textContent = !was ? '★' : '☆';
                 btn.title = !was ? '点击取消观察' : '点击加入观察列表';
+                btn.setAttribute('aria-label', !was ? '取消观察' : '加入观察');
                 PB.toast(was ? '已取消观察' : '已加入观察列表');
                 return PB.reloadLists().then(function () {
                   if (!el.isConnected) return;
@@ -1169,7 +1203,7 @@
   }
 
   // ---------- 地址 ----------
-  var lvMemo = null;   // 地址页"按成交价位"最近一次的结果: {key, at, data}
+  var lvMemo = null;   // 地址页"买入时间 / 成交价位"最近一次的结果: {key, page, at, data}
   views.address = {
     title: '地址',
     load: function (ctx) {
@@ -1345,9 +1379,9 @@
         var dd = peak - cum;
         if (dd > maxDD) maxDD = dd;
         buyUsdTotal += (r.up_buy[1] || 0) + (r.down_buy[1] || 0);
-        if (r.pnl > 0.005) {
+        if (r.pnl > 0) {
           winSum += r.pnl; winN++; curW++; curL = 0; if (curW > maxW) maxW = curW;
-        } else if (r.pnl < -0.005) {
+        } else if (r.pnl < 0) {
           lossSum += -r.pnl; lossN++; curL++; curW = 0; if (curL > maxL) maxL = curL;
         }
         return {
@@ -1526,8 +1560,8 @@
             h('button.cp-more', { type: 'button', onclick: function () { pickBucket(null); drawTiming(); } }, '✕')));
         }
         var list = d.rounds.filter(function (r) {
-          if (rf === 'win' && !(r.pnl > 0.005)) return false;
-          if (rf === 'loss' && !(r.pnl < -0.005)) return false;
+          if (rf === 'win' && !(r.pnl > 0)) return false;
+          if (rf === 'loss' && !(r.pnl < 0)) return false;
           if (rf === 'up' && r.winner !== 'Up') return false;
           if (rf === 'down' && r.winner !== 'Down') return false;
           var hasU = r.up_buy[0] > 0, hasD = r.down_buy[0] > 0;
@@ -1596,12 +1630,15 @@
         if (PB.restoreScroll) PB.restoreScroll();
       }
       // 后台刷新时同一个地址、同一段日期且 progress.stamp 没变才复用缓存, 避免比主统计慢一轮
-      var lvKey = JSON.stringify([d.wallet, ctx.market, ctx.end, ctx.days, d.progress ? d.progress.stamp : '']);
+      var lvPage = JSON.stringify([d.wallet, ctx.market, ctx.end, ctx.days]);
+      var lvKey = lvPage + (d.progress ? d.progress.stamp : '');
       if (lvMemo && lvMemo.key === lvKey && Date.now() - lvMemo.at < 60000) {
         applyVersus(lvMemo.data);
       } else {
+        // 又统计了几轮: 新的回来之前先摆着上次的, 不然两张卡片一收一放, 下面的内容跟着跳
+        if (lvMemo && lvMemo.page === lvPage) applyVersus(lvMemo.data);
         PB.api('/api/versus?' + PB.qs({ wallet: d.wallet, market: ctx.market, end: ctx.end, days: ctx.days, lite: 1 }), { signal: ctx.subSignal || ctx.signal }).then(function (lv) {
-          lvMemo = { key: lvKey, at: Date.now(), data: lv };
+          lvMemo = { key: lvKey, page: lvPage, at: Date.now(), data: lv };
           if (!el.isConnected) return;   // 已经换页了
           applyVersus(lv);
         }).catch(function (e) {
@@ -1767,7 +1804,8 @@
       var resFilter = ctx.params.rf || '';
       var hourFilter = ctx.params.h && hrByKey[ctx.params.h] ? ctx.params.h : '';
       var searchQ = ctx.params.q || '';
-      var mapView = ctx.params.mv === 'chart' ? 'chart' : 'map';
+      // 一天只有一轮的画不出走势, 也没有切换按钮
+      var mapView = ctx.params.mv === 'chart' && rounds.length > 1 ? 'chart' : 'map';
       var rawSt = ctx.params.st;
       var stMode = (rawSt === '0' || rawSt === 'max' || rawSt === '4' || rawSt === '5' || rawSt === '6') ? rawSt : '4';
       // 选中的那一段连涨 / 连跌: 地址栏里记它第一轮的开盘时间(段会变长, 编号会变, 开头不变)
@@ -2625,7 +2663,7 @@
       drawTable();
       el.appendChild(ui.card('轮次明细', [tableToolbar, tableBox], h('div.headbtns', filterStat, csvBtn)));
 
-      // 看当天时, 临近下一轮开盘/收盘边界自动刷新一次状态标签(进行中 / 等结算); 用户正在输入或开着弹窗时延后重试
+      // 看当天时, 临近下一轮开盘/收盘边界自动刷新一次状态标签(进行中 / 等结算); 正忙着(打字、刚点过、开着弹窗)就过几秒再看
       if (day === PB.meta.today) {
         var nextEdge = Infinity;
         rounds.forEach(function (r) {
@@ -2638,10 +2676,8 @@
           function scheduleEdge(ms) {
             edgeTimer = setTimeout(function () {
               if (!el.isConnected) return;
-              var ae = document.activeElement;
-              var typing = ae && el.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA');
-              if (typing || document.querySelector('.modal-bg')) { scheduleEdge(5000); return; }
-              PB.refresh();
+              if (PB.busy()) { scheduleEdge(5000); return; }
+              PB.refresh(true);
             }, ms);
           }
           scheduleEdge(waitMs);
@@ -2693,6 +2729,7 @@
       if (d.remarks) Object.assign(PB.remarks, d.remarks);
       var mk = r.market;
       if (mk !== ctx.market && PB.hasMarket(mk)) PB.setMarketQuiet(mk);
+      PB.setDayQuiet(PB.dayOf(r.start_ts));
       var trades = d.trades;   // [ts, wallet, buy, outcome, size, price, counterparties]
       var now = Date.now() / 1000;
       // 挨着的轮次由服务器给(股票、股指只在交易时段开, 日涨跌跳过周末、节假日, 不能简单地加减一轮); 缓存里没有就是 null
@@ -2921,8 +2958,8 @@
       function drawParts() {
         var q = partSearch.value.trim().toLowerCase();
         var filtered = parts.filter(function (p) {
-          if (pf === 'win' && !(p.pnl != null && p.pnl > 0.005)) return false;
-          if (pf === 'loss' && !(p.pnl != null && p.pnl < -0.005)) return false;
+          if (pf === 'win' && !(p.pnl > 0)) return false;
+          if (pf === 'loss' && !(p.pnl < 0)) return false;
           if (!q) return true;
           var nm = ((PB.remarks[p.wallet] || '') + ' ' + (p.name || '')).toLowerCase();
           return p.wallet.indexOf(q) >= 0 || nm.indexOf(q) >= 0;
@@ -3133,6 +3170,7 @@
     var m = params && params.m;
     return m === 'all' || m === 'cur' ? m : (PB.store.get('watchScope', 'all') === 'cur' ? 'cur' : 'all');
   };
+  var watchDraft = { addr: '', note: '' };   // 上面那一行填了一半的: 后台刷新重画时不丢
   views.watch = {
     title: '观察列表',
     load: function (ctx) {
@@ -3202,18 +3240,22 @@
           + (gapsNote ? gapsNote + ', 合计还会变' + (PB.meta.offline ? '' : ', 页面会自己更新') : '只算已统计好的轮次; 各市场统计到几点见各自的排行榜') + (PB.meta.offline ? ' · 离线模式' : ''))));
       }
       var unfinished = all ? !!(d.gaps && d.gaps.markets) : ui.unfinished(d.progress);
-      var addr = h('input.watch-addr', { type: 'text', placeholder: '地址 0x… 或粘贴 Polymarket 主页链接' });
-      var note = h('input', { type: 'text', placeholder: '观察备注(可不填)', maxlength: 200 });
+      var addr = h('input.watch-addr', { type: 'text', placeholder: '地址 0x… 或粘贴 Polymarket 主页链接', value: watchDraft.addr, oninput: function () { watchDraft.addr = addr.value; } });
+      var note = h('input', { type: 'text', placeholder: '观察备注(可不填)', maxlength: 200, value: watchDraft.note, oninput: function () { watchDraft.note = note.value; } });
       el.appendChild(h('form.toolbar', { onsubmit: function (e) {
         e.preventDefault();
         var w = ui.extractAddress(addr.value);
-        if (w !== addr.value.trim()) addr.value = w;
+        if (w !== addr.value.trim()) watchDraft.addr = addr.value = w;
         var bad = ui.addrProblem(w);
         if (bad) { PB.toast(bad, true); return; }
         // 备注没填就不带: 已经在列表里的, 原来的备注不会被清掉
         var n = note.value.trim();
         PB.api('/api/watch', { method: 'POST', body: n ? { wallet: w, note: n } : { wallet: w } })
-          .then(function (res) { PB.toast(res.added ? '已加入观察列表' : n ? '已经在观察列表里, 备注改好了' : '已经在观察列表里了'); return PB.reloadLists(); }).then(PB.refresh)
+          .then(function (res) {
+            watchDraft = { addr: '', note: '' };
+            PB.toast(res.added ? '已加入观察列表' : n ? '已经在观察列表里, 备注改好了' : '已经在观察列表里了');
+            return PB.reloadLists();
+          }).then(PB.refresh)
           .catch(function (err) { PB.toast(err.message, true); });
       } }, addr, note, h('button.primary', { type: 'submit' }, '加入观察'), batchBtn, h('span.grow'), exportBtn, importBtn, fileInput));
       // 看全部市场时, 链接去它盈亏最大的那个市场(不然打开的可能是它没玩过的市场)
@@ -3317,7 +3359,7 @@
         h('p', '成交来自 Polymarket Data API(买卖两边都有, 挂单的、吃单的都算); 拆分(split)、合并(merge)不在成交里, 但它们结算时正好值 1 USDC, 不影响盈亏; 赎回就是把份数换成钱, 已经按结算价算进去了。'),
         h('p', '手续费: Polymarket 只收吃单的, 份数 × 费率 × p × (1 − p); 费率按每一轮写的(BTC 5 / 15 分钟和商品、股指、个股、外汇的日涨跌 0.05, 其余 0.01)。成交接口不直接给手续费, 这里是按公式估的。'),
         h('p', '没算返佣: Polymarket 每天另外发两种, 一种给挂单的(按挂单成交量分档), 一种给吃单的(最近 30 天成交量够大的地址返一部分手续费, 从 10% 到 60%)。所以做市商、大户实际赚的会比这里多一点。'),
-        h('p', '拉到的成交先核对再算: 每笔撮合的吃单方、挂单方都在, 两边份数相等; 一轮里所有人的盈亏(不算手续费)加起来是 0; 总份数不比 Polymarket 记的少。没对上的先不统计, 过会儿重新拉; 收盘 15 分钟还没对上的先算出来、标上"没对上", 之后隔一阵再查。'),
+        h('p', '拉到的成交先核对再算: 每笔撮合的吃单方、挂单方都在, 两边份数相等; 一轮里所有人的盈亏(不算手续费)加起来是 0; 总份数不比 Polymarket 记的少。没对上的先不统计, 过会儿重新拉; 过了 15 分钟还没对上的先算出来、标上"没对上", 之后隔一阵再查。'),
         h('p', '一轮算在它开盘那一刻(' + PB.meta.tz + ')所在的那一天。只统计已经结算的轮次; 收盘后一般半分钟左右能看到(偶尔有结算很慢的, 最多等 3 天)。没结算的单轮页会自己更新。'),
         h('p', '商品、股指、个股、外汇只在交易时段 / 交易日开, 周末、节假日没有轮次。它们的日涨跌开盘、收盘时间以 Polymarket 写的为准: 股指、个股美东 9:30–16:00; 外汇从前一天美东 17:00 起, 周一那轮从上周五算起, 72 小时。'))));
       el.appendChild(ui.card('对手方与按成交价位的盈亏', h('div.prose',

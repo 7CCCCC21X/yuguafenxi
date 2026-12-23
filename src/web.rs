@@ -2180,9 +2180,10 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             let mut list: Vec<WatchItem> = load_json_checked(&state.watch_path).map_err(|e| ise_log("读观察列表失败(已拒绝覆盖)", e))?;
             let (mut added, before) = (false, list.len());
             if yes("remove") {
-                // 备注会跟着删掉。带了 ask 的: 写了备注就先不删, 把备注告诉页面, 问过了再来
+                // 备注会跟着删掉。带了 ask 的: 写了备注、又不是页面刚给人看过的那句(seen), 就先不删, 把备注告诉页面, 问过了再来
                 // (在这里看而不是让页面自己看: 别的设备上刚写的备注, 开着的旧页面不知道)
-                if let Some(w) = list.iter().find(|w| w.wallet == wallet && yes("ask") && !w.note.is_empty()) {
+                let seen = body.get("seen").and_then(Value::as_str).unwrap_or("");
+                if let Some(w) = list.iter().find(|w| w.wallet == wallet && yes("ask") && !w.note.is_empty() && w.note != seen) {
                     return Ok(Reply::Json(json!({"ok": true, "wallet": wallet, "added": false, "removed": false, "note": w.note, "count": before})));
                 }
                 list.retain(|w| w.wallet != wallet);
@@ -2780,10 +2781,17 @@ mod tests {
             // 取消观察带 ask 的: 写了备注的先不删, 把备注给回来; 没写的直接删
             let (_, v) = post("/api/watch", json!({"wallet": w, "remove": true, "ask": true}).to_string()).await;
             assert_eq!((&v["removed"], &v["note"], &v["count"], notes().len()), (&json!(false), &json!("n2"), &json!(2), 2));
+            // 问的时候给人看的是旧备注(别处刚改过): 也先不删, 给现在的
+            let (_, v) = post("/api/watch", json!({"wallet": w, "remove": true, "ask": true, "seen": "n1"}).to_string()).await;
+            assert_eq!((&v["removed"], &v["note"], notes().len()), (&json!(false), &json!("n2"), 2));
             let (_, v) = post("/api/watch", json!({"wallet": w, "note": ""}).to_string()).await;
             assert_eq!((&v["added"], notes()), (&json!(false), vec![String::new(), "batch".into()]));
             let (_, v) = post("/api/watch", json!({"wallet": w, "remove": true, "ask": true}).to_string()).await;
             assert_eq!((&v["removed"], &v["count"], notes()), (&json!(true), &json!(1), vec!["batch".to_string()]));
+            // 看过的就是现在这句: 删
+            let (_, v) = post("/api/watch", json!({"wallet": w2, "remove": true, "ask": true, "seen": "batch"}).to_string()).await;
+            assert_eq!((&v["removed"], &v["note"], &v["count"]), (&json!(true), &Value::Null, &json!(0)));
+            post("/api/watch", json!({"wallet": w2, "note": "batch"}).to_string()).await;
             let (_, v) = post("/api/watch", json!({"wallet": w}).to_string()).await;
             assert_eq!((&v["added"], &v["count"]), (&json!(true), &json!(2)));
             // 一次存一批备注名: 不对的跳过, 说清楚存上几个
