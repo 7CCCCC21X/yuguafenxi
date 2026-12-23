@@ -402,6 +402,13 @@
     close = mountModal(form, ta);
   };
 
+  // 后台在跑、停更了(磁盘写满、接口一直不通 ……)两种说法; 变了由 app.js 就地换掉, 不用重画
+  ui.whenLive = function (live, halted) {
+    var el = h('span.livetext', PB.halted ? halted : live);
+    el.says = [live, halted];
+    return el;
+  };
+
   // 进度: 这段日期里的轮次统计到哪了
   ui.progress = function (p, label) {
     if (!p) return null;
@@ -417,11 +424,14 @@
     var at = function (ts) { return fmt.time(ts, multi); };
     var parts = [];
     if (!listedAll && total === 0) {
-      parts.push(offline ? '本地缓存中尚无这段日期的轮次' : '正在向 Polymarket 列出这段日期的轮次 ……');
+      parts.push(offline ? '本地缓存中尚无这段日期的轮次' : ui.whenLive('正在向 Polymarket 列出这段日期的轮次 ……', '还没列出这段日期的轮次'));
     } else {
       // 统计到几点: 用户最想确认的是"刚收盘的那一轮算进来没有"
       parts.push(done ? h('span', '已统计到 ', h('b', at(p.last_fetched)), ' 收盘的那一轮(共 ' + done + ' 轮)') : '还没有统计好的轮次');
-      if (done < resolved) parts.push('还有 ' + (resolved - done) + ' 轮已结算' + (offline ? '(离线模式未拉取)' : '、正在拉成交(最晚 ' + at(p.last_resolved) + ' 收盘), 页面会自己更新'));
+      if (done < resolved) {
+        var until = '拉成交(最晚 ' + at(p.last_resolved) + ' 收盘), ';
+        parts.push(['还有 ' + (resolved - done) + ' 轮已结算', offline ? '(离线模式未拉取)' : ui.whenLive('、正在' + until + '页面会自己更新', '、还没' + until + '后台恢复以后会自己更新')]);
+      }
       else if (total > resolved) parts.push('还有 ' + (total - resolved) + ' 轮没开始或没结算');
       if (unlistedDays > 0 && total > 0) parts.push('还有 ' + unlistedDays + ' 天尚未列出轮次，统计暂不完整');
     }
@@ -921,7 +931,7 @@
         if (m.resolved > m.fetched) parts.push('差 ' + (m.resolved - m.fetched) + ' 轮');
         if (m.total_days && m.listed_days < m.total_days) parts.push('差 ' + (m.total_days - m.listed_days) + ' 天列轮次');
         return m.label + ' ' + parts.join('、');
-      }).join('、') + (pending.length > 4 ? ' ……' : '') + ')' + (offline ? ' · 离线模式，不自动补拉' : ', 页面会自己更新')));
+      }).join('、') + (pending.length > 4 ? ' ……' : '') + ')', offline ? ' · 离线模式，不自动补拉' : ui.whenLive(', 页面会自己更新', ', 后台恢复以后会自己更新')));
       // 一个地址
       var input = h('input.search', { type: 'search', placeholder: '搜地址 / 主页链接 / 备注名 / 昵称，查跨市场盈亏', value: ctx.params.a || '' });
       var form = h('form.toolbar', { onsubmit: function (e) {
@@ -3236,8 +3246,9 @@
       if (!all) el.appendChild(ui.progress(d.progress, ui.marketLabel(ctx.market)));
       else {
         var gapsNote = ui.gapsText(d.gaps);
-        el.appendChild(h('div.progress' + (gapsNote && !PB.meta.offline ? '.busy' : ''), h('span', '页面数据 ' + fmt.time(PB.dataAt / 1000, false, true) + ' 取 · '
-          + (gapsNote ? gapsNote + ', 合计还会变' + (PB.meta.offline ? '' : ', 页面会自己更新') : '只算已统计好的轮次; 各市场统计到几点见各自的排行榜') + (PB.meta.offline ? ' · 离线模式' : ''))));
+        el.appendChild(h('div.progress' + (gapsNote && !PB.meta.offline ? '.busy' : ''), h('span', '页面数据 ' + fmt.time(PB.dataAt / 1000, false, true) + ' 取 · ',
+          gapsNote ? [gapsNote + ', 合计还会变', PB.meta.offline ? null : ui.whenLive(', 页面会自己更新', ', 后台恢复以后会自己更新')] : '只算已统计好的轮次; 各市场统计到几点见各自的排行榜',
+          PB.meta.offline ? ' · 离线模式' : '')));
       }
       var unfinished = all ? !!(d.gaps && d.gaps.markets) : ui.unfinished(d.progress);
       var addr = h('input.watch-addr', { type: 'text', placeholder: '地址 0x… 或粘贴 Polymarket 主页链接', value: watchDraft.addr, oninput: function () { watchDraft.addr = addr.value; } });

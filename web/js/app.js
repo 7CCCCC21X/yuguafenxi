@@ -367,6 +367,14 @@
     var scope = current.stamp.scope, p = s.progress;
     return scope === 'all' ? s.stamp_all : p && (scope === 'r' ? p.rounds_stamp : p.stamp);
   }
+  // 后台停更了没有: 页面上"正在拉成交、会自己更新"这类话跟着换(见 views.js 的 ui.whenLive)
+  PB.halted = false;
+  function setHalted(on) {
+    if (PB.halted === on) return;
+    PB.halted = on;
+    nodes.main.querySelectorAll('.livetext').forEach(function (el) { el.textContent = el.says[on ? 1 : 0]; });
+  }
+  function isHalted(s) { return (s.engine.notices || []).some(function (n) { return n.level === 'bad'; }); }
   // 盈亏没变、只是又列出了几轮、又结算了几轮: 进度那一行就地换掉, 不用整页重画
   function freshProgress(p) {
     var old = PB.liveProgress;
@@ -593,6 +601,7 @@
       polling = 0;
       linkFails = 0;
       showNotices({ link: null });
+      setHalted(isHalted(s));
       // 请求期间换页了: 这是上一页的状态, 不用
       if (k !== cacheKey(ctx())) return;
       showNotices({ server: (s.engine.notices || []).concat(marketTrouble(s, c)) });
@@ -647,11 +656,11 @@
     var e = s.engine, p = s.progress, tasks = e.tasks || [];
     var mine = tasks.filter(function (t) { return (!oneMarket() || t.markets.indexOf(c.market) >= 0) && t.d1 <= c.d2 && t.d2 >= c.d1; })[0];
     var other = tasks.length ? tasks[0].text : '';
-    var stalled = (e.notices || []).some(function (n) { return n.level === 'bad'; });
+    var stalled = isHalted(s);
     var unlisted = (p.days || []).some(function (d) { return !d.listed; });
     var waiting = p.fetched < p.resolved ? '等待同步' : (unlisted ? '等待列出轮次' : '');
     var text = mine ? '同步中 · ' + mine.text
-      : stalled ? '停更了, 原因见上面的提示'
+      : stalled ? '停更了, 原因见下面红字的提示'
         : waiting ? waiting + (other ? ' · 正在' + other : '')
           : other ? '后台在补别的数据, 不影响当前页 · ' + other : '已是最新';
     return {
