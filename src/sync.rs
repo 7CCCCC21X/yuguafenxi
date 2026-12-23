@@ -1510,11 +1510,11 @@ mod tests {
         assert!(e.open_store().unwrap().refetch_due("btc-updown-5m", &today[0], start + 10_000).unwrap().is_empty());
     }
 
-    /// 收盘后、平台关盘前又成交了, 拉得早的没赶上: 收盘 90 秒按名字问成交额时发现多了, 马上重新拉(不等重列, 也不等收盘 10 分钟那次)
+    /// 收盘后、平台关盘前又成交了, 拉得早的没赶上: 收盘 2 分钟按名字问成交额时发现多了, 马上重新拉(不等重列, 也不等收盘 10 分钟那次)
     #[test]
     fn late_trades_are_picked_up_early() {
-        // 收盘了一分半到六分半的一轮
-        let start = (Clock::now() - 95) / 300 * 300 - 300;
+        // 收盘了 2 到 7 分钟的一轮
+        let start = (Clock::now() - 125) / 300 * 300 - 300;
         let slug = slug5(start);
         let late = Arc::new(AtomicBool::new(false));
         let (l1, l2, s1, s2) = (late.clone(), late.clone(), slug.clone(), slug.clone());
