@@ -36,7 +36,7 @@ const BATCH_ROUNDS: usize = 20;
 const BATCH_VOLUME: f64 = 60_000.0;
 /// 收盘后至少等几秒再拉成交(让接口把最后几笔收进去)
 const GRACE_SECS: i64 = 20;
-/// 成交没对上(见 audit.rs)的轮次先不算数, 过会儿再拉; 收盘这么久了还没对上才存下来, 标上哪里没对上
+/// 成交没对上(见 audit.rs)的轮次先不算数, 过会儿再拉; 等了这么久还没对上才存下来, 标上哪里没对上
 const HOLD_SECS: i64 = 900;
 /// 刚收盘就一笔成交都没有: 可能是真没人交易, 也可能是接口还没收进去, 等到收盘这么久再认
 const EMPTY_WAIT: i64 = 120;
@@ -218,8 +218,11 @@ pub struct Engine {
     /// 拉成交失败、拉到了但没对上的轮次, 没列成的(市场, 日期): 什么时候再试
     round_fails: Mutex<HashMap<String, Retry>>,
     list_fails: Mutex<HashMap<(&'static str, String), ListFail>>,
-    /// 按名字问过的轮次(结算了没有、成交额) → 上次问的时间
+    /// 成交接口断着(通了要把没拉成的马上补上)
+    trades_out: AtomicBool,
+    /// 按名字问过的轮次(结算了没有、成交额) → 上次问的时间; 平台让等的话, 什么时候以后再问
     asked_at: Mutex<HashMap<String, i64>>,
+    ask_after: AtomicI64,
     /// 页面上在看的以前的日子, 现在没活可干的 → 什么时候再看
     quiet: Mutex<HashMap<(&'static str, String), i64>>,
     /// 说过"轮次比平常少"的(市场 日期), 不重复写日志
@@ -227,6 +230,50 @@ pub struct Engine {
     pool: Mutex<Vec<Store>>,
     /// 建表、升级做过了没有
     ready: AtomicBool,
+}
+
+/// 新拉到的一轮成交怎么办
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Take {
+    /// 存下来
+    Save,
+    /// 接着用原来存的
+    Keep,
+    /// 先不动, 过会儿再拉一次
+    Hold,
+}
+
+/// 一轮新拉到 `n` 笔成交, 核对过没问题(`ok`)或者没对上: 存、留着原来的、还是先等等。`r` 是缓存里现在的样子, `taped` 是原来存的有没有逐笔成交。
+/// `since` 是从什么时候起没对上的(命令行记不住上一次, 给收盘时间): 接口偶尔有几分钟给的是空的、少一截的,
+/// 补拉以前的轮次时碰上了也一样要等等再看, 不能因为收盘早就当真
+fn judge(r: &RoundRow, ok: bool, n: i64, taped: bool, since: i64, now: i64) -> Take {
+    let settled = if r.fetched { r.end_ts + REFETCH_AFTER } else { r.end_ts };
+    let waited = now >= since.max(settled) + HOLD_SECS;
+    if !r.fetched {
+        return match ok {
+            false if !waited => Take::Hold,
+            // 刚收盘就一笔都没有: 可能是真没人交易, 也可能是接口还没收进去
+            true if n == 0 && now < r.end_ts + EMPTY_WAIT => Take::Hold,
+            _ => Take::Save,
+        };
+    }
+    let old_ok = r.flaw.is_empty();
+    if old_ok && !ok && !waited {
+        return Take::Hold;
+    }
+    if !taped {
+        // 统计过、只是没有逐笔成交(很老的版本存的, 或者存的坏了), 要重新拉一份: 拉到的比原来统计的少就先不换,
+        // 除非和平台记的成交额对得上
+        let better = n >= r.fills || (ok && r.volume > 0.0);
+        return if better && (ok || waited) { Take::Save } else { Take::Hold };
+    }
+    // 只有一份对得上就用那份, 不然用成交多的
+    let keep = if old_ok != ok { old_ok } else { n < r.fills };
+    if keep {
+        Take::Keep
+    } else {
+        Take::Save
+    }
 }
 
 /// 拉一批的结果
@@ -273,7 +320,9 @@ impl Engine {
             queue: Queue::default(),
             round_fails: Mutex::default(),
             list_fails: Mutex::default(),
+            trades_out: AtomicBool::new(false),
             asked_at: Mutex::default(),
+            ask_after: AtomicI64::new(0),
             quiet: Mutex::default(),
             said: Mutex::default(),
             pool: Mutex::new(Vec::new()),
@@ -955,13 +1004,17 @@ impl Engine {
         Ok(out)
     }
 
-    /// 拉一批轮次的成交: 先核对(见 audit.rs), 对上了才算数。没对上的先不存, 过会儿再拉; 等了 HOLD_SECS 还没对上的才存下来、标上哪里没对上
+    /// 拉一批轮次的成交: 先核对(见 audit.rs), 对上了才算数。没对上的先不存, 过会儿再拉; 等了 HOLD_SECS 还没对上的才存下来、标上哪里没对上(见 judge)
     fn fetch_batch(&self, store: &Store, batch: &Batch) -> Result<Fetched, Fail> {
         let conds: Vec<&str> = batch.rounds.iter().map(|r| r.condition_id.as_str()).collect();
         let trades = self.client.fills_of_conditions(&conds, &self.budget())?;
         let now = Clock::now();
-        let infos: HashMap<String, RoundInfo> = batch
-            .rounds
+        // 排队、拉成交的这一会儿, 别的线程可能刚重列过: 成交额、结算价、有没有对上都按现在的算(这时候被清理掉的不管了)
+        let mut rounds: Vec<RoundRow> = Vec::with_capacity(batch.rounds.len());
+        for r in &batch.rounds {
+            rounds.extend(store.round(&r.slug).map_err(|e| format!("读缓存出错: {e}"))?);
+        }
+        let infos: HashMap<String, RoundInfo> = rounds
             .iter()
             .map(|r| (r.condition_id.clone(), RoundInfo { slug: r.slug.clone(), fee_rate: r.fee_rate, fee_exp: r.fee_exp, start_ts: r.start_ts, end_ts: r.end_ts }))
             .collect();
@@ -979,7 +1032,7 @@ impl Engine {
         let mut by_slug: HashMap<&str, Vec<crate::pnl::Pos>> = HashMap::new();
         for p in pos {
             // slug 来自 infos, 一定在这一批里
-            if let Some(r) = batch.rounds.iter().find(|r| r.slug == p.slug) {
+            if let Some(r) = rounds.iter().find(|r| r.slug == p.slug) {
                 by_slug.entry(r.slug.as_str()).or_default().push(p);
             }
         }
@@ -987,7 +1040,7 @@ impl Engine {
         let mut held = Vec::new();
         // 存着的不用动的: 新拉的和存着的一样(带核对结果), 或者新拉的还不如存着的
         let mut same: Vec<(&str, Option<Audit>)> = Vec::new();
-        for r in &batch.rounds {
+        for r in &rounds {
             let Some(pay) = r.pay() else { continue };
             let these = by_cond.remove(r.condition_id.as_str()).unwrap_or_default();
             let n = these.len() as i64;
@@ -995,29 +1048,28 @@ impl Engine {
             if r.fee_rate < 0.0 {
                 audit.add("Polymarket 没写手续费率, 盈亏里没扣手续费");
             }
-            let hold_until = match (audit.ok(), batch.refetch) {
-                (false, false) => r.end_ts + HOLD_SECS,
-                (false, true) if r.flaw.is_empty() => r.end_ts + REFETCH_AFTER + HOLD_SECS,
-                (true, false) if n == 0 => r.end_ts + EMPTY_WAIT,
-                _ => 0,
-            };
-            if now < hold_until {
-                if !audit.ok() && !self.failed_before(&r.slug) {
-                    crate::log_ts("同步", &format!("{} 的成交没对上, 先不算数, 过会儿再拉: {}", r.slug, audit.flaw));
-                }
-                held.push(r.slug.clone());
-                continue;
+            if n == 0 && r.fills > 0 && audit.ok() {
+                audit.add("以前拉到过成交, 这次一笔也没有");
             }
-            // 存着的和新拉的: 只有一份对得上就留那份, 不然留成交多的
-            let old_ok = r.flaw.is_empty();
-            let keep_old = if old_ok != audit.ok() { old_ok } else { n < r.fills };
-            if batch.refetch && keep_old {
-                same.push((&r.slug, None));
-                continue;
+            let old_tape = if r.fetched { store.tape(&r.slug).ok().flatten() } else { None };
+            let since = if self.patient { r.end_ts } else { self.held_since(&r.slug).unwrap_or(now) };
+            match judge(r, audit.ok(), n, old_tape.is_some(), since, now) {
+                Take::Save => {}
+                Take::Keep => {
+                    same.push((&r.slug, None));
+                    continue;
+                }
+                Take::Hold => {
+                    if !audit.ok() && !self.failed_before(&r.slug) {
+                        crate::log_ts("同步", &format!("{} 的成交没对上, 先不算数, 过会儿再拉: {}", r.slug, audit.flaw));
+                    }
+                    held.push(r.slug.clone());
+                    continue;
+                }
             }
             let tape = crate::tape::encode(&these, r.start_ts);
-            if batch.refetch {
-                if n == r.fills && store.tape(&r.slug).ok().flatten().as_deref() == Some(tape.as_slice()) {
+            if let Some(old) = &old_tape {
+                if n == r.fills && *old == tape {
                     same.push((&r.slug, Some(audit)));
                     continue;
                 }
@@ -1181,7 +1233,7 @@ mod tests {
         assert!((board.iter().find(|a| a.wallet == WA).unwrap().pnl - (40.0 - 1.68)).abs() < 1e-9);
     }
 
-    /// 以前的轮次一直对不上: 先统计、标上哪里没对上, 马上再查一遍, 然后按间隔查; 对上了去掉标记
+    /// 以前的轮次对不上: 命令行先统计、标上哪里没对上, 马上再查一遍, 然后按间隔查; 对上了去掉标记
     #[test]
     fn old_mismatches_are_flagged_and_rechecked() {
         let start = Clock::now() / 300 * 300 - 3600;
@@ -1199,6 +1251,7 @@ mod tests {
                 rows
             },
         );
+        let e = Engine { patient: true, ..e };
         // 统计一次, 马上再查一遍(结果一样, 不重新统计)
         assert_eq!(run(&e, Some(&today)), 2);
         assert_eq!(f.count("/v2/trades"), 4);
@@ -1213,11 +1266,159 @@ mod tests {
         assert_eq!(f.count("/v2/trades"), 4);
         // 过了间隔, 接口也补全了
         fixed.store(true, Ordering::Relaxed);
-        e.open_store().unwrap().conn.execute("UPDATE rounds SET checked_at = checked_at - 7200", []).unwrap();
+        e.open_store().unwrap().conn.execute("UPDATE rounds SET checked_at = checked_at - 600, fetched_at = fetched_at - 600", []).unwrap();
         assert_eq!(run(&e, Some(&today)), 1);
         let r = row(&e, &slug);
         assert!(r.fills == 3 && r.flaw.is_empty());
         assert_ne!(e.open_store().unwrap().rev(None, &today[0], &today[0]).unwrap(), rev);
+    }
+
+    /// 后台补拉以前的轮次时接口给的不全(空的、少一截): 收盘再早也先不算数, 隔一会儿再拉; 等了 15 分钟还这样才存下来、标上,
+    /// 之后 10 分钟就再查, 不因为收盘早就等上半天
+    #[test]
+    fn old_rounds_wait_before_bad_data_is_believed() {
+        let start = Clock::now() / 300 * 300 - 7200;
+        let slug = slug5(start);
+        let n = Arc::new(AtomicU64::new(0));
+        let (n2, s1, s2) = (n.clone(), slug.clone(), slug.clone());
+        let (e, f, _db, today) = small_engine(
+            "old_wait",
+            move || vec![event(&s1, Some(true), 100.0)],
+            move || trades_of(&s2, start + 30).into_iter().take(n2.load(Ordering::Relaxed) as usize).collect(),
+        );
+        for i in [0, 2] {
+            n.store(i, Ordering::Relaxed);
+            lock(&e.round_fails).values_mut().for_each(|r| r.next = 0);
+            assert_eq!(run(&e, Some(&today)), 0);
+            assert!(!row(&e, &slug).fetched, "{i}");
+        }
+        let r = lock(&e.round_fails)[&slug].clone();
+        assert!(r.held && r.n == 2 && (0..5).contains(&(Clock::now() - r.held_at)), "{r:?}");
+        // 从第一次没对上算起 15 分钟了: 先这样统计; 马上再查一遍, 一样
+        lock(&e.round_fails).values_mut().for_each(|r| (r.next, r.held_at) = (0, r.held_at - HOLD_SECS));
+        assert_eq!(run(&e, Some(&today)), 2);
+        let r = row(&e, &slug);
+        assert!(r.fetched && r.fills == 2 && !r.flaw.is_empty(), "{r:?}");
+        // 接口好了: 10 分钟后再查就补上了
+        n.store(3, Ordering::Relaxed);
+        let age = |secs: i64| e.open_store().unwrap().conn.execute("UPDATE rounds SET checked_at = checked_at - ?1, fetched_at = fetched_at - ?1", [secs]).unwrap();
+        age(590);
+        let asked = f.count("/v2/trades");
+        assert_eq!((run(&e, Some(&today)), f.count("/v2/trades")), (0, asked));
+        age(20);
+        assert_eq!(run(&e, Some(&today)), 1);
+        let r = row(&e, &slug);
+        assert!(r.fills == 3 && r.flaw.is_empty(), "{r:?}");
+    }
+
+    /// 新拉到的一轮存不存: 没对上的先等等; 原来的对得上就不换; 原来没有逐笔成交的, 拉到的更少也不换
+    #[test]
+    fn new_fills_are_judged_against_what_is_stored() {
+        let end = 1_796_573_700;
+        let base = RoundRow {
+            slug: "s".into(),
+            market: String::new(),
+            day: String::new(),
+            start_ts: end - 300,
+            end_ts: end,
+            condition_id: String::new(),
+            title: String::new(),
+            pay_up: Some(1.0),
+            pay_down: Some(0.0),
+            closed: true,
+            fee_rate: 0.0,
+            fee_exp: 1.0,
+            volume: 100.0,
+            fetched: false,
+            fills: 0,
+            traders: 0,
+            flaw: String::new(),
+            taker_sh: None,
+        };
+        let day = 86_400;
+        // 第一次拉(since = 从什么时候起没对上)
+        let first = |ok, n, since, now| judge(&base, ok, n, false, since, now);
+        assert_eq!((first(true, 9, end + 40, end + 40), first(true, 0, end + 40, end + 40), first(true, 0, end + 130, end + 130)), (Take::Save, Take::Hold, Take::Save));
+        assert_eq!((first(false, 9, end + 40, end + 939), first(false, 9, end + 40, end + 940)), (Take::Hold, Take::Save));
+        assert_eq!((first(false, 9, end + day, end + day), first(false, 9, end + day, end + day + 900)), (Take::Hold, Take::Save));
+        // 命令行: 从收盘算起
+        assert_eq!((first(false, 9, end, end + 899), first(false, 9, end, end + 900)), (Take::Hold, Take::Save));
+        // 统计过的
+        let old = |flaw: &str| RoundRow { fetched: true, fills: 9, flaw: flaw.into(), ..base.clone() };
+        let (good, bad) = (old(""), old("x"));
+        let now = end + day;
+        let again = |r: &RoundRow, ok, n, since| judge(r, ok, n, true, since, now);
+        assert_eq!((again(&good, true, 12, now), again(&good, true, 9, now), again(&good, true, 6, now)), (Take::Save, Take::Save, Take::Keep));
+        assert_eq!((again(&good, false, 12, now), again(&good, false, 12, now - 900)), (Take::Hold, Take::Keep));
+        assert_eq!((again(&bad, true, 3, now), again(&bad, false, 9, now), again(&bad, false, 3, now)), (Take::Save, Take::Save, Take::Keep));
+        // 统计过、没有逐笔成交的
+        let bare = |r: &RoundRow, ok, n, since| judge(r, ok, n, false, since, now);
+        assert_eq!((bare(&good, true, 9, now), bare(&good, true, 6, now)), (Take::Save, Take::Save));
+        assert_eq!((bare(&good, false, 0, now), bare(&good, false, 0, end), bare(&bad, false, 6, end)), (Take::Hold, Take::Hold, Take::Hold));
+        assert_eq!((bare(&good, false, 9, now), bare(&good, false, 9, end)), (Take::Hold, Take::Save));
+        let blind = RoundRow { volume: 0.0, ..good.clone() };
+        assert_eq!((bare(&blind, true, 6, end), bare(&blind, true, 9, end)), (Take::Hold, Take::Save));
+    }
+
+    /// 拉成交的这一会儿别的线程重列了、发现成交额比存的多: 核对按现在的成交额来, 不能拿排队时的旧成交额把"没对上"冲掉
+    #[test]
+    fn checks_use_the_volume_known_when_the_fills_arrive() {
+        let start = Clock::now() / 300 * 300 - 1500;
+        let slug = slug5(start);
+        let (db, clock) = (Tmp::new("fresh_volume"), midday_clock());
+        let (s2, path, c2, step) = (slug.clone(), db.0.clone(), clock.clone(), Arc::new(AtomicU64::new(0)));
+        let k = step.clone();
+        let f = Fake::start(move |u| {
+            // 第二次拉的时候, 正好重列了一遍: 成交额从 0 变成 200(存的只有 100)
+            if k.load(Ordering::Relaxed) == 1 {
+                let r = crate::api::parse_event(&event(&s2, Some(true), 200.0)).unwrap();
+                Store::open_fast(&path).unwrap().upsert_rounds("btc-updown-5m", &[r], &c2).unwrap();
+            }
+            trades_reply(u, &trades_of(&s2, start + 30))
+        });
+        let e = engine_at("http://127.0.0.1:9", &f.base, &db.0, &["btc-updown-5m"], clock.clone());
+        let st = e.open_store().unwrap();
+        st.upsert_rounds("btc-updown-5m", &[crate::api::parse_event(&event(&slug, Some(true), 0.0)).unwrap()], &clock).unwrap();
+        let batch = |refetch| Batch { refetch, rounds: vec![st.round(&slug).unwrap().unwrap()] };
+        e.fetch_batch(&st, &batch(false)).unwrap();
+        assert!(row(&e, &slug).fetched && row(&e, &slug).flaw.is_empty());
+        let b = batch(true);
+        step.store(1, Ordering::Relaxed);
+        e.fetch_batch(&st, &b).unwrap();
+        let r = row(&e, &slug);
+        assert!(r.volume == 200.0 && r.flaw.contains("记着成交 200.00 份, 只拉到 100.00 份"), "{r:?}");
+    }
+
+    /// 按名字问时平台让等 5 分钟: 这之前不再问(不管是哪一轮); 成交照样拉
+    #[test]
+    fn asks_wait_as_long_as_told() {
+        let now = Clock::now() / 300 * 300;
+        let (a, b) = (slug5(now - 600), slug5(now - 900));
+        let trades = trades_of(&b, now - 800);
+        let f = Fake::start(move |u| match u.split('?').next().unwrap() {
+            "/v2/trades" => trades_reply(u, &trades),
+            _ => Reply::status(429).header("Retry-After", "300"),
+        });
+        let (db, clock) = (Tmp::new("ask_wait"), midday_clock());
+        let e = engine_at(&f.base, &f.base, &db.0, &["btc-updown-5m"], clock.clone());
+        let days = Clock::days_between(&Clock::first_day(&clock.today(), 14).unwrap(), &clock.today());
+        let put = |ev: Value| {
+            let st = e.open_store().unwrap();
+            st.upsert_rounds("btc-updown-5m", &[crate::api::parse_event(&ev).unwrap()], &clock).unwrap();
+            st.set_listed("btc-updown-5m", &days, Clock::now()).unwrap();
+        };
+        put(event(&a, None, 0.0));
+        run(&e, None);
+        assert_eq!(f.count("/events/keyset"), 1);
+        // 过了平时该再问的时间, 又有新结算的要拉: 不问, 只拉
+        lock(&e.asked_at).clear();
+        put(event(&b, Some(true), 100.0));
+        assert_eq!(run(&e, None), 1);
+        assert_eq!(f.count("/events/keyset"), 1);
+        // 到时间了
+        e.ask_after.fetch_sub(300, Ordering::Relaxed);
+        run(&e, None);
+        assert_eq!(f.count("/events/keyset"), 2);
     }
 
     /// 接口晚了: 一开始一笔成交都没有(Gamma 也没写成交额), 后来有了。列轮次时看到成交额比存的多, 马上重新拉;

@@ -135,7 +135,7 @@ const PRUNE_BATCH: i64 = 16;
 pub const REFETCH_AFTER: i64 = 900;
 /// 收盘这么久以后列出来的成交额要是和存的一样多, 就不用补抓了(比 REFETCH_AFTER 早, 正常的都走这条)
 pub const CONFIRM_AFTER: i64 = 600;
-/// 没对上的轮次, 收盘这么久以后就不再补查
+/// 没对上的轮次, 这么久还没对上就不再补查
 const RECHECK_UNTIL: i64 = 3 * 86_400;
 
 /// 收盘了的一轮: (slug, 市场, 日期, 收盘时间)
@@ -328,6 +328,9 @@ impl KnownRound {
         }
         if new.volume <= 0.0 {
             old.volume = new.volume;
+        }
+        if new.condition_id.is_empty() {
+            old.condition_id.clear();
         }
         if new.fee_rate < 0.0 {
             (old.fee_rate, old.fee_exp) = (new.fee_rate, new.fee_exp);
@@ -928,13 +931,13 @@ impl Store {
                 return Err(refused(format!("缓存现在是按 {tz} 分日期的, 和这个程序的时区 {} 不一样, 没有写", clock.name)));
             }
             let mut reset = self.conn.prepare_cached("UPDATE rounds SET fetched = 0 WHERE slug = ?1")?;
-            let mut flag = self.conn.prepare_cached("UPDATE rounds SET flaw = ?2, checked_at = 0 WHERE slug = ?1")?;
+            let mut flag = self.conn.prepare_cached("UPDATE rounds SET flaw = ?2, checked_at = 0, fetched_at = ?3 WHERE slug = ?1")?;
             let mut st = self.conn.prepare_cached(
                 "INSERT INTO rounds (slug, market, day, start_ts, end_ts, event_id, condition_id, title, pay_up, pay_down, closed, fee_rate, fee_exp, volume, token_up, token_down)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT (slug) DO UPDATE SET
                     day = excluded.day, start_ts = excluded.start_ts, end_ts = excluded.end_ts, event_id = excluded.event_id,
-                    condition_id = excluded.condition_id, title = excluded.title,
+                    condition_id = CASE WHEN excluded.condition_id <> '' THEN excluded.condition_id ELSE rounds.condition_id END, title = excluded.title,
                     pay_up = CASE WHEN rounds.fetched = 1 OR excluded.pay_up IS NULL THEN rounds.pay_up ELSE excluded.pay_up END,
                     pay_down = CASE WHEN rounds.fetched = 1 OR excluded.pay_down IS NULL THEN rounds.pay_down ELSE excluded.pay_down END,
                     closed = excluded.closed,
@@ -982,7 +985,7 @@ impl Store {
                     r.token_down
                 ])?;
                 if let Some(text) = short {
-                    flag.execute(params![r.slug, text])?;
+                    flag.execute(params![r.slug, text, Clock::now()])?;
                 }
             }
             Ok(())
@@ -1171,12 +1174,13 @@ impl Store {
         it.collect()
     }
 
-    /// 统计了、但成交没对上的轮次里该再查一遍的(不管哪一天, 新的在前): 间隔从 10 分钟起越来越长, 收盘 3 天以后不再查;
-    /// 老缓存里新查出来的(checked_at = 0)马上查一次
+    /// 统计了、但成交没对上的轮次里该再查一遍的(不管哪一天, 新的在前): 刚查出来的(checked_at = 0)马上查一次,
+    /// 之后间隔从 10 分钟起越来越长, 3 天还没对上就不再查。从收盘、最近一次统计(或者发现没对上, 都记在 fetched_at)里晚的那个算起:
+    /// 补拉以前的轮次时接口正好出毛病, 也很快就会再查, 不会因为收盘早就等上一两天、甚至不查了
     pub fn flawed_due(&self, now: i64, limit: usize) -> Result<Vec<RoundRow>> {
         let sql = format!(
             "SELECT {ROUND_COLS} FROM rounds WHERE flaw <> '' AND fetched = 1 AND pay_up IS NOT NULL AND condition_id != ''
-               AND (checked_at = 0 OR (checked_at < end_ts + ?2 AND ?1 - checked_at >= MAX(600, checked_at - end_ts)))
+               AND (checked_at = 0 OR (checked_at < MAX(end_ts, fetched_at) + ?2 AND ?1 - checked_at >= MAX(600, checked_at - MAX(end_ts, fetched_at))))
              ORDER BY start_ts DESC LIMIT ?3"
         );
         let mut st = self.conn.prepare_cached(&sql)?;
@@ -2018,10 +2022,13 @@ mod tests {
         let writes = || s.conn.total_changes();
         let n = writes();
         s.upsert_rounds(m, &rounds, &c).unwrap();
-        // 统计过的轮次, 新列出来的没写结算价、成交额: 也不算变
-        s.upsert_rounds(m, &[Round { pay: None, volume: 0.0, ..rounds[0].clone() }], &c).unwrap();
+        // 统计过的轮次, 新列出来的没写结算价、成交额、condition: 也不算变
+        let blank = Round { pay: None, volume: 0.0, condition_id: String::new(), ..rounds[0].clone() };
+        s.upsert_rounds(m, std::slice::from_ref(&blank), &c).unwrap();
         assert_eq!(writes(), n);
-        assert_eq!(s.round(&rounds[0].slug).unwrap().unwrap().volume, 10.0);
+        s.upsert_rounds(m, &[Round { title: "new".into(), ..blank }], &c).unwrap();
+        let r = s.round(&rounds[0].slug).unwrap().unwrap();
+        assert_eq!((r.volume, r.condition_id.as_str(), r.title.as_str(), r.pay()), (10.0, rounds[0].condition_id.as_str(), "new", Some((1.0, 0.0))));
         // 成交额变了: 只更新这一项, 统计结果、汇总都留着
         s.upsert_rounds(m, &[Round { volume: 25.0, ..rounds[0].clone() }], &c).unwrap();
         let r = s.round(&rounds[0].slug).unwrap().unwrap();
@@ -2089,7 +2096,7 @@ mod tests {
         assert_eq!(s.audit_old(0, 10).unwrap(), (0, 0, 0));
     }
 
-    /// 没对上的轮次: 刚查出来的马上查, 之后间隔越来越长, 收盘 3 天以后不再查; 补抓的只补一次
+    /// 没对上的轮次: 刚查出来的马上查, 之后间隔越来越长, 3 天还没对上就不再查(以前的轮次从最近一次统计算起); 补抓的只补一次
     #[test]
     fn rechecks_are_spaced_out() {
         let c = clock();
@@ -2105,12 +2112,21 @@ mod tests {
         let set = |at: i64| s.conn.execute("UPDATE rounds SET checked_at = ?1", params![at]).unwrap();
         s.mark_checked(&[(&r.slug, Some(&bad))]).unwrap();
         let end = r.end_ts;
+        s.conn.execute("UPDATE rounds SET fetched_at = end_ts", []).unwrap();
         set(end + 900);
         assert_eq!((due(end + 1799), due(end + 1800)), (0, 1));
         set(end + 86_400);
         assert_eq!((due(end + 2 * 86_400 - 1), due(end + 2 * 86_400)), (0, 1));
         set(end + 3 * 86_400);
         assert_eq!(due(end + 100 * 86_400), 0);
+        // 收盘 10 天以后才统计的
+        let late = end + 10 * 86_400;
+        s.conn.execute("UPDATE rounds SET fetched_at = ?1, checked_at = ?1 + 5", params![late]).unwrap();
+        assert_eq!((due(late + 604), due(late + 605)), (0, 1));
+        set(late + 86_400);
+        assert_eq!((due(late + 2 * 86_400 - 1), due(late + 2 * 86_400)), (0, 1));
+        set(late + 3 * 86_400);
+        assert_eq!(due(late + 100 * 86_400), 0);
         // 对上了: 不再查; 补抓按 fetched_at、checked_at 里晚的那个算
         s.mark_checked(&[(&r.slug, Some(&Audit { taker_sh: 10.0, flaw: String::new() }))]).unwrap();
         s.conn.execute("UPDATE rounds SET fetched_at = ?1, checked_at = 0", params![end + 40]).unwrap();
@@ -2124,6 +2140,12 @@ mod tests {
         assert_eq!(s.confirm_by_volume(&listed, end + CONFIRM_AFTER).unwrap(), 1);
         assert_eq!((refetch(end + REFETCH_AFTER), refetch(end + 10 * REFETCH_AFTER)), (0, 0));
         assert_eq!(s.confirm_by_volume(&listed, end + CONFIRM_AFTER + 60).unwrap(), 0);
+        // 统计过很久了, 重列时发现平台记的成交多了: 间隔从现在算起
+        s.upsert_rounds(m, &[Round { volume: 25.0, ..r.clone() }], &c).unwrap();
+        let now = Clock::now();
+        assert_eq!(due(now), 1);
+        s.mark_checked(&[(&r.slug, None)]).unwrap();
+        assert_eq!((due(now + 590), due(now + 610)), (0, 1));
     }
 
     /// 安排同步用的几条查询: 只看收盘时间, 不管哪一天开盘; 都走小索引, 不扫整张表

@@ -54,6 +54,9 @@ const LIST_ROUNDS: i64 = 300;
 const TODO_LIMIT: usize = 3000;
 /// 页面上在看的以前的日子, 没活可干的隔多久再看一眼
 const QUIET: i64 = 60;
+/// 成交接口一次也没成多久算是整个断了; 断着的时候最多隔多久探一次
+const OUTAGE: i64 = 60;
+const PROBE: i64 = 300;
 
 /// 活的先后(小的在前)
 mod rank {
@@ -276,6 +279,7 @@ impl Slips<'_> {
 }
 
 /// 一件活没干成
+#[derive(Debug)]
 pub(super) struct Fail {
     msg: String,
     /// 平台让等多久再来(秒; 没说是 0)
@@ -304,6 +308,8 @@ pub(super) struct Retry {
     pub next: i64,
     /// 拉到了, 只是成交还没对上
     pub held: bool,
+    /// 从什么时候起没对上的(0 = 没有过)
+    pub held_at: i64,
     /// 要单独拉
     pub solo: bool,
 }
@@ -340,7 +346,7 @@ impl Engine {
             _ => base.clone(),
         };
         let days = only.map_or_else(|| Clock::days_between(&from, &today), <[String]>::to_vec);
-        let dated = only.map_or_else(|| Clock::days_between(&back(self.kept(self.backfill.max(DATED_BACK))), &today), <[String]>::to_vec);
+        let dated = only.map_or_else(|| Clock::days_between(&back(self.kept(self.backfill.max(DATED_BACK))).min(from.clone()), &today), <[String]>::to_vec);
         if let Some((ds, _)) = days.first().and_then(|d| self.clock.bounds(d)) {
             p.since = if tight { ds } else { p.since.min(ds) };
         }
@@ -379,18 +385,18 @@ impl Engine {
         slips.check(format_args!("结算了没统计的轮次"), r)?;
         if only.is_none() && !tight {
             self.plan_history(st, &near, now, &mut p, &mut slips)?;
-            let r = self.follow(st, &days, &from, &base);
+            let r = self.follow(st, &days, &from, &base, now);
             slips.check(format_args!("跟到哪天了"), r)?;
         }
         Ok(p)
     }
 
     /// 记下跟到哪天了: 跟着的日子里最早的、还有市场没做完的那天(都做完了就是平时开始跟的那天)
-    fn follow(&self, st: &Store, days: &[String], from: &str, base: &str) -> rusqlite::Result<()> {
+    fn follow(&self, st: &Store, days: &[String], from: &str, base: &str, now: i64) -> rusqlite::Result<()> {
         let mut first = base;
         'days: for day in days.iter().take_while(|d| d.as_str() < base) {
-            for m in self.markets.iter().filter(|m| !m.dated()) {
-                if !st.day_mark(m.key, day)?.1 {
+            for m in &self.markets {
+                if self.behind(st, m, day, now)? {
                     first = day;
                     break 'days;
                 }
@@ -402,8 +408,28 @@ impl Engine {
         Ok(())
     }
 
+    /// 这个市场的这一天还欠着没做。按日期命名的日涨跌收盘晚(外汇周一那轮要两三天)、结算有时也晚, 不等它们:
+    /// 过完那天以后列过、结算了的都统计了就不算欠(收盘了没结算的按名字问, 不看是哪一天)
+    fn behind(&self, st: &Store, m: &Market, day: &str, now: i64) -> rusqlite::Result<bool> {
+        let (listed_at, complete) = st.day_mark(m.key, day)?;
+        if complete || !m.dated() {
+            return Ok(!complete);
+        }
+        if self.clock.bounds(day).is_some_and(|(_, de)| listed_at < de) {
+            return Ok(true);
+        }
+        let s = st.day_status(m.key, day, now)?;
+        Ok(s.fetched < s.resolved)
+    }
+
     /// 按名字问(到时间的一起问, 不分市场): 收盘了还没结算的; 收盘 10 分钟了、成交额还没核对过的
     fn plan_ask(&self, st: &Store, only: Option<&[String]>, now: i64, p: &mut Plan) -> rusqlite::Result<()> {
+        // 平台说过多久以后再来: 到时候再问
+        let until = self.ask_after.load(Ordering::Relaxed);
+        if !may_again(now, until, 600) {
+            p.next = p.next.min(until);
+            return Ok(());
+        }
         // 刚收盘、还不到 15 秒的, 到时候再来看
         if let Some(end) = st.next_close(now - SETTLE_FROM)? {
             p.next = p.next.min(end + SETTLE_FROM);
@@ -529,6 +555,7 @@ impl Engine {
 
     /// 结算了还没统计的、该补抓的、没对上该再查的。只看收盘在 `p.since` 以后的(`only` 的几天除外)
     fn plan_fetch(&self, st: &Store, only: Option<&[String]>, now: i64, p: &mut Plan) -> rusqlite::Result<()> {
+        self.catch_recovery(now);
         let (mut todo, mut again) = (Vec::new(), Vec::new());
         match only {
             Some(days) => {
@@ -694,6 +721,7 @@ impl Engine {
         }
         self.set_error(&format!("{text}失败"), &fail.msg);
         match &job.work {
+            Work::Ask(_) if fail.wait > 0 => self.ask_after.store(Clock::now() + fail.wait, Ordering::Relaxed),
             Work::Ask(_) => {}
             Work::List { market, days } => self.list_later(market, days, &fail),
             Work::Fetch(b) => self.try_later(&b.rounds, Some(&fail)),
@@ -771,11 +799,29 @@ impl Engine {
         lock(&self.round_fails).contains_key(slug)
     }
 
+    /// 这一轮从什么时候起拉到了但没对上
+    pub(super) fn held_since(&self, slug: &str) -> Option<i64> {
+        lock(&self.round_fails).get(slug).map(|r| r.held_at).filter(|t| *t > 0)
+    }
+
+    /// 成交接口整个断了一阵(一分钟以上一次也没成)、现在刚通: 断的时候没拉成的马上再来, 不用等到原来排的时间(越等越长, 最多 1 小时)
+    fn catch_recovery(&self, now: i64) {
+        let h = self.client.health().1;
+        if h.down(now, OUTAGE) {
+            self.trades_out.store(true, Ordering::Relaxed);
+        } else if h.fails == 0 && self.trades_out.swap(false, Ordering::Relaxed) {
+            lock(&self.round_fails).values_mut().filter(|r| !r.held).for_each(|r| r.next = 0);
+        }
+    }
+
     /// 没拉成(`fail`)、拉到了但没对上(None)的轮次过会儿再试: 刚收盘的 15 秒、30 秒、1 分钟 ……, 别的 1 分钟、2 分钟 …… 最多 1 小时;
     /// 平台让等更久的听平台的
     fn try_later<'a>(&self, rounds: impl IntoIterator<Item = &'a RoundRow>, fail: Option<&Fail>) {
         let now = Clock::now();
+        let out = fail.is_some() && self.client.health().1.down(now, OUTAGE);
         let mut f = lock(&self.round_fails);
+        // 接口整个断着: 都在等的话, 让这一轮早点来, 探一下通了没有(通了别的马上跟上, 见 catch_recovery)
+        let mut probe = out && !f.values().any(|x| !x.held && x.next > now && x.next <= now + PROBE);
         if f.len() >= 5000 {
             f.retain(|_, r| r.next >= now - 86_400);
         }
@@ -783,9 +829,13 @@ impl Engine {
             let e = f.entry(r.slug.clone()).or_default();
             e.n += 1;
             e.held = fail.is_none();
+            if e.held && e.held_at == 0 {
+                e.held_at = now;
+            }
             e.solo |= fail.is_some_and(|x| x.solo);
             let first = if now - r.end_ts < FRESH_SECS { 15i64 } else { 60 };
-            e.next = now + (first << (e.n - 1).min(8)).min(3600).max(fail.map_or(0, |x| x.wait));
+            let wait = (first << (e.n - 1).min(8)).min(if std::mem::take(&mut probe) { PROBE } else { 3600 });
+            e.next = now + wait.max(fail.map_or(0, |x| x.wait));
         }
     }
 
@@ -1172,6 +1222,70 @@ mod tests {
         st.conn.execute("UPDATE rounds SET volume = 25000 WHERE pay_up IS NOT NULL", []).unwrap();
         lock(&e.round_fails).clear();
         assert_eq!(sizes(now), [2, 2]);
+        drop(st);
+        rm(&db);
+    }
+
+    /// 成交接口整个断着: 等得越来越久, 但 5 分钟以内总有一轮会去探一下; 一通, 别的马上再来(没对上的照原来的时间)
+    #[test]
+    fn a_recovered_api_is_noticed_quickly() {
+        let (e, st, db) = planner("recover", &[M]);
+        let now = Clock::now();
+        let rows: Vec<RoundRow> = (0..4).map(|i| round(M, now - 40_000 - i * 14_400, 14_400, Some((1.0, 0.0)))).map(|r| {
+            st.upsert_rounds(M, std::slice::from_ref(&r), &e.clock).unwrap();
+            st.round(&r.slug).unwrap().unwrap()
+        }).collect();
+        let next = |r: &RoundRow| lock(&e.round_fails)[&r.slug].next - Clock::now();
+        let busy = Fail::from("HTTP 503".to_string());
+        // 没断过: 失败多了等一小时
+        for _ in 0..8 {
+            e.try_later(&rows[..3], Some(&busy));
+        }
+        e.try_later(&rows[3..], None);
+        e.catch_recovery(now);
+        assert!(rows[..3].iter().all(|r| next(r) > 3500));
+        // 断着: 一批里头一轮 5 分钟就再来, 别的照旧; 已经有要去探的就不用再多一轮
+        e.client.fake_outage(now - 100);
+        e.try_later(&rows[..2], Some(&busy));
+        assert!((299..=300).contains(&next(&rows[0])) && next(&rows[1]) > 3500);
+        e.try_later(&rows[1..3], Some(&busy));
+        assert!(next(&rows[1]) > 3500 && next(&rows[2]) > 3500);
+        e.catch_recovery(now);
+        assert!(next(&rows[1]) > 3500);
+        // 通了
+        e.client.fake_outage(0);
+        e.catch_recovery(now);
+        assert!(rows[..3].iter().all(|r| next(r) <= 0) && next(&rows[3]) > 50);
+        drop(st);
+        rm(&db);
+    }
+
+    /// 停机好几天再开起来: 按日期命名的日涨跌和别的市场一样, 从没做完的那天看起; 列过、结算了的都统计了才往后挪
+    #[test]
+    fn dated_markets_catch_up_after_downtime() {
+        let fx = "eurusd-updown-1d";
+        let (e, st, db) = planner("dated_catch_up", &[fx]);
+        let now = Clock::now();
+        let today = e.clock.day_of(now);
+        let back = |n: u32| Clock::first_day(&today, n).unwrap();
+        st.set_follow_from(&back(7)).unwrap();
+        let days = |e: &Engine| match &e.plan(&st, None, now).unwrap().jobs[..] {
+            [Job { work: Work::List { days, .. }, .. }] => (days[0].clone(), days.len()),
+            _ => panic!(),
+        };
+        assert_eq!(days(&e), (back(7), 7));
+        assert_eq!(st.follow_from().unwrap(), Some(back(7)));
+        // 列过了, 六天前那轮结算了、还没统计: 还从那天跟着, 拉它的成交
+        let (ds, _) = e.clock.bounds(&back(7)).unwrap();
+        let r = Round { slug: "eurusd-up-or-down-on-december-7-2026".into(), ..round(fx, ds + 6 * 3600, 86_400, Some((0.0, 1.0))) };
+        st.upsert_rounds(fx, std::slice::from_ref(&r), &e.clock).unwrap();
+        st.set_listed(fx, &Clock::days_between(&back(7), &today), now).unwrap();
+        assert_eq!(words(&e.plan(&st, None, now).unwrap().jobs), ["F1"]);
+        assert_eq!(st.follow_from().unwrap(), Some(back(7)));
+        // 统计好了: 回到平时的(前一天起)
+        st.save_round(&r.slug, (0.0, 1.0), &[], 0, &HashMap::new(), &[1]).unwrap();
+        e.plan(&st, None, now).unwrap();
+        assert_eq!(st.follow_from().unwrap(), Some(back(2)));
         drop(st);
         rm(&db);
     }

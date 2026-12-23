@@ -214,6 +214,9 @@ pub struct Listing {
     pub rounds: Vec<Round>,
     /// 名字对、但内容解不出来的轮次有几个(平常是 0; 不是 0 说明列得不全)
     pub broken: usize,
+    /// 收盘了的轮次: 解得出来的几个; 少了要用的字段的几个(也算在 broken 里)
+    ended: usize,
+    blank: usize,
 }
 
 /// 简单的令牌桶: 每秒最多 `rate` 次
@@ -316,6 +319,24 @@ impl Client {
         };
         lock(which).note(crate::clock::Clock::now(), err);
         r
+    }
+
+    /// 列轮次、按名字问, 记下成没成: 拿到了、可收盘了的一轮也解不出来的, 新收盘的轮次照样统计不了, 也算没成
+    fn note_list(&self, r: Result<Listing>) -> Result<Listing> {
+        match r {
+            Ok(l) if l.blank > 0 && l.ended == 0 => {
+                let why = ApiError::refused(format!("Gamma 返回了 {} 轮收盘了的, 都缺结算要用的字段(格式变了?)", l.blank));
+                let _ = Client::note(&self.lists, Err::<(), _>(why));
+                Ok(l)
+            }
+            r => Client::note(&self.lists, r),
+        }
+    }
+
+    /// 测试用: 装作成交接口从 `since` 起一直不通(0 = 通了)
+    #[cfg(test)]
+    pub fn fake_outage(&self, since: i64) {
+        *lock(&self.trades) = Health { ok_at: 1, bad_since: since, fails: if since > 0 { 2 } else { 0 }, err: String::new() };
     }
 
     /// 最近一天里看到的、平台说要停用的接口(页面上提示)
@@ -443,7 +464,7 @@ impl Client {
 
     /// 某个系列里, 收盘时间落在 (end_min, end_max] 的全部轮次
     pub fn rounds_ending(&self, series_id: u32, prefix: &str, end_min: i64, end_max: i64, b: &Budget) -> Result<Listing> {
-        Client::note(&self.lists, self.list_ending(series_id, prefix, end_min, end_max, b))
+        self.note_list(self.list_ending(series_id, prefix, end_min, end_max, b))
     }
 
     fn list_ending(&self, series_id: u32, prefix: &str, end_min: i64, end_max: i64, b: &Budget) -> Result<Listing> {
@@ -452,10 +473,7 @@ impl Client {
             iso(end_min + 1),
             iso(end_max)
         );
-        let mut out = self.events(&filter, &|s| s.starts_with(prefix), b)?;
-        if out.rounds.is_empty() && out.broken > 0 {
-            return Err(ApiError::refused(format!("Gamma 返回了 {} 轮, 一轮也解不出来(格式变了?): {}", out.broken, brief(&filter))));
-        }
+        let mut out = self.events(&filter, &|s| s.starts_with(prefix), b)?.readable(&filter)?;
         if out.broken > 0 {
             crate::log_ts("接口", &format!("Gamma 返回的 {} 轮里有 {} 轮解不出来: {}", out.rounds.len() + out.broken, out.broken, brief(&filter)));
         }
@@ -476,7 +494,7 @@ impl Client {
             return Ok(Vec::new());
         }
         let filter = slugs.iter().map(|s| format!("slug={}", enc(s))).collect::<Vec<_>>().join("&");
-        Client::note(&self.lists, self.events(&filter, &|s| slugs.contains(&s), b)).map(|l| l.rounds)
+        self.note_list(self.events(&filter, &|s| slugs.contains(&s), b).and_then(|l| l.readable(&filter))).map(|l| l.rounds)
     }
 
     /// 列事件, 翻到底。`filter` 是筛选条件(不带翻页参数), 只要 slug 合 `keep` 的。
@@ -636,13 +654,40 @@ impl Default for Client {
 impl Listing {
     /// 收下一页里 slug 对得上的
     fn take(&mut self, page: &[Value], keep: Keep) {
+        let now = crate::clock::Clock::now();
         for ev in page.iter().filter(|ev| ev.get("slug").and_then(Value::as_str).is_some_and(keep)) {
             match parse_event(ev) {
-                Some(r) => self.rounds.push(r),
+                Some(r) if r.end_ts > now => self.rounds.push(r),
+                Some(r) if can_settle(ev, &r) => {
+                    self.ended += 1;
+                    self.rounds.push(r);
+                }
+                Some(_) => {
+                    self.blank += 1;
+                    self.broken += 1;
+                }
                 None => self.broken += 1,
             }
         }
     }
+
+    /// 有轮次、却一轮也解不出来: 格式变了, 当成没拿到
+    fn readable(self, filter: &str) -> Result<Listing> {
+        if self.rounds.is_empty() && self.broken > 0 {
+            return Err(ApiError::refused(format!("Gamma 返回了 {} 轮, 一轮也解不出来(格式变了?): {}", self.broken, brief(filter))));
+        }
+        Ok(self)
+    }
+}
+
+/// 收盘了的一轮, 以后定得出结算价、拉得了成交吗。按哪个 condition 拉、两边的价格、收没收盘(或者结算状态)少一样(比如改名了),
+/// 这一轮就永远统计不了, 不能悄悄当成"还没结算"(真实数据里收盘了的 5 千多轮一样都不缺)
+fn can_settle(ev: &Value, r: &Round) -> bool {
+    let m = &ev["markets"][0];
+    let prices = parse_json_list(m.get("outcomePrices"));
+    let priced = prices.len() == 2 && prices.iter().all(|p| p.trim().parse::<f64>().is_ok());
+    let known = m["closed"].is_boolean() || m["resolutionStatus"].as_str().is_some_and(|s| !s.is_empty());
+    !r.condition_id.is_empty() && (r.pay.is_some() || (priced && known))
 }
 
 /// 列出来的事件里要哪些(看 slug)
@@ -1080,6 +1125,47 @@ mod tests {
     }
 
     /// 一直失败才算停了: 只失败一次的不算, 成功一次就恢复
+    /// 收盘了的轮次少了结算、拉成交要用的字段(改名了): 算解不出来, 一轮也解不出来时算接口没通; 没收盘的缺了不要紧
+    #[test]
+    fn ended_rounds_without_the_needed_fields_are_an_outage() {
+        let now = crate::clock::Clock::now() / 300 * 300;
+        let (old, open) = (now - 3600, now + 3600);
+        let ev = |start: i64, drop: &str| {
+            let mut e = event("[\"0.5\", \"0.5\"]", "");
+            e["slug"] = json!(format!("btc-updown-5m-{start}"));
+            e["markets"][0].as_object_mut().unwrap().remove(drop);
+            e
+        };
+        for (field, start, want) in [
+            ("conditionId", old, (0, 1)),
+            ("outcomePrices", old, (0, 1)),
+            ("closed", old, (0, 1)),
+            ("volume", old, (1, 0)),
+            ("clobTokenIds", old, (1, 0)),
+            ("conditionId", open, (1, 0)),
+            ("closed", open, (1, 0)),
+        ] {
+            let mut l = Listing::default();
+            l.take(&[ev(start, field)], &|_| true);
+            assert_eq!((l.rounds.len(), l.broken), want, "{field}");
+        }
+        // 没有 closed, 但写着结算了: 照样能统计
+        let mut e = ev(old, "closed");
+        e["markets"][0]["resolutionStatus"] = json!("resolved");
+        e["markets"][0]["outcomePrices"] = json!("[\"1\", \"0\"]");
+        let mut l = Listing::default();
+        l.take(&[e], &|_| true);
+        assert_eq!((l.rounds.len(), l.broken), (1, 0));
+        // 列轮次: 没收盘的照样存, 可接口算不通; 按名字问: 报错
+        let (a, b) = (ev(old, "outcomePrices"), ev(open, "outcomePrices"));
+        let f = Fake::start(move |u| Reply::json(json!({"events": if u.contains("slug=") { vec![a.clone()] } else { vec![a.clone(), b.clone()] }})));
+        let c = Client::with_bases(&f.base, &f.base);
+        let l = c.rounds_ending(1, "btc-updown-5m-", 0, 1, &quick()).unwrap();
+        assert_eq!((l.rounds.len(), l.broken, c.health().0.fails), (1, 1, 1));
+        let e = c.rounds_by_slug(&[&format!("btc-updown-5m-{old}")], &quick()).unwrap_err();
+        assert!(e.msg.contains("一轮也解不出来") && c.health().0.fails == 2, "{e:?}");
+    }
+
     #[test]
     fn health_remembers_since_when() {
         let mut h = Health::default();

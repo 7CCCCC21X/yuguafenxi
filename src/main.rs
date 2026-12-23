@@ -421,7 +421,7 @@ fn cmd_rank(a: RankArgs, client: Arc<Client>, db: PathBuf, clock: Clock, m: &'st
             eprintln!("警告: {f}");
         }
         if done.held > 0 {
-            eprintln!("有 {} 轮刚收盘、成交还没对上, 先没算在内, 过几分钟再跑一次就有了", done.held);
+            eprintln!("有 {} 轮的成交还没对上(刚收盘, 或者接口暂时没给全), 先没算在内, 过几分钟再跑一次就有了", done.held);
         }
         eprintln!("{}(这次拉了 {} 轮)", if partial { "没有同步全, 下面的数字不完整" } else { "同步完了" }, done.rounds);
     }
