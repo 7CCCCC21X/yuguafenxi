@@ -358,7 +358,7 @@ poly.example.com {
 | `GET /api/rounds?market=&day=` | 一天的轮次(兼容 `end=`) |
 | `GET /api/round?slug=` | 一轮的明细 |
 | `GET /api/versus?wallet=&market=&end=&days=[&slug=][&lite=1]` | 对手方和按价位的盈亏(给 `slug` 只看那一轮; `lite=1` 只要价位) |
-| `GET/POST /api/watch`, `GET /api/remarks`, `POST /api/remark` | 观察列表与备注名(`GET /api/watch?market=all` 是全部市场合计, `?brief=1` 只返回地址列表) |
+| `GET/POST /api/watch`, `GET /api/remarks`, `POST /api/remark` | 观察列表与备注名(`GET /api/watch?market=all` 是全部市场合计, `?brief=1` 只返回地址列表; 两个 POST 都能用 `items` 一次存一批; 取消观察时带 `"ask": true`, 写了观察备注的先不删, 把备注 `note` 给回来) |
 | `GET /api/export.csv?market=&end=&days=` | 排行榜导出(以 `= + - @ |` 开头的名字前面加 `'`, 防表格软件当成公式) |
 
 带 `wallet` 字段的对象(排行榜每一行、对手、参与者、观察列表……)查过钱包类型的会多一个 `wk`: `eoa` / `deposit` / `proxy` / `safe` / `contract` / `none`。

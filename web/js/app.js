@@ -195,9 +195,12 @@
   };
   PB.refresh = function () { render(true); };
 
+  // 观察、备注改过了: 重新读名单。页面数据里带着观察、备注的(地址页、单轮、观察列表)作废;
+  // 排行榜这些大页面的数据里没有, 画的时候现查名单, 留着不用重新下载
+  var LISTS_IN = ['address', 'round', 'watch'];
   PB.reloadLists = function () {
-    // 观察、备注改过了: 缓存的页面数据作废
-    dataCache = {}; cacheOrder = [];
+    Object.keys(dataCache).forEach(function (k) { if (LISTS_IN.indexOf(dataCache[k].view) >= 0) delete dataCache[k]; });
+    cacheOrder = cacheOrder.filter(function (k) { return dataCache[k]; });
     return Promise.all([PB.api('/api/remarks'), PB.api('/api/watch?brief=1')]).then(function (x) {
       PB.remarks = Object.assign(Object.create(null), x[0] || {});
       PB.watched = Object.create(null);
@@ -343,7 +346,7 @@
       loading = false;
       var at = hit ? hit.at : Date.now();
       if (!hit && data && !data.error) {
-        dataCache[key] = { data: data, at: at };
+        dataCache[key] = { data: data, at: at, view: c.view };
         cacheOrder = cacheOrder.filter(function (k) { return k !== key; }).concat([key]);
         // 大页面一份就好几 MB: 只留最近 4 份
         while (cacheOrder.length > 4) delete dataCache[cacheOrder.shift()];

@@ -91,6 +91,8 @@ const MAX_WATCH_NOTE_CHARS: usize = 200;
 /// 请求体上限与超时
 const LOGIN_BODY_LIMIT: usize = 4096;
 const API_BODY_LIMIT: usize = 64 * 1024;
+/// 观察列表、备注名能一次存一批: 2000 个地址、每个 200 字的备注也放得下
+const LIST_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const MAX_CONNS: usize = 256;
 /// 一个公网 IP 最多同时开几条(IPv6 按 /64 算); 反向代理、内网的不限, 那是很多人共用的
 const MAX_CONNS_PER_IP: usize = 64;
@@ -1243,7 +1245,8 @@ async fn handle_async(state: &Arc<State>, req: Request<Incoming>, peer: Option<I
         if !ctype.trim_start().starts_with("application/json") {
             return err_resp(secure, head.accept_gzip, 415, "要用 JSON 发(Content-Type: application/json)");
         }
-        match read_body_limit_async(body, API_BODY_LIMIT, BODY_READ_TIMEOUT).await {
+        let limit = if matches!(head.path.as_str(), "/api/watch" | "/api/remark") { LIST_BODY_LIMIT } else { API_BODY_LIMIT };
+        match read_body_limit_async(body, limit, BODY_READ_TIMEOUT).await {
             Ok(b) => Some(b),
             Err((code, msg)) => return err_resp(secure, head.accept_gzip, code, &msg),
         }
@@ -2156,12 +2159,19 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                 return Err(bad(format!("观察备注最多 {MAX_WATCH_NOTE_CHARS} 个字")));
             }
             let note = note_raw.to_string();
-            let remove = body.get("remove").and_then(Value::as_bool).unwrap_or(false);
+            let yes = |k: &str| body.get(k).and_then(Value::as_bool).unwrap_or(false);
             let _g = lock(&state.files);
             let mut list: Vec<WatchItem> = load_json_checked(&state.watch_path).map_err(|e| ise_log("读观察列表失败(已拒绝覆盖)", e))?;
-            if remove {
+            let (mut added, before) = (false, list.len());
+            if yes("remove") {
+                // 备注会跟着删掉。带了 ask 的: 写了备注就先不删, 把备注告诉页面, 问过了再来
+                // (在这里看而不是让页面自己看: 别的设备上刚写的备注, 开着的旧页面不知道)
+                if let Some(w) = list.iter().find(|w| w.wallet == wallet && yes("ask") && !w.note.is_empty()) {
+                    return Ok(Reply::Json(json!({"ok": true, "wallet": wallet, "added": false, "removed": false, "note": w.note, "count": before})));
+                }
                 list.retain(|w| w.wallet != wallet);
             } else if let Some(w) = list.iter_mut().find(|w| w.wallet == wallet) {
+                // 没带 note 的不动原来的备注; 带了空的是要清掉
                 if body.get("note").is_some() {
                     w.note = note;
                 }
@@ -2170,9 +2180,10 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                     return Err(bad(format!("观察列表最多 {MAX_WATCH} 个地址")));
                 }
                 list.push(WatchItem { wallet: wallet.clone(), note, added: Clock::now() });
+                added = true;
             }
             save_json(&state.watch_path, &list).map_err(|e| ise_log("保存观察列表失败", e))?;
-            Ok(Reply::Json(json!({"ok": true, "wallet": wallet, "count": list.len()})))
+            Ok(Reply::Json(json!({"ok": true, "wallet": wallet, "added": added, "removed": list.len() < before, "count": list.len()})))
         }
         (&Method::GET, "/api/remarks") => {
             let map: HashMap<String, String> = load_json_checked(&state.remarks_path).map_err(|e| ise_log("读备注失败", e))?;
@@ -2181,6 +2192,30 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
         (&Method::POST, "/api/remark") => {
             let raw = req_body.ok_or_else(|| bad("缺请求体"))?;
             let body: Value = serde_json::from_str(raw).map_err(|_| bad("要 JSON"))?;
+            // 一次存一批(导入观察列表时用): 写得不对的、放不下的跳过, 告诉页面存上几个、没存上几个
+            if let Some(items) = body.get("items").and_then(Value::as_array) {
+                if items.len() > MAX_REMARKS {
+                    return Err(bad(format!("一次最多存 {MAX_REMARKS} 个备注名")));
+                }
+                let _g = lock(&state.files);
+                let mut map: HashMap<String, String> = load_json_checked(&state.remarks_path).map_err(|e| ise_log("读备注失败(已拒绝覆盖)", e))?;
+                let (mut saved, mut failed) = (0, 0);
+                for it in items {
+                    let text = |k: &str| it.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+                    let (wallet, name) = (text("wallet").to_ascii_lowercase(), text("name"));
+                    let fits = map.contains_key(&wallet) || map.len() < MAX_REMARKS;
+                    if is_address(&wallet) && !name.is_empty() && name.chars().count() <= MAX_REMARK_CHARS && fits {
+                        map.insert(wallet, name);
+                        saved += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+                if saved > 0 {
+                    save_json(&state.remarks_path, &map).map_err(|e| ise_log("保存备注失败", e))?;
+                }
+                return Ok(Reply::Json(json!({"ok": true, "saved": saved, "failed": failed})));
+            }
             let wallet = body.get("wallet").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
             if !is_address(&wallet) {
                 return Err(bad("地址写得不对(0x 开头 42 位)"));
@@ -2697,6 +2732,41 @@ mod tests {
             assert_eq!(code, 200);
             let brief_json: Value = serde_json::from_slice(&brief_body).unwrap();
             assert_eq!(brief_json["wallets"], json!([w, w2]));
+
+            let post = |path: &str, body: String| {
+                let req = format!(
+                    "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie_val}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                async move {
+                    let (code, _, body) = http_raw(addr, &req).await;
+                    (code, serde_json::from_slice::<Value>(&body).unwrap())
+                }
+            };
+            let notes = || std::fs::read_to_string(&st.watch_path).map(|t| serde_json::from_str::<Vec<WatchItem>>(&t).unwrap().into_iter().map(|w| w.note).collect::<Vec<_>>()).unwrap();
+            // 已经在列表里的再加一次: 没带备注的不动原来的备注; 明说要清掉的才清
+            let (code, v) = post("/api/watch", json!({"wallet": w}).to_string()).await;
+            assert_eq!((code, &v["added"], notes()), (200, &json!(false), vec!["n2".to_string(), "batch".into()]));
+            // 取消观察带 ask 的: 写了备注的先不删, 把备注给回来; 没写的直接删
+            let (_, v) = post("/api/watch", json!({"wallet": w, "remove": true, "ask": true}).to_string()).await;
+            assert_eq!((&v["removed"], &v["note"], &v["count"], notes().len()), (&json!(false), &json!("n2"), &json!(2), 2));
+            let (_, v) = post("/api/watch", json!({"wallet": w, "note": ""}).to_string()).await;
+            assert_eq!((&v["added"], notes()), (&json!(false), vec![String::new(), "batch".into()]));
+            let (_, v) = post("/api/watch", json!({"wallet": w, "remove": true, "ask": true}).to_string()).await;
+            assert_eq!((&v["removed"], &v["count"], notes()), (&json!(true), &json!(1), vec!["batch".to_string()]));
+            let (_, v) = post("/api/watch", json!({"wallet": w}).to_string()).await;
+            assert_eq!((&v["added"], &v["count"]), (&json!(true), &json!(2)));
+            // 一次存一批备注名: 不对的跳过, 说清楚存上几个
+            let rems = json!({"items": [{"wallet": w, "name": "甲"}, {"wallet": w2.to_uppercase().replace("0X", "0x"), "name": " 乙 "}, {"wallet": "0x12", "name": "丙"}, {"wallet": w, "name": "长".repeat(41)}]});
+            assert_eq!(post("/api/remark", rems.to_string()).await, (200, json!({"ok": true, "saved": 2, "failed": 2})));
+            assert_eq!(remarks(&st), HashMap::from([(w.to_string(), "甲".to_string()), (w2.to_string(), "乙".to_string())]));
+            // 名单可以很长(超过 64 KB), 别的接口不行
+            let many: Vec<Value> = (0..1500).map(|i| json!({"wallet": format!("0x{i:040x}"), "note": "很长的备注".repeat(8)})).collect();
+            let many = json!({"items": many}).to_string();
+            assert!(many.len() > 3 * API_BODY_LIMIT);
+            let (code, v) = post("/api/watch", many.clone()).await;
+            assert_eq!((code, &v["added"], &v["count"]), (200, &json!(1500), &json!(1502)));
+            assert_eq!(post("/api/poke", many).await.0, 413);
 
             for slug in ["btc-updown-4h-1796619600", "sol-updown-1d-1796490000"] {
                 let (code, _, _) = http_raw(

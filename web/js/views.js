@@ -47,20 +47,22 @@
     document.body.appendChild(a); a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
   };
+  // 一个完整的地址: 前后不能还连着字母、数字(交易哈希是 0x 加 64 位, 不能截出前 40 位当地址); 前面是 %2F 这种转义的认
+  var BEFORE = '(?:^|[^0-9a-zA-Z]|%[0-9a-fA-F]{2})', ADDR = BEFORE + '(0x[0-9a-fA-F]{40})(?![0-9a-zA-Z])';
+  var TX = new RegExp(BEFORE + '0x[0-9a-fA-F]{64}(?![0-9a-zA-Z])');
   // 从输入或 Polymarket 主页链接中提取 0x 地址
   ui.extractAddress = function (text) {
     var t = (text || '').trim();
-    var m = t.match(/0x[0-9a-fA-F]{40}/);
-    return m ? m[0].toLowerCase() : t;
+    var m = t.match(new RegExp(ADDR));
+    return m ? m[1].toLowerCase() : t;
   };
   // 从多行文本 / URL / CSV 中提取全部不重复的 0x 地址
   ui.extractAddresses = function (text) {
-    var matches = (text || '').match(/0x[0-9a-fA-F]{40}/g) || [];
-    var seen = Object.create(null), out = [];
-    matches.forEach(function (w) {
-      var low = w.toLowerCase();
+    var re = new RegExp(ADDR, 'g'), seen = Object.create(null), out = [], m;
+    while ((m = re.exec(text || ''))) {
+      var low = m[1].toLowerCase();
       if (!seen[low]) { seen[low] = true; out.push(low); }
-    });
+    }
     return out;
   };
   // 地址(带备注名 / 昵称), 点了去地址页; opts.market 可指定落点市场
@@ -156,6 +158,7 @@
   // 填的地址哪里不对(0x 开头的才检查); 没问题返回 null
   ui.addrProblem = function (text) {
     var t = (text || '').trim();
+    if (TX.test(t)) return '这是交易哈希(0x 加 64 位), 不是地址(0x 加 40 位)';
     if (!/^0x/i.test(t)) return null;
     if (t.length !== 42) return '地址长度不对: 现在 ' + t.length + ' 位, 应该是 42 位(0x 加 40 个字符), 看看是不是少复制了';
     if (!/^0x[0-9a-fA-F]{40}$/.test(t)) return '地址里有不是 0-9、a-f 的字符';
@@ -217,11 +220,16 @@
     }));
   };
 
-  // 弹窗键盘焦点锁(Tab / Shift+Tab 仅在弹窗内循环) + Escape 关闭
+  // 弹窗键盘焦点锁(Tab / Shift+Tab 仅在弹窗内循环) + Escape 关闭; 按浏览器"返回"(手机上滑一下)只关弹窗, 不离开这一页
   var modalSeq = 0;
   function mountModal(dialog, focusEl) {
     var prevFocus = document.activeElement;
     var downOnBg = false;
+    // 打开时多记一条同样地址的历史: 返回先退掉它; 用按钮关的, 自己退回去
+    var pushed = false;
+    try { history.pushState({ modal: true }, ''); pushed = true; } catch (e) { /* 限频: 那就没有这一条 */ }
+    function onPop() { pushed = false; close(); }
+    window.addEventListener('popstate', onPop);
     var bg = h('div.modal-bg', {
       onpointerdown: function (e) { downOnBg = e.target === bg; },
       onclick: function (e) { if (downOnBg && e.target === bg) close(); }
@@ -240,8 +248,11 @@
       }
     }
     function close() {
+      if (!bg.parentNode) return;
+      window.removeEventListener('popstate', onPop);
       document.removeEventListener('keydown', onKey);
-      if (bg.parentNode) bg.parentNode.removeChild(bg);
+      bg.parentNode.removeChild(bg);
+      if (pushed) history.back();
       if (prevFocus && prevFocus.focus) try { prevFocus.focus(); } catch (e) { /* ignore */ }
     }
     document.addEventListener('keydown', onKey);
@@ -313,6 +324,25 @@
       opts.message ? h('p.modal-text', opts.message) : null,
       h('div.modal-actions', cancelBtn, okBtn));
     close = mountModal(box, cancelBtn);
+  };
+
+  // 问一声再取消观察(观察备注会一起删掉)。done: 取消掉以后接着做什么
+  ui.askUnwatch = function (wallet, name, note, done) {
+    ui.confirmModal({
+      title: '取消观察',
+      message: h('span', '确定不再观察 ', h('b', ui.displayName(wallet, name) || fmt.addr(wallet)), ' 吗? 所有市场都不再标 ★。',
+        note ? [h('br'), '它的观察备注会一起删掉, 找不回来: ', h('b', note)] : null),
+      confirmText: '确认取消',
+      cancelText: '再想想',
+      danger: true,
+      onConfirm: function () { return PB.api('/api/watch', { method: 'POST', body: { wallet: wallet, remove: true } }).then(done); }
+    });
+  };
+  // 点 ★ 取消观察: 没写备注的直接取消; 写了的服务端先不删, 问过再删
+  ui.unwatch = function (wallet, name, done) {
+    return PB.api('/api/watch', { method: 'POST', body: { wallet: wallet, remove: true, ask: true } }).then(function (r) {
+      if (r.note) ui.askUnwatch(wallet, name, r.note, done); else return done();
+    });
   };
 
   // 批量加入观察列表弹窗(支持多行地址、Polymarket URL、CSV 粘贴自动提取)
@@ -622,17 +652,13 @@
               if (btn.disabled) return;
               btn.disabled = true;
               var was = !!PB.watched[r.wallet];
-              PB.api('/api/watch', { method: 'POST', body: { wallet: r.wallet, remove: was } })
-                .then(function () {
-                  if (was) delete PB.watched[r.wallet]; else PB.watched[r.wallet] = true;
-                  btn.classList.toggle('on', !was);
-                  btn.textContent = !was ? '★' : '☆';
-                  btn.title = !was ? '点击取消观察' : '点击加入观察列表';
-                  btn.disabled = false;
-                  PB.toast(was ? '已取消观察' : '已加入观察列表');
-                  return PB.reloadLists();
-                })
-                .then(function () {
+              function changed() {
+                if (was) delete PB.watched[r.wallet]; else PB.watched[r.wallet] = true;
+                btn.classList.toggle('on', !was);
+                btn.textContent = !was ? '★' : '☆';
+                btn.title = !was ? '点击取消观察' : '点击加入观察列表';
+                PB.toast(was ? '已取消观察' : '已加入观察列表');
+                return PB.reloadLists().then(function () {
                   if (!el.isConnected) return;
                   if (watchBox.firstChild.checked) apply();
                   else {
@@ -643,8 +669,12 @@
                       if (whoCell) whoCell.replaceWith(ui.who(r.wallet, r.name));
                     }
                   }
-                })
-                .catch(function (err) { btn.disabled = false; PB.toast((err && err.message) || '操作失败', true); });
+                });
+              }
+              (was ? ui.unwatch(r.wallet, r.name, changed)
+                : PB.api('/api/watch', { method: 'POST', body: { wallet: r.wallet } }).then(changed))
+                .catch(function (err) { PB.toast((err && err.message) || '操作失败', true); })
+                .then(function () { btn.disabled = false; });
             }
           }, on ? '★' : '☆');
           return btn;
@@ -1153,8 +1183,10 @@
       var watchBtn = h('button', { type: 'button', onclick: function () {
         if (watchBtn.disabled) return;
         watchBtn.disabled = true;   // 请求回来之前别让连点再发一次
-        PB.api('/api/watch', { method: 'POST', body: { wallet: d.wallet, remove: d.watched } }).then(function () { PB.toast(d.watched ? '已从观察列表移除' : '已加入观察列表'); return PB.reloadLists(); }).then(PB.refresh)
-          .catch(function (err) { watchBtn.disabled = false; PB.toast(err.message, true); });
+        function changed() { PB.toast(d.watched ? '已取消观察' : '已加入观察列表'); return PB.reloadLists().then(PB.refresh); }
+        (d.watched ? ui.unwatch(d.wallet, d.name, changed) : PB.api('/api/watch', { method: 'POST', body: { wallet: d.wallet } }).then(changed))
+          .catch(function (err) { PB.toast(err.message, true); })
+          .then(function () { watchBtn.disabled = false; });
       } }, d.watched ? '★ 取消观察' : '☆ 观察');
       var remarkBtn = h('button', { type: 'button', onclick: function () {
         ui.editModal({
@@ -3023,10 +3055,11 @@
           try { parsed = JSON.parse(String(reader.result || '')); } catch (e) { PB.toast('JSON 文件解析失败', true); return; }
           var rawList = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.items) ? parsed.items : null);
           if (!rawList || !rawList.length) { PB.toast('JSON 里没有找到可导入的地址列表', true); return; }
-          var items = [], remList = [];
+          var items = [], remList = [], bad = 0;
           rawList.forEach(function (it) {
-            var w = typeof it === 'string' ? ui.extractAddress(it) : ui.extractAddress(it && it.wallet);
-            if (!/^0x[0-9a-f]{40}$/.test(w)) return;
+            var raw = typeof it === 'string' ? it : it && it.wallet;
+            var w = ui.extractAddress(typeof raw === 'string' ? raw : '');
+            if (!/^0x[0-9a-f]{40}$/.test(w)) { bad++; return; }
             var n = it && typeof it.note === 'string' ? it.note.trim().slice(0, 200) : '';
             items.push(n ? { wallet: w, note: n } : { wallet: w });
             var rm = it && typeof it.remark === 'string' ? it.remark.trim().slice(0, 40) : '';
@@ -3035,14 +3068,14 @@
           if (!items.length) { PB.toast('JSON 里没有合法的 0x 地址', true); return; }
           PB.api('/api/watch', { method: 'POST', body: { items: items } })
             .then(function (res) {
-              return remList.reduce(function (p, rm) {
-                return p.then(function () { return PB.api('/api/remark', { method: 'POST', body: rm }).catch(function () {}); });
-              }, Promise.resolve()).then(function () { return res; });
+              var said = '导入完成: 新增 ' + (res.added || 0) + ' · 更新备注 ' + (res.updated || 0) + (bad ? ' · ' + bad + ' 条不是地址, 跳过了' : '');
+              if (!remList.length) return { text: said, bad: false };
+              // 备注名是另外存的: 没存上的要说, 不能算在"完成"里
+              return PB.api('/api/remark', { method: 'POST', body: { items: remList } }).then(function (x) {
+                return { text: said + ' · 备注名存上 ' + x.saved + ' 个' + (x.failed ? ', ' + x.failed + ' 个没存上(备注名存满了)' : ''), bad: x.failed > 0 };
+              }, function (err) { return { text: said + ' · 备注名没存上: ' + err.message, bad: true }; });
             })
-            .then(function (res) {
-              PB.toast('导入完成: 新增 ' + (res.added || 0) + ' · 更新 ' + (res.updated || 0) + (remList.length ? ' · 同步备注名 ' + remList.length : ''));
-              return PB.reloadLists();
-            })
+            .then(function (x) { PB.toast(x.text, x.bad); return PB.reloadLists(); })
             .then(PB.refresh)
             .catch(function (err) { PB.toast((err && err.message) || '导入失败', true); });
         };
@@ -3067,8 +3100,10 @@
         if (w !== addr.value.trim()) addr.value = w;
         var bad = ui.addrProblem(w);
         if (bad) { PB.toast(bad, true); return; }
-        PB.api('/api/watch', { method: 'POST', body: { wallet: w, note: note.value.trim() } })
-          .then(function () { PB.toast('已加入观察列表'); return PB.reloadLists(); }).then(PB.refresh)
+        // 备注没填就不带: 已经在列表里的, 原来的备注不会被清掉
+        var n = note.value.trim();
+        PB.api('/api/watch', { method: 'POST', body: n ? { wallet: w, note: n } : { wallet: w } })
+          .then(function (res) { PB.toast(res.added ? '已加入观察列表' : n ? '已经在观察列表里, 备注改好了' : '已经在观察列表里了'); return PB.reloadLists(); }).then(PB.refresh)
           .catch(function (err) { PB.toast(err.message, true); });
       } }, addr, note, h('button.primary', { type: 'submit' }, '加入观察'), batchBtn, h('span.grow'), exportBtn, importBtn, fileInput));
       // 点一行: 全部市场时去它盈亏最大的那个市场的地址页
@@ -3147,17 +3182,7 @@
             h('a.small.button.hide-s', { href: PB.link('versus', r.wallet), title: '查看这个地址的对手方' }, '对手方'),
             h('button.small', { type: 'button', onclick: function (e) {
               e.stopPropagation();
-              ui.confirmModal({
-                title: '移除观察地址',
-                message: '确定从观察列表移除 ' + (ui.displayName(r.wallet, r.name) || fmt.addr(r.wallet)) + '？移除后在所有市场都不再标记为观察。',
-                confirmText: '确认移除',
-                danger: true,
-                onConfirm: function () {
-                  return PB.api('/api/watch', { method: 'POST', body: { wallet: r.wallet, remove: true } })
-                    .then(function () { PB.toast('已从观察列表移除'); return PB.reloadLists(); })
-                    .then(PB.refresh);
-                }
-              });
+              ui.askUnwatch(r.wallet, r.name, r.note, function () { PB.toast('已从观察列表移除'); return PB.reloadLists().then(PB.refresh); });
             } }, '移除'));
         } });
       el.appendChild(ui.table(cols, d.rows, { id: all ? 'all' : 'cur', sortKey: 'pnl', empty: '还没有观察的地址; 在上面填一个、点"批量加入"，或在排行榜点 ☆ 收藏', rowClick: open }));
