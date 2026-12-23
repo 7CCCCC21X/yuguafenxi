@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use crate::api::{Budget, Client, Fill};
 use crate::audit::Audit;
-use crate::chain::Rpc;
+use crate::chain::{Kinds, Rpc};
 use crate::clock::Clock;
 use crate::disk::{Disk, Room};
 use crate::live::{Live, LiveErr, LiveRound};
@@ -210,7 +210,7 @@ pub struct Engine {
     /// 查钱包类型用的 Polygon RPC(None = 不查)
     pub rpc: Option<Rpc>,
     /// 查过的钱包类型(地址 → 类型), 第一次用时从缓存读
-    kinds: RwLock<Option<Arc<HashMap<String, String>>>>,
+    kinds: RwLock<Option<Arc<Kinds>>>,
     /// 页面上现查没查出来的地址 → 时间(10 分钟内不再现查)
     kind_misses: Mutex<HashMap<String, i64>>,
     /// 排好的活(见 plan.rs)
@@ -748,7 +748,7 @@ impl Engine {
     }
 
     /// 已经查过的钱包类型(地址 → eoa / deposit / proxy / safe / contract / none)
-    pub fn wallet_kinds(&self) -> Arc<HashMap<String, String>> {
+    pub fn wallet_kinds(&self) -> Arc<Kinds> {
         if let Some(m) = self.kinds.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return m.clone();
         }
@@ -771,10 +771,8 @@ impl Engine {
             let mut w = self.kinds.write().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = w.as_mut() {
                 let m = Arc::make_mut(m);
-                for (wl, k) in found.iter().filter(|(_, k)| *k != "error") {
-                    if m.len() < 200_000 || m.contains_key(wl) {
-                        m.insert(wl.clone(), k.to_string());
-                    }
+                for (wl, k) in found {
+                    m.insert(wl, k);
                 }
             }
         }
@@ -863,7 +861,7 @@ impl Engine {
     }
 
     /// 页面上要显示的地址里还没查过的, 马上查(最多 50 个, 保留输入顺序优先; 超时短、不重试; 查不了的 10 分钟内不再现查)
-    pub fn kinds_now(&self, wallets: &[&str]) -> Arc<HashMap<String, String>> {
+    pub fn kinds_now(&self, wallets: &[&str]) -> Arc<Kinds> {
         let known = self.wallet_kinds();
         let Some(rpc) = self.rpc.as_ref() else { return known };
         let now = Clock::now();
@@ -879,7 +877,7 @@ impl Engine {
                     continue;
                 }
                 let wl = w.to_ascii_lowercase();
-                if known.contains_key(&wl) || miss.get(&wl).map(|at| now - *at < 600).unwrap_or(false) || !seen.insert(wl.clone()) {
+                if known.get(&wl).is_some() || miss.get(&wl).map(|at| now - *at < 600).unwrap_or(false) || !seen.insert(wl.clone()) {
                     continue;
                 }
                 out.push(wl);
@@ -1280,9 +1278,7 @@ mod tests {
             e.remember_kinds(&st, &[(WA.to_string(), "eoa"), (WB.to_string(), "safe")]).unwrap();
         }
         let got = e.kinds_now(&["not-addr", WA, WA, WB]);
-        assert_eq!(got.get(WA).map(String::as_str), Some("eoa"));
-        assert_eq!(got.get(WB).map(String::as_str), Some("safe"));
-        assert!(!got.contains_key("not-addr"));
+        assert_eq!((got.get(WA), got.get(WB), got.get("not-addr")), (Some("eoa"), Some("safe"), None));
     }
 
     /// 外汇的一轮: slug 里写的是收盘那天

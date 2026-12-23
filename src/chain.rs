@@ -52,6 +52,29 @@ pub fn classify(code: &str, nonce: u64) -> &'static str {
     "contract"
 }
 
+/// 查过的地址都是什么类型。几十万个地址一直留在内存里, 所以存得小: 一个二十几个字节
+#[derive(Debug, Clone, Default)]
+pub struct Kinds(HashMap<[u8; 20], u8>);
+
+const CODES: [&str; 6] = ["eoa", "deposit", "proxy", "safe", "contract", "none"];
+
+impl Kinds {
+    fn key(wallet: &str) -> Option<[u8; 20]> {
+        let mut k = [0; 20];
+        hex::decode_to_slice(wallet.strip_prefix("0x")?, &mut k).ok()?;
+        Some(k)
+    }
+    pub fn get(&self, wallet: &str) -> Option<&'static str> {
+        self.0.get(&Self::key(wallet)?).map(|i| CODES[*i as usize])
+    }
+    /// 不认识的类型(没查出来的 "error")不记
+    pub fn insert(&mut self, wallet: &str, kind: &str) {
+        if let (Some(k), Some(i)) = (Self::key(wallet), CODES.iter().position(|c| *c == kind)) {
+            self.0.insert(k, i as u8);
+        }
+    }
+}
+
 /// 中文名(导出 CSV、接口里用)
 pub fn name(kind: &str) -> &'static str {
     match kind {
@@ -178,19 +201,27 @@ impl Rpc {
         let codes = self.batch("eth_getCode", &ws, quick)?;
         // 没有代码的再看发没发过交易(没部署的平台钱包也没有代码, 但它自己从不发交易)
         let empty: Vec<&str> = ws.iter().copied().filter(|w| codes.get(*w).map(|c| c.trim_start_matches("0x").is_empty()).unwrap_or(false)).collect();
-        let nonces = if empty.is_empty() { HashMap::new() } else { self.batch("eth_getTransactionCount", &empty, quick)? };
+        let nonces: HashMap<&str, u64> = if empty.is_empty() {
+            HashMap::new()
+        } else {
+            let got = self.batch("eth_getTransactionCount", &empty, quick)?;
+            empty.iter().filter_map(|w| Some((*w, u64::from_str_radix(got.get(*w)?.trim_start_matches("0x"), 16).ok()?))).collect()
+        };
+        // 发过交易的多半是私钥地址。但合约一建好也算发过一笔, 而上面问代码那一下可能正好还没建好: 再问一次代码, 免得一直标成 API 用户
+        let sent: Vec<&str> = empty.iter().copied().filter(|w| nonces.get(w).is_some_and(|n| *n > 0)).collect();
+        let again = if sent.is_empty() { HashMap::new() } else { self.batch("eth_getCode", &sent, quick)? };
         for w in ws {
-            let Some(code) = codes.get(w) else { continue };
-            let bare = code.trim_start_matches("0x");
-            let nonce = if bare.is_empty() {
-                match nonces.get(w).and_then(|n| u64::from_str_radix(n.trim_start_matches("0x"), 16).ok()) {
-                    Some(n) => n,
+            let kind = match (codes.get(w), nonces.get(w)) {
+                (None, _) => continue,
+                (Some(c), _) if !c.trim_start_matches("0x").is_empty() => classify(c, 0),
+                (_, None) => continue,
+                (_, Some(0)) => classify("", 0),
+                (_, Some(n)) => match again.get(w) {
+                    Some(c) => classify(c, *n),
                     None => continue,
-                }
-            } else {
-                0
+                },
             };
-            out.push((w.to_string(), classify(code, nonce)));
+            out.push((w.to_string(), kind));
         }
         Ok(())
     }
@@ -224,6 +255,49 @@ mod tests {
         assert_eq!(classify("0x", 0), "none");
         // EIP-7702 委托过的私钥地址
         assert_eq!(classify("0xef010063c0c19a282a1b52b07dd5a65b58948a07dae32b", 0), "eoa");
+    }
+
+    /// 问代码的时候合约还没建好、问交易数的时候建好了: 不能标成私钥地址
+    #[test]
+    fn wallet_deployed_between_two_questions() {
+        use crate::fake::{Fake, Reply, WA, WB, WC};
+        let asked = std::sync::Mutex::new(HashMap::<String, u32>::new());
+        let f = Fake::with_body(move |_, body| {
+            let v: Value = serde_json::from_str(body).unwrap();
+            let rows = v.as_array().unwrap().iter().map(|q| {
+                let (w, m) = (q["params"][0].as_str().unwrap(), q["method"].as_str().unwrap());
+                let mut asked = asked.lock().unwrap();
+                let n = asked.entry(format!("{m} {w}")).or_default();
+                *n += 1;
+                let r = match (m, w) {
+                    ("eth_getTransactionCount", WC) => "0x0",
+                    ("eth_getTransactionCount", _) => "0x1",
+                    // WB: 第二次问才有代码
+                    (_, WB) if *n > 1 => MAGIC,
+                    _ => "0x",
+                };
+                json!({"jsonrpc": "2.0", "id": q["id"], "result": r})
+            });
+            Reply::json(rows.collect())
+        });
+        let ws = [WA, WB, WC].map(String::from);
+        let (got, err) = Rpc::new(&f.base).kinds(&ws, true);
+        assert_eq!((got, err), (vec![(ws[0].clone(), "eoa"), (ws[1].clone(), "proxy"), (ws[2].clone(), "none")], None));
+        assert_eq!(f.seen().len(), 3);
+    }
+
+    #[test]
+    fn kinds_are_kept_by_address() {
+        let a = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
+        let mut k = Kinds::default();
+        k.insert(a, "safe");
+        k.insert("0x1111111111111111111111111111111111111111", "error");
+        k.insert("bob", "eoa");
+        assert_eq!((k.get(a), k.get(&a.to_uppercase().replace("0X", "0x"))), (Some("safe"), Some("safe")));
+        assert_eq!((k.get("0x1111111111111111111111111111111111111111"), k.get("bob"), k.get("0x12")), (None, None, None));
+        for c in CODES {
+            assert!(!name(c).is_empty());
+        }
     }
 
     #[test]

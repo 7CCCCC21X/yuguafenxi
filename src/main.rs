@@ -105,13 +105,13 @@ struct WebArgs {
     #[arg(long, env = "POLY_WEB_PASSWORD_FILE")]
     password_file: Option<PathBuf>,
     /// 对外开放但不要密码(前面已经另有访问控制时才用)
-    #[arg(long, env = "POLY_WEB_NO_PASSWORD", default_value_t = false)]
+    #[arg(long, env = "POLY_WEB_NO_PASSWORD", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
     no_password: bool,
     /// 只看缓存, 不在后台拉新数据
     #[arg(long, default_value_t = false)]
     offline: bool,
     /// 查钱包类型(是不是私钥地址 / API 用户)用的 Polygon RPC; 设成 off 不查
-    #[arg(long, env = "POLY_RPC", default_value = chain::DEFAULT_RPC)]
+    #[arg(long, env = "POLY_RPC", default_value = chain::DEFAULT_RPC, hide_env_values = true)]
     rpc: String,
     /// 缓存只留最近几天(页面正在看的不删); 0 = 一直留着
     #[arg(long, env = "POLY_KEEP_DAYS", default_value_t = 0)]
@@ -210,7 +210,9 @@ fn load_env() {
             }
         }
     }
-    let empty: Vec<String> = std::env::vars().filter(|(k, v)| (k.starts_with("POLY_") || k == "PORT") && v.trim().is_empty()).map(|(k, _)| k).collect();
+    // 别的程序的环境变量里可能有不是文字的内容, 不能用 env::vars()(碰到就崩)
+    let ours = |k: &std::ffi::OsStr| k.to_str().is_some_and(|k| k.starts_with("POLY_") || k == "PORT");
+    let empty: Vec<_> = std::env::vars_os().filter(|(k, v)| ours(k) && v.to_str().is_some_and(|v| v.trim().is_empty())).map(|(k, _)| k).collect();
     for k in empty {
         std::env::remove_var(k);
     }

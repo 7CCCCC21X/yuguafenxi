@@ -45,6 +45,11 @@ pub struct Fake {
 impl Fake {
     /// `answer` 收到的是请求地址(路径 + 参数, 没有解码)
     pub fn start(answer: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Fake {
+        Fake::with_body(move |u, _| answer(u))
+    }
+
+    /// `answer` 收到的是请求地址和请求体
+    pub fn with_body(answer: impl Fn(&str, &str) -> Reply + Send + Sync + 'static) -> Fake {
         let ln = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = ln.local_addr().unwrap();
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -83,19 +88,25 @@ impl Drop for Fake {
     }
 }
 
-fn serve(mut s: TcpStream, seen: &Mutex<Vec<String>>, answer: &(dyn Fn(&str) -> Reply + Send + Sync)) {
+fn serve(mut s: TcpStream, seen: &Mutex<Vec<String>>, answer: &(dyn Fn(&str, &str) -> Reply + Send + Sync)) {
     let mut buf = Vec::new();
     let mut part = [0u8; 4096];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+    let (head, body) = loop {
+        let text = String::from_utf8_lossy(&buf).to_string();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let len = head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok()).unwrap_or(0usize);
+            if body.len() >= len {
+                break (head.to_string(), body.to_string());
+            }
+        }
         match s.read(&mut part) {
             Ok(0) | Err(_) => return,
             Ok(n) => buf.extend_from_slice(&part[..n]),
         }
-    }
-    let head = String::from_utf8_lossy(&buf).to_string();
+    };
     let target = head.split_whitespace().nth(1).unwrap_or("/").to_string();
     lock(seen).push(target.clone());
-    let r = answer(&target);
+    let r = answer(&target, &body);
     let mut out = format!("HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n", r.status, r.body.len());
     for (k, v) in &r.headers {
         out.push_str(&format!("{k}: {v}\r\n"));

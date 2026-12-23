@@ -23,7 +23,7 @@
 
 ### 1. 编译出 `poly`
 
-装好 [Rust](https://rustup.rs)(1.85 及以上)和 C 编译器(Debian / Ubuntu: `sudo apt install build-essential cmake`; macOS: `xcode-select --install`),
+装好 [Rust](https://rustup.rs)(1.89 及以上)和 C 编译器(Debian / Ubuntu: `sudo apt install build-essential cmake`; macOS: `xcode-select --install`),
 在仓库目录里执行一次:
 
 ```bash
@@ -279,8 +279,8 @@ BTC / ETH / SOL / XRP 那 20 个市场一天一百多万条, 二三十 MB; 后�
 | `--keep-days` | `POLY_KEEP_DAYS` | `0` | 缓存只留最近几天(页面正在看的、还有轮次没收盘的不删); `0` 一直留着(见下面"要多大的盘") |
 | `--web-threads` | `POLY_WEB_THREADS` | `16` | 网页服务处理线程数(2–64) |
 | | `POLY_CACHE_MB` | `96` | 网页大查询的缓存最多占多少内存(MB, 16–512): 算好的合计和压缩好的响应各不超过这么多 |
-| | `POLY_ALLOWED_HOSTS` | 无 | 只监听本机时, 默认只接受 Host 是 `127.0.0.1` / `localhost` 的请求(防 DNS 重绑定); 对外开放或从反向代理访问时建议把域名填在这里, 逗号分隔, `*` 不检查 |
-| | `POLY_TRUST_PROXY_CIDRS` | 无 | 受信任反向代理的网段(用于识别真实客户端 IP 和 HTTPS): 仅在确认前面有反代时填写(如 Railway 可填 `100.64.0.0/10` 或 `private`), 或逗号分隔 CIDR |
+| | `POLY_ALLOWED_HOSTS` | 无 | 只监听本机时, 默认只接受 Host 是 `127.0.0.1` / `localhost` 的请求(防 DNS 重绑定); 对外开放或从反向代理访问时建议把域名填在这里, 逗号分隔(带 `https://` 的也认), `*` 不检查。写得不对启动时会报错 |
+| | `POLY_TRUST_PROXY_CIDRS` | 无 | 受信任反向代理的网段, 逗号分隔(用于识别真实客户端 IP 和 HTTPS): 仅在确认前面有反代时填写(Railway 填 `100.64.0.0/10`, 自己的反代填 `private` = 全部内网网段) |
 | | `POLY_COOKIE_SECURE` | 否 | 强制给登录 Cookie 加 `Secure` 标志并下发 HSTS(HTTPS 反代下推荐) |
 | `--series` | `POLY_SERIES` | 全部 | 全局参数, 管哪些市场 |
 | `--cache-dir` | `POLY_CACHE_DIR` | `cache` | 全局参数 |
@@ -301,15 +301,28 @@ BTC / ETH / SOL / XRP 那 20 个市场一天一百多万条, 二三十 MB; 后�
 
 ### 部署到服务器
 
-仓库里带了 [Dockerfile](Dockerfile)。镜像里只有 `poly` 一个程序, 以非 root 用户 `poly` 运行, 缓存、观察列表、备注名、会话都放在 `/data`(直接 `docker run` 默认不信任代理伪造头; 若挂在反向代理后请按需设 `POLY_TRUST_PROXY_CIDRS`):
+仓库里带了 [Dockerfile](Dockerfile)。镜像里只有 `poly` 一个程序, 以非 root 用户 `poly` 运行, 缓存、观察列表、备注名、会话都放在 `/data`。
+
+**自己的服务器**: 看板自己只有 HTTP, 直接对外开放的话密码在网上是明文传的。所以只让本机能连(`127.0.0.1:`), 前面放一个带 HTTPS 的反向代理:
 
 ```bash
 docker build -t poly .
-docker run -d --name poly -p 8787:8787 -v poly-data:/data \
-  -e POLY_WEB_PASSWORD='换成你自己的长密码' poly
+docker run -d --name poly --restart unless-stopped -p 127.0.0.1:8787:8787 -v poly-data:/data \
+  -e POLY_WEB_PASSWORD='换成你自己的长密码' -e POLY_TRUST_PROXY_CIDRS=private poly
 ```
 
-**Railway**: 新建项目选这个仓库, 它会自动用 Dockerfile 构建(启动命令留空); 在 Variables 里加 `POLY_WEB_PASSWORD`(建议加 `POLY_TRUST_PROXY_CIDRS=100.64.0.0/10`、`POLY_COOKIE_SECURE=true`, 可选加 `POLY_ALLOWED_HOSTS=你的域名`),
+反向代理用 [Caddy](https://caddyserver.com) 最省事, 证书自动申请, 配置只要这几行:
+
+```
+poly.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+`POLY_TRUST_PROXY_CIDRS` 是告诉看板"从这些网段来的是反向代理": 这样才认得出每个人真实的 IP(登录输错几次密码是按 IP 算的)和外面用的是 HTTPS。
+前面有反向代理却忘了设, 登录以后页面顶上会提醒。
+
+**Railway**(自带 HTTPS): 新建项目选这个仓库, 它会自动用 Dockerfile 构建(启动命令留空); 在 Variables 里加 `POLY_WEB_PASSWORD` 和 `POLY_TRUST_PROXY_CIDRS=100.64.0.0/10`(建议再加 `POLY_ALLOWED_HOSTS=你的域名`),
 再加一个 Volume 挂到 `/data`(不挂的话每次重新部署都要从头拉数据, 观察列表也会丢)。
 健康检查用 `/healthz`(程序还活着就是 200)。想多补几天就加 `POLY_BACKFILL=7`。
 
@@ -325,6 +338,8 @@ docker run -d --name poly -p 8787:8787 -v poly-data:/data \
 - 密码用 PBKDF2-HMAC-SHA256(10 万轮随机盐)校验; 登录后由操作系统真随机数签发会话令牌(30 天过期, 最多 64 个活跃会话, 仅 `POST /logout` 退出即作废)。
   令牌按当前密码绑定后以 `0600` 权限存在 `sessions.json`: 正常重启不踢人, 更换 `POLY_WEB_PASSWORD` 后旧会话立刻全部失效。
 - 同一个客户端 IP(IPv6 按 `/64` 归并; 在受信任反向代理后从右往左识别真实 IP)输错 8 次密码后锁定 10 分钟, 登录成功自动清零。
+  没有全站合计的上限: 有的话, 别人故意一直输错就能让你也登录不了。
+- 最多同时 256 条连接, 一个公网 IP 最多 64 条; 慢慢发请求、收不下数据的连接很快断开。
 - 全站下发严格 `Content-Security-Policy`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`(HTTPS 下另带 `HSTS` 与 `Secure` Cookie)。
 - 写接口(`POST /api/*`)只收 `application/json`, 校验 `Origin`/`Referer`/`Sec-Fetch-Site` 与协议; `/api/*` 同时拒绝跨站 `GET`(`Sec-Fetch-Site: cross-site`)。
 - 看板只读公开数据, 没有任何能动资金的操作。

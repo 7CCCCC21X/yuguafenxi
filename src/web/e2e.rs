@@ -9,8 +9,10 @@
 //! | DOGE 00:15 | Up | C 卖 10 Up @0.3, B 挂单买 10 Up | B 7、C −7.147 |
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 use super::*;
 use crate::api::Client;
@@ -266,4 +268,102 @@ fn memo_keeps_within_its_budget() {
     assert!(m.get::<String>("b", "1").is_none() && m.get::<String>("a", "1").is_some() && m.get::<u32>("c", "1").is_some());
     m.put("c".into(), "2".into(), 101, Arc::new(4u32));
     assert!(m.get::<u32>("c", "1").is_none() && m.get::<u32>("c", "2").is_none() && m.get::<String>("a", "1").is_some());
+}
+
+/// 起一条连接, 返回浏览器那一头
+fn dial(st: &Arc<State>, crowded: &Arc<AtomicBool>, stop: &watch::Sender<bool>) -> DuplexStream {
+    let (here, there) = tokio::io::duplex(4096);
+    let crowded = crowded.clone();
+    tokio::spawn(serve_conn(there, st.clone(), "203.0.113.5".parse().unwrap(), move || crowded.load(Ordering::Relaxed), stop.subscribe()));
+    here
+}
+
+/// 收一个完整的响应; 隔多久收 1 KB
+async fn reply(c: &mut DuplexStream, every: Duration) -> std::io::Result<Vec<u8>> {
+    let (mut got, mut b) = (Vec::new(), [0; 1024]);
+    loop {
+        tokio::time::sleep(every).await;
+        let n = c.read(&mut b).await?;
+        got.extend_from_slice(&b[..n]);
+        let head = got.windows(4).position(|w| w == b"\r\n\r\n").map(|i| (i + 4, String::from_utf8_lossy(&got[..i]).to_ascii_lowercase()));
+        let len = head.and_then(|(i, h)| Some(i + h.split("content-length: ").nth(1)?.lines().next()?.parse::<usize>().ok()?));
+        if n == 0 || len.is_some_and(|l| got.len() >= l) {
+            return if len == Some(got.len()) { Ok(got) } else { Err(std::io::ErrorKind::UnexpectedEof.into()) };
+        }
+    }
+}
+
+/// 过多久对方断开(秒)
+async fn closed(c: &mut DuplexStream) -> u64 {
+    let (t, mut b) = (tokio::time::Instant::now(), [0; 4096]);
+    while c.read(&mut b).await.is_ok_and(|n| n > 0) {}
+    t.elapsed().as_secs()
+}
+
+/// 两次请求之间空着不断开(页面每 6 秒问一次, 不用每次重新连); 不发请求的、慢慢发的、收不下数据的很快断开。
+/// 时间是假的, 不用真的等
+#[test]
+fn connections_are_kept_between_requests() {
+    let dir = Dir(std::env::temp_dir().join(format!("poly_conn_{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let st = state(&dir.0, "http://127.0.0.1:9", &["btc-updown-5m"]);
+    let s = Duration::from_secs;
+    let ask = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+    rt.block_on(async {
+        let (crowded, (stop, _keep)) = (Arc::new(AtomicBool::new(false)), watch::channel(false));
+        // 隔 6 秒、隔一分钟再问, 还是这一条; 空够 65 秒才断
+        let mut c = dial(&st, &crowded, &stop);
+        for gap in [0, 6, 60, 6] {
+            tokio::time::sleep(s(gap)).await;
+            c.write_all(ask("/healthz").as_bytes()).await.unwrap();
+            assert!(reply(&mut c, s(0)).await.unwrap().ends_with(b"\r\n\r\nok"), "空了 {gap} 秒");
+        }
+        assert_eq!(closed(&mut c).await, 65);
+        // 连上不说话
+        assert_eq!(closed(&mut dial(&st, &crowded, &stop)).await, 5);
+        // 一秒发一个字节, 前面有没有问过都一样: 从第一个字节算起 5 秒
+        for before in [false, true] {
+            let mut c = dial(&st, &crowded, &stop);
+            if before {
+                c.write_all(ask("/healthz").as_bytes()).await.unwrap();
+                reply(&mut c, s(0)).await.unwrap();
+                tokio::time::sleep(s(30)).await;
+            }
+            let (t, mut sent) = (tokio::time::Instant::now(), 0);
+            for b in ask("/healthz").bytes() {
+                if c.write_all(&[b]).await.is_err() {
+                    break;
+                }
+                sent += 1;
+                tokio::time::sleep(s(1)).await;
+            }
+            assert!((5..=6).contains(&sent) && t.elapsed() <= s(6), "{before} {sent} {:?}", t.elapsed());
+        }
+        // 大页面慢慢收: 收两分多钟也不断(只要一直在收)
+        let mut c = dial(&st, &crowded, &stop);
+        c.write_all(ask("/js/views.js").as_bytes()).await.unwrap();
+        let t = tokio::time::Instant::now();
+        let got = reply(&mut c, Duration::from_millis(700)).await.unwrap();
+        assert!(got.len() > 150_000 && t.elapsed() > s(120), "{} {:?}", got.len(), t.elapsed());
+        // 收了一点就不收了: 15 秒
+        c.write_all(ask("/js/views.js").as_bytes()).await.unwrap();
+        c.read_exact(&mut [0; 100]).await.unwrap();
+        tokio::time::sleep(s(20)).await;
+        assert_eq!(closed(&mut c).await, 0);
+        // 连接太多了: 空着的几秒就断, 给别人让位置
+        let mut c = dial(&st, &crowded, &stop);
+        c.write_all(ask("/healthz").as_bytes()).await.unwrap();
+        reply(&mut c, s(0)).await.unwrap();
+        tokio::time::sleep(s(12)).await;
+        crowded.store(true, Ordering::Relaxed);
+        assert!(closed(&mut c).await <= 5);
+        // 看板要停了: 空着的马上断
+        crowded.store(false, Ordering::Relaxed);
+        let mut c = dial(&st, &crowded, &stop);
+        c.write_all(ask("/healthz").as_bytes()).await.unwrap();
+        reply(&mut c, s(0)).await.unwrap();
+        stop.send(true).unwrap();
+        assert_eq!(closed(&mut c).await, 0);
+    });
 }

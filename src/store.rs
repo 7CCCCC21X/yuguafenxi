@@ -5,11 +5,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
 use crate::api::Round;
 use crate::audit::{self, Audit};
+use crate::chain::Kinds;
 use crate::clock::Clock;
 use crate::pnl::Pos;
 use crate::tape::Tape;
@@ -515,9 +516,10 @@ impl Store {
         Ok(store)
     }
 
-    /// 已经用 `open` 打开过一次(建表、升级都做过了): 只连上、设 PRAGMA
+    /// 已经用 `open` 打开过一次(建表、升级都做过了): 只连上、设 PRAGMA。
+    /// 文件没了就报错, 不新建: 运行中缓存被删掉时, 悄悄换成空的会让每个页面都变成"没有数据"
     pub fn open_fast(path: &Path) -> Result<Store> {
-        let conn = Connection::open(path)?;
+        let conn = Connection::open_with_flags(path, OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE)?;
         conn.busy_timeout(BUSY_WAIT)?;
         conn.set_prepared_statement_cache_capacity(STATEMENTS);
         conn.execute_batch(PRAGMAS)?;
@@ -1638,10 +1640,14 @@ impl Store {
     }
 
     /// 查过的钱包类型(按最近查过时间倒序最多加载 20 万条, 避免冷启动无限膨胀)
-    pub fn wallet_kinds(&self) -> Result<HashMap<String, String>> {
-        let mut st = self.conn.prepare_cached("SELECT wallet, kind FROM wallet_kinds WHERE kind <> 'error' ORDER BY checked_at DESC LIMIT 200000")?;
-        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        it.collect()
+    pub fn wallet_kinds(&self) -> Result<Kinds> {
+        let mut st = self.conn.prepare_cached("SELECT wallet, kind FROM wallet_kinds WHERE kind <> 'error'")?;
+        let mut rows = st.query([])?;
+        let mut out = Kinds::default();
+        while let Some(r) = rows.next()? {
+            out.insert(r.get_ref(0)?.as_str()?, r.get_ref(1)?.as_str()?);
+        }
+        Ok(out)
     }
 
     pub fn save_wallet_kinds(&self, kinds: &[(String, &str)], now: i64) -> Result<()> {
@@ -1672,10 +1678,11 @@ impl Store {
     }
 
     /// 按昵称找地址(不分大小写, 完全一样的)
-    pub fn wallet_by_name(&self, name: &str) -> Result<Option<String>> {
-        self.conn
-            .query_row("SELECT wallet FROM names WHERE lower(name) = lower(?1) LIMIT 1", params![name.trim()], |r| r.get(0))
-            .optional()
+    /// 叫这个名字的地址(昵称会重名; 最多给 `max` 个)
+    pub fn wallets_by_name(&self, name: &str, max: usize) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare_cached("SELECT wallet FROM names WHERE lower(name) = lower(?1) ORDER BY wallet LIMIT ?2")?;
+        let it = st.query_map(params![name.trim(), max as i64], |r| r.get(0))?;
+        it.collect()
     }
 
     /// 本地缓存里有没有这个地址的成交记录(防随机地址打爆链上 RPC)
@@ -1736,6 +1743,14 @@ mod tests {
     }
 
     #[test]
+    fn missing_file_is_not_recreated() {
+        let db = TmpDb::new("gone");
+        assert!(Store::open_fast(&db.0).is_err() && !db.0.exists());
+        Store::open(&db.0, &clock()).unwrap();
+        assert!(Store::open_fast(&db.0).is_ok());
+    }
+
+    #[test]
     fn round_trip() {
         let c = clock();
         let s = Store::memory(&c).unwrap();
@@ -1761,7 +1776,11 @@ mod tests {
         let w = s.wallet_rounds("0xa", &day, &day).unwrap();
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].1.buy_sh[0], 10.0);
-        assert_eq!(s.wallet_by_name("ALICE").unwrap().as_deref(), Some("0xa"));
+        assert_eq!(s.wallets_by_name("ALICE", 5).unwrap(), ["0xa"]);
+        // 昵称会重名
+        s.conn.execute_batch("INSERT INTO names (wallet, name) VALUES ('0xc', 'alice'), ('0xd', 'Alicia')").unwrap();
+        assert_eq!(s.wallets_by_name("Alice ", 5).unwrap(), ["0xa", "0xc"]);
+        assert_eq!(s.wallets_by_name("Alice", 1).unwrap(), ["0xa"]);
         let mut seen = Vec::new();
         s.each_total("btc-updown-5m", &day, &day, |w, t| seen.push((w.to_string(), t.pnl, t.rounds, t.wins))).unwrap();
         assert_eq!(seen, [("0xa".to_string(), 4.0, 1, 1), ("0xb".to_string(), 0.0, 1, 0)]);
