@@ -10,7 +10,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -39,7 +39,7 @@ use crate::clock::Clock;
 use crate::live::{LiveErr, LiveRound, Slots};
 use crate::markets::{self, Market};
 use crate::out::Out;
-use crate::overall::Overall;
+use crate::overall::{Overall, Span};
 use crate::report;
 use crate::store::{Agg, RoundRow, Store};
 use crate::sync::{lock, Engine, Notice};
@@ -59,6 +59,7 @@ const JS_CHARTS: &str = include_str!("../web/js/charts.js");
 const JS_VIEWS: &str = include_str!("../web/js/views.js");
 const JS_VERSUS: &str = include_str!("../web/js/versus.js");
 const JS_APP: &str = include_str!("../web/js/app.js");
+const JS_THEME: &str = include_str!("../web/theme.js");
 
 /// 严格内容安全策略(所有页面无内联脚本、无内联样式)
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
@@ -297,6 +298,8 @@ struct State {
     /// 锁顺序严格保持: files -> sessions(绝不可反序)
     files: Mutex<()>,
     assets: HashMap<&'static str, Asset>,
+    /// 网页文件的指纹(换了版本才变)
+    build: String,
     cache: Mutex<HashMap<String, Entry>>,
     cache_bytes: usize,
     /// 同一个 key 同时只算一次
@@ -466,11 +469,15 @@ fn build_state(engine: Arc<Engine>, cfg: &WebConfig) -> Result<Arc<State>, Strin
     assets.insert("/index.html", Asset::new("text/html; charset=utf-8", INDEX, true));
     assets.insert("/app.css", Asset::new("text/css; charset=utf-8", CSS, false));
     assets.insert("/login.css", Asset::new("text/css; charset=utf-8", LOGIN_CSS, false));
+    assets.insert("/theme.js", Asset::new("text/javascript; charset=utf-8", JS_THEME, false));
     assets.insert("/js/util.js", Asset::new("text/javascript; charset=utf-8", JS_UTIL, false));
     assets.insert("/js/charts.js", Asset::new("text/javascript; charset=utf-8", JS_CHARTS, false));
     assets.insert("/js/views.js", Asset::new("text/javascript; charset=utf-8", JS_VIEWS, false));
     assets.insert("/js/versus.js", Asset::new("text/javascript; charset=utf-8", JS_VERSUS, false));
     assets.insert("/js/app.js", Asset::new("text/javascript; charset=utf-8", JS_APP, false));
+    let mut tags: Vec<&str> = assets.values().map(|a: &Asset| a.etag.as_str()).collect();
+    tags.sort_unstable();
+    let build = hex::encode(sha(tags.concat().as_bytes()))[..12].to_string();
     let threads = cfg.threads.clamp(2, 64);
     let cache_bytes = cfg.cache_mb.clamp(16, 512) << 20;
     Ok(Arc::new(State {
@@ -481,6 +488,7 @@ fn build_state(engine: Arc<Engine>, cfg: &WebConfig) -> Result<Arc<State>, Strin
         sessions_path,
         files: Mutex::new(()),
         assets,
+        build,
         cache: Mutex::new(HashMap::new()),
         cache_bytes,
         gates: Mutex::new(HashMap::new()),
@@ -763,7 +771,7 @@ fn json_resp(secure: bool, accept_gzip: bool, status: u16, v: &Value) -> Respons
     let raw = serde_json::to_vec(v).unwrap_or_default();
     let extra = [("Cache-Control", "no-store".to_string()), ("Vary", "Accept-Encoding".to_string())];
     if raw.len() > 8 * 1024 && accept_gzip {
-        let gz = gzip(&raw, 1);
+        let gz = gzip(&raw, crate::out::LEVEL);
         let mut hs = extra.to_vec();
         hs.push(("Content-Encoding", "gzip".into()));
         build_response(secure, status, "application/json; charset=utf-8", Bytes::from(gz), &hs)
@@ -1069,6 +1077,15 @@ fn is_cross_site_fetch(head: &ReqHead) -> bool {
         .unwrap_or(false)
 }
 
+/// 观察列表、备注这两个文件的改动时间拼起来(没有这个文件的写 0)
+fn lists_stamp(state: &State) -> String {
+    let at = |p: &Path| {
+        let t = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis())
+    };
+    format!("{:x}-{:x}", at(&state.watch_path), at(&state.remarks_path))
+}
+
 fn logged_in(state: &State, head: &ReqHead) -> bool {
     let Some(auth) = &state.auth else { return true };
     let Some(token) = cookie(&head.cookies, "poly_session") else { return false };
@@ -1125,9 +1142,9 @@ async fn handle_async(state: &Arc<State>, req: Request<Incoming>, peer: Option<I
         return build_response(secure, 403, "text/plain; charset=utf-8", Bytes::from("不接受从别的网站发来的请求"), &[]);
     }
 
-    // 登录页样式(未登录时也要能读)
-    if head.path == "/login.css" && head.method == Method::GET {
-        if let Some(a) = state.assets.get("/login.css") {
+    // 登录页用的样式、颜色脚本(未登录时也要能读)
+    if matches!(head.path.as_str(), "/login.css" | "/theme.js") && head.method == Method::GET {
+        if let Some(a) = state.assets.get(head.path.as_str()) {
             return serve_asset(secure, &head, a);
         }
     }
@@ -1178,6 +1195,10 @@ async fn handle_async(state: &Arc<State>, req: Request<Incoming>, peer: Option<I
                 Ok(r) => r,
                 Err(_) => build_response(secure, 500, "text/plain; charset=utf-8", Bytes::from("登录处理出错"), &[]),
             };
+        }
+        // 已经登录了(登录以后按返回、收藏了登录页): 直接进看板, 不再要一遍密码
+        if logged_in(state, &head) {
+            return build_response(secure, 303, "text/plain", Bytes::new(), &[("Location", "/".into()), ("Cache-Control", "no-store".into())]);
         }
         let msg = if head.query.get("bad").map(String::as_str) == Some("1") {
             Some("密码不对，再试一次")
@@ -1435,7 +1456,13 @@ fn find_round(state: &State, m: &Market, slug: &str) -> Result<Option<RoundRow>,
             none.insert(slug.to_string(), Clock::now());
             return Ok(Ok(None));
         };
-        let saved = store(state).and_then(|st| st.upsert_rounds(m.key, &[r], &engine.clock).and_then(|_| st.round(slug)).map_err(|e| ise_log("存轮次失败", e)));
+        let saved = store(state).and_then(|st| {
+            st.upsert_rounds(m.key, &[r], &engine.clock).and_then(|_| st.round(slug)).map_err(|e| {
+                let full = st.look_only() || crate::store::is_full(&e);
+                let r = ise_log("存轮次失败", e);
+                if full { (503, "磁盘写满了, 缓存里没有的轮次存不进来, 现在看不了; 给卷扩容或者清出地方就好".into()) } else { r }
+            })
+        });
         Ok(saved.and_then(|r| r.map(Some).ok_or_else(|| ise_log("存轮次", "存不进缓存"))))
     };
     engine.live.ask(slug, have, pull).map_err(live_err)?
@@ -1701,6 +1728,9 @@ fn tag_kinds(v: &mut Value, kinds: &Kinds) {
     }
 }
 
+/// 按名字的一部分找人, 最多列几个
+const FIND_MAX: usize = 12;
+
 pub fn is_address(s: &str) -> bool {
     s.len() == 42 && s.starts_with("0x") && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -1793,8 +1823,14 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
     match (method, path) {
         (&Method::GET, "/api/meta") => Ok(Reply::Json(json!({
             "version": env!("CARGO_PKG_VERSION"),
+            // 网页文件的指纹: 开着的页面拿它看是不是旧版; 观察、备注名单的指纹: 在别的设备上改了, 开着的页面跟着改
+            "build": state.build,
+            "lists": lists_stamp(state),
             "tz": engine.clock.name,
             "today": engine.clock.today(),
+            // 以前的日子最早自动补到哪天; 设了只留几天的话是几天(没设是 0)
+            "first_day": engine.first_day(),
+            "keep_days": engine.keep_days,
             "now": Clock::now(),
             "offline": engine.offline,
             "markets": engine.markets.iter().map(|m| json!({"key": m.key, "label": m.label, "asset": m.asset, "secs": m.secs, "group": m.group, "kind": m.kind, "dated": m.dated()})).collect::<Vec<_>>(),
@@ -1840,15 +1876,35 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
             cached(state, key, stamp.clone(), |out| {
                 let all = overall_data(state, &st, &d1, &d2, report::data_rev(&stamp))?;
                 let names = all_names(state, &st)?;
+                let first = engine.first_day();
+                let span = Span { from: &d1, to: &d2, first: &first };
                 let done = match &address {
-                    Some(w) => out.write(&all.one(&st, &engine.markets, (&d1, &d2), w, &names, &stamp).map_err(dbe)?),
+                    Some(w) => out.write(&all.one(&st, &engine.markets, span, w, &names, &stamp).map_err(dbe)?),
                     None => {
-                        let page = all.json(&st, &engine.markets, (&d1, &d2), &names, &stamp).map_err(dbe)?;
+                        let page = all.json(&st, &engine.markets, span, &names, &stamp).map_err(dbe)?;
                         out.write(&page)
                     }
                 };
                 done.map_err(|e| ise_log("写全部市场失败", e))
             })
+        }
+        // 名字只记得一部分: 备注名、昵称里带这几个字的
+        (&Method::GET, "/api/find") => {
+            let text = q.get("q").map(|s| s.trim()).unwrap_or_default();
+            if text.is_empty() {
+                return Err(bad("要找什么名字?"));
+            }
+            let (st, t) = (store(state)?, text.to_lowercase());
+            let mut mine: Vec<(String, String)> = remarks(state).into_iter().filter(|(_, n)| n.to_lowercase().contains(&t)).collect();
+            mine.sort_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
+            let ws: Vec<&str> = mine.iter().map(|x| x.0.as_str()).collect();
+            let nick = st.names(&ws).map_err(dbe)?;
+            let (like, total) = st.names_like(text, FIND_MAX + mine.len()).map_err(dbe)?;
+            // 备注名和昵称都带这几个字的只算一次
+            let twice = nick.values().filter(|n| n.to_ascii_lowercase().contains(&text.to_ascii_lowercase())).count();
+            let rest = like.iter().filter(|(w, _)| !ws.contains(&w.as_str())).map(|(w, n)| json!({"wallet": w, "name": n}));
+            let hits: Vec<Value> = ws.iter().map(|w| json!({"wallet": w, "name": nick.get(*w)})).chain(rest).take(FIND_MAX).collect();
+            Ok(Reply::Json(json!({"total": total + mine.len() - twice, "hits": hits})))
         }
         (&Method::GET, "/api/address") => {
             let m = market_of(state, q)?;
@@ -1868,7 +1924,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                 v["style"] = crate::style::detail(&mt, &crate::style::classify(&mt));
             }
             v["of"] = json!(bd.rows.len());
-            v["gaps"] = report::gaps(&st, &engine.markets, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
+            v["gaps"] = report::gaps(&st, &engine.markets, &d1, &d2, &engine.first_day()).map_err(|e| ise_log("算全市场进度失败", e))?;
             v["remark"] = json!(remarks(state).get(&wallet).cloned().unwrap_or_default());
             v["watched"] = json!(watchlist(state).iter().any(|w| w.wallet == wallet));
             v["progress"] = p;
@@ -2019,12 +2075,18 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
         (&Method::GET, "/api/watch") => {
             if q.get("brief").map(|s| s == "1").unwrap_or(false) {
                 let list: Vec<WatchItem> = load_json_checked(&state.watch_path).map_err(|e| ise_log("读观察列表失败", e))?;
-                return Ok(Reply::Json(json!({"wallets": list.into_iter().map(|w| w.wallet).collect::<Vec<_>>()})));
+                let wallets: Vec<&str> = list.iter().map(|w| w.wallet.as_str()).collect();
+                // 昵称: 快切、入口里认得出是谁。读不到就只给地址, 不影响看名单
+                let names = store(state).ok().and_then(|st| st.names(&wallets).ok()).unwrap_or_default();
+                return Ok(Reply::Json(json!({"wallets": wallets, "names": names})));
             }
             let (d1, d2) = span(state, q)?;
             let all_markets = q.get("market").map(|s| s == "all").unwrap_or(false);
-            engine.want(if all_markets { None } else { Some(market_of(state, q)?) }, &d1, &d2);
             let list: Vec<WatchItem> = load_json_checked(&state.watch_path).map_err(|e| ise_log("读观察列表失败", e))?;
+            // 一个地址也没有: 不用为它去补全部市场的历史(一天 0.2 GB)
+            if !(all_markets && list.is_empty()) {
+                engine.want(if all_markets { None } else { Some(market_of(state, q)?) }, &d1, &d2);
+            }
             let rem: HashMap<String, String> = load_json_checked(&state.remarks_path).map_err(|e| ise_log("读备注名失败", e))?;
             let st = store(state)?;
             let wallets: Vec<&str> = list.iter().map(|w| w.wallet.as_str()).collect();
@@ -2036,7 +2098,7 @@ fn api(state: &Arc<State>, method: &Method, path: &str, q: &HashMap<String, Stri
                 .collect();
             if all_markets {
                 let stamp = report::stamp_all(&st, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
-                let gaps = report::gaps(&st, &engine.markets, &d1, &d2).map_err(|e| ise_log("算全市场进度失败", e))?;
+                let gaps = report::gaps(&st, &engine.markets, &d1, &d2, &engine.first_day()).map_err(|e| ise_log("算全市场进度失败", e))?;
                 let mut per = st.wallets_by_market(&wallets, &d1, &d2).map_err(dbe)?;
                 // 看板没管的市场不算(和全部市场、地址页一样)
                 per.retain(|(k, _)| engine.markets.iter().any(|m| m.key == k));
@@ -2654,7 +2716,9 @@ mod tests {
             };
             store.upsert_rounds("btc-updown-4h", &[r4h], c).unwrap();
             store.upsert_rounds("sol-updown-1d", &[r1d], c).unwrap();
-            store.save_round("btc-updown-4h-1796619600", (1.0, 0.0), &[], 0, &HashMap::new(), &crate::tape::encode(&[], 1796619600)).unwrap();
+            let nick = |n: char, name: &str| (format!("0x{}", n.to_string().repeat(40)), name.to_string());
+            let names = HashMap::from([nick('1', "Aardvark"), nick('3', "kaas"), nick('4', "bob")]);
+            store.save_round("btc-updown-4h-1796619600", (1.0, 0.0), &[], 0, &names, &crate::tape::encode(&[], 1796619600)).unwrap();
             store.save_round("sol-updown-1d-1796490000", (0.0, 1.0), &[], 0, &HashMap::new(), &crate::tape::encode(&[], 1796490000)).unwrap();
         }
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
@@ -2680,6 +2744,12 @@ mod tests {
             assert_eq!(http_raw(addr, &get("/healthz")).await.0, 200);
             st.engine.fake_stall(false);
 
+            // 登录页要用的样式、颜色脚本不用登录; 别的脚本要
+            for (path, want) in [("/login.css", 200), ("/theme.js", 200), ("/js/app.js", 303)] {
+                assert_eq!(http_raw(addr, &get(path)).await.0, want, "{path}");
+            }
+            assert_eq!(http_raw(addr, &get("/login")).await.0, 200);
+
             // 2. 未登录访问 /api/meta 返回 401
             let (code, _, _) = http_raw(addr, &format!("GET /api/meta HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
             assert_eq!(code, 401);
@@ -2703,6 +2773,18 @@ mod tests {
             assert_eq!(code, 200);
             let meta_json: Value = serde_json::from_slice(&meta_body).unwrap();
             assert_eq!(meta_json["offline"], json!(true));
+            assert_eq!((&meta_json["keep_days"], &meta_json["first_day"]), (&json!(0), &json!(st.engine.first_day())));
+            // 开着的旧页面靠它们知道看板更新过了、名单在别处改过了
+            assert_eq!((meta_json["build"].as_str().unwrap().len(), &meta_json["build"]), (12, &json!(st.build)));
+            let no_lists = lists_stamp(&st);
+            assert_eq!(meta_json["lists"], json!(no_lists));
+            // 已经登录的再打开登录页(收藏的是它): 直接进看板
+            let (code, head, _) = http_raw(addr, &format!("GET /login HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n")).await;
+            assert_eq!((code, head.to_ascii_lowercase().contains("\r\nlocation: /\r\n")), (303, true), "{head}");
+            // 观察列表是空的: 看一眼近 30 天不会去补全部市场的历史; 有地址了才补
+            let watch30 = format!("GET /api/watch?market=all&days=30 HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n");
+            let before = st.engine.days().len();
+            assert_eq!((http_raw(addr, &watch30).await.0, st.engine.days().len()), (200, before));
 
             let w = "0x06bb7ab6b096f703af44ddfd2213bc847689e63b";
             let w2 = "0x1111111111111111111111111111111111111111";
@@ -2763,6 +2845,24 @@ mod tests {
             assert_eq!(code, 200);
             let brief_json: Value = serde_json::from_slice(&brief_body).unwrap();
             assert_eq!(brief_json["wallets"], json!([w, w2]));
+            assert_ne!(lists_stamp(&st), no_lists);
+            assert_eq!((http_raw(addr, &watch30).await.0, st.engine.days().len()), (200, 30));
+            // 名单带上昵称(没有昵称的不带); 按名字的一部分找人: 备注名在前, 备注名、昵称都对上的只算一次
+            assert_eq!(brief_json["names"], json!({w2: "Aardvark"}));
+            let get = |path: &str| {
+                let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n");
+                async move {
+                    let (code, _, body) = http_raw(addr, &req).await;
+                    (code, serde_json::from_slice::<Value>(&body).unwrap())
+                }
+            };
+            let w3 = "0x3333333333333333333333333333333333333333";
+            let (code, v) = get("/api/find?q=AA").await;
+            assert_eq!((code, &v), (200, &json!({"total": 3, "hits": [{"wallet": w, "name": null}, {"wallet": w2, "name": "Aardvark"}, {"wallet": w3, "name": "kaas"}]})));
+            let (_, v) = get("/api/find?q=%E6%B2%A1%E6%9C%89").await;
+            assert_eq!(v, json!({"total": 0, "hits": []}));
+            assert_eq!(get("/api/find?q=%20").await.0, 400);
+            assert_eq!(get("/api/find").await.0, 400);
 
             let post = |path: &str, body: String| {
                 let req = format!(

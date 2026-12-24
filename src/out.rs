@@ -77,6 +77,9 @@ impl Formatter for Tag<'_> {
     }
 }
 
+/// 压缩档: 比最快的 1 档小两成, 一天的榜单多花十几毫秒(真实数据上量的; 再往上省得少、慢得多)
+pub const LEVEL: u32 = 4;
+
 /// 一份正在写的响应(压缩好的 JSON)
 pub struct Out<'a> {
     gz: BufWriter<GzEncoder<Vec<u8>>>,
@@ -86,7 +89,7 @@ pub struct Out<'a> {
 impl<'a> Out<'a> {
     /// `kinds`: 查过的钱包类型
     pub fn new(kinds: &'a Kinds) -> Out<'a> {
-        Out { gz: BufWriter::with_capacity(16 * 1024, GzEncoder::new(Vec::new(), Compression::new(1))), kinds }
+        Out { gz: BufWriter::with_capacity(16 * 1024, GzEncoder::new(Vec::new(), Compression::new(LEVEL))), kinds }
     }
     pub fn write<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), String> {
         let tag = Tag { kinds: self.kinds, in_key: false, parts: 0, wallet: false, kind: None };

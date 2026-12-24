@@ -99,8 +99,9 @@ pub fn progress_text(p: &Value, clock: &Clock) -> String {
 }
 
 /// 这段日期还没统计完的: 几个市场、一共差几轮成交、差几天没列过轮次(地址页"各市场盈亏"、观察列表"全部市场"用)。
-/// 没统计完时查不到成交, 不等于没成交
-pub fn gaps(store: &Store, list: &[&'static Market], d1: &str, d2: &str) -> Result<Value> {
+/// 没统计完时查不到成交, 不等于没成交。`first`: 最早会自动补到哪天(见 `Engine::first_day`), 再早的不会补, 不算在还差的里面
+pub fn gaps(store: &Store, list: &[&'static Market], d1: &str, d2: &str, first: &str) -> Result<Value> {
+    let d1 = d1.max(first);
     let sm: HashMap<String, i64> = store.market_summary(d1, d2).map_err(e)?.into_iter().map(|(m, _, resolved, fetched, _)| (m, resolved - fetched)).collect();
     let listed = store.listed_days_by_market(d1, d2).map_err(e)?;
     let all_days = Clock::days_between(d1, d2).len() as i64;

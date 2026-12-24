@@ -1756,6 +1756,21 @@ impl Store {
         it.collect()
     }
 
+    /// 昵称里带这几个字的(不分大小写; 开头就是的在前, 名字短的在前): 最多 `max` 个 (地址, 昵称), 和一共有几个
+    pub fn names_like(&self, text: &str, max: usize) -> Result<(Vec<(String, String)>, usize)> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT wallet, name, COUNT(*) OVER () FROM names WHERE instr(lower(name), lower(?1)) > 0
+             ORDER BY instr(lower(name), lower(?1)) > 1, length(name), name, wallet LIMIT ?2",
+        )?;
+        let mut total = 0;
+        let it = st.query_map(params![text.trim(), max as i64], |r| {
+            total = r.get::<_, i64>(2)? as usize;
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        let hits = it.collect::<Result<Vec<_>>>()?;
+        Ok((hits, total))
+    }
+
     /// 本地缓存里有没有这个地址的成交记录(防随机地址打爆链上 RPC)
     pub fn has_wallet(&self, wallet: &str) -> Result<bool> {
         let found: Option<i64> = self
@@ -1852,6 +1867,13 @@ mod tests {
         s.conn.execute_batch("INSERT INTO names (wallet, name) VALUES ('0xc', 'alice'), ('0xd', 'Alicia')").unwrap();
         assert_eq!(s.wallets_by_name("Alice ", 5).unwrap(), ["0xa", "0xc"]);
         assert_eq!(s.wallets_by_name("Alice", 1).unwrap(), ["0xa"]);
+        // 只记得一部分: 开头就是的在前、短的在前; 通配符当普通字; 总数不受 max 限制
+        s.conn.execute_batch("INSERT INTO names (wallet, name) VALUES ('0xe', 'Malice'), ('0xf', '100%_ali')").unwrap();
+        let like = |t: &str, max: usize| { let (v, n) = s.names_like(t, max).unwrap(); (v.into_iter().map(|x| x.0).collect::<Vec<_>>(), n) };
+        assert_eq!(like(" ALIC ", 9), (vec!["0xa".to_string(), "0xc".into(), "0xd".into(), "0xe".into()], 4));
+        assert_eq!(like("ali", 2), (vec!["0xa".to_string(), "0xc".into()], 5));
+        assert_eq!(like("%_", 9), (vec!["0xf".to_string()], 1));
+        assert_eq!(like("bob%", 9), (vec![], 0));
         let mut seen = Vec::new();
         s.each_total("btc-updown-5m", &day, &day, |w, t| seen.push((w.to_string(), t.pnl, t.rounds, t.wins))).unwrap();
         assert_eq!(seen, [("0xa".to_string(), 4.0, 1, 1), ("0xb".to_string(), 0.0, 1, 0)]);

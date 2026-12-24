@@ -54,6 +54,8 @@ const VIEW_MAX: usize = 400;
 /// 接口一直不通多久、缓存一直写不进去多久、后台多久没有动静, 要在页面上提示
 const DOWN_SECS: i64 = 180;
 const SAVE_DOWN_SECS: i64 = 60;
+/// 连着失败这么久, 顶栏的同步状态才标红(补数据时被限流一两次很平常)
+const FAILING_SECS: i64 = 20;
 const STUCK_SECS: i64 = 300;
 /// 同一个原因的错, 一分钟最多写几条日志
 const ERROR_LINES: usize = 3;
@@ -120,6 +122,8 @@ pub struct EngineStatus {
     /// 列轮次、拉成交的接口最近一次成功的时间
     pub lists_ok_at: i64,
     pub trades_ok_at: i64,
+    /// 现在正不通(哪个接口连着失败了 `FAILING_SECS` 秒、中间一次都没成过, 或者存不进缓存); 偶尔一次出错、已经恢复的不算
+    pub failing: bool,
     pub requests: u64,
     pub days: Vec<String>,
     pub notices: Vec<Notice>,
@@ -405,11 +409,19 @@ impl Engine {
             last_cycle_at: self.planned_at.load(Ordering::Relaxed),
             lists_ok_at: lists.ok_at,
             trades_ok_at: trades.ok_at,
+            failing: self.failing(Clock::now()),
             requests: self.client.requests.load(Ordering::Relaxed),
             days: self.days(),
             notices: self.notices(),
             disk: *lock(&self.disk),
         }
+    }
+
+    /// 现在正不通(见 `EngineStatus::failing`)
+    fn failing(&self, now: i64) -> bool {
+        let (lists, trades) = self.client.health();
+        let unsaved = lock(&self.save_health).0;
+        !self.offline && (lists.down(now, FAILING_SECS) || trades.down(now, FAILING_SECS) || (unsaved > 0 && now - unsaved >= FAILING_SECS))
     }
 
     /// 看板管的市场里叫这个名字的
@@ -444,7 +456,7 @@ impl Engine {
             // 只看缓存时不会再涨, 不用提醒
             let what = match d.room() {
                 Room::Plenty => None,
-                Room::Low => Some(("disk-low", "warn", "剩得不多了, 再少就不补以前的日子。")),
+                Room::Low => Some(("disk-low", "warn", "剩得不多了: 全部市场以前的日子先不补(单个市场的照补), 今天、昨天的照常同步。")),
                 Room::Tight => Some(("disk-tight", "warn", "已经不补以前的日子了, 今天、昨天的照常同步。")),
                 Room::Full => Some(("disk-full", "bad", "快写满了, 已经停止同步, 腾出地方以后会自动接着来。")),
             };
@@ -485,6 +497,14 @@ impl Engine {
         if since > 0 && now - since >= SAVE_DOWN_SECS {
             out.push(bad("save-down", format!("从 {} 起新数据一直存不进缓存, 页面上的数停在那前后。后台会一直重试。最近一次出错: {err}", self.clock.short(since))));
         }
+        // 单个市场列不出轮次, 看它的时候会说; 今天的轮次一半以上的市场都列不出来(比如平台改了名), 就是停更了
+        let today = self.clock.day_of(now);
+        let blind: Vec<(i64, String)> = lock(&self.list_fails).iter().filter(|((_, d), x)| *d == today && x.n >= 2 && now - x.since >= DOWN_SECS).map(|(_, x)| (x.since, x.err.clone())).collect();
+        if blind.len() * 2 > self.markets.len() && out.is_empty() {
+            if let Some((since, err)) = blind.iter().min() {
+                out.push(bad("rounds-missing", format!("从 {} 起 {} 个市场列不出今天的轮次, 新收盘的进不来。后台会一直重试。最近一次出错: {err}", self.clock.short(*since), blind.len())));
+            }
+        }
         let at = self.planned_at.load(Ordering::Relaxed);
         if at > 0 && now - at >= STUCK_SECS && !self.stop.load(Ordering::Acquire) {
             let why = lock(&self.last_error).as_ref().filter(|e| e.0 >= at).map(|e| format!("最近一次出错: {}。", e.1)).unwrap_or_default();
@@ -514,7 +534,7 @@ impl Engine {
         if room != before {
             let what = match room {
                 Room::Plenty => "够用了",
-                Room::Low => "剩得不多了",
+                Room::Low => "剩得不多了, 全部市场以前的日子先不补",
                 Room::Tight => "不够了, 先不补以前的日子",
                 Room::Full => "快写满了, 停止同步, 等腾出地方",
             };
@@ -633,10 +653,16 @@ impl Engine {
         set.into_iter().rev().collect()
     }
 
+    /// 以前的日子最早自动补到哪天: 最近 90 天, 而且在缓存要留的那几天里(再早的拉了也会被清理掉)
+    pub fn first_day(&self) -> String {
+        let today = self.clock.today();
+        Clock::first_day(&today, self.kept(90)).unwrap_or(today)
+    }
+
     /// 页面要看 `market`(None = 全部市场)的 [d1, d2]: 记下来, 后台把没统计的补上(半小时没人看就不补了; 只自动补最近 90 天、缓存要留的那几天)
     pub fn want(&self, market: Option<&'static Market>, d1: &str, d2: &str) {
         let today = self.clock.today();
-        let floor = Clock::first_day(&today, self.kept(90)).unwrap_or_else(|| today.clone());
+        let floor = self.first_day();
         let now = Clock::now();
         let key = market.map_or("", |m| m.key);
         let mut added = false;
@@ -661,8 +687,8 @@ impl Engine {
         }
     }
 
-    /// 页面上在看的(市场, 日期): 专门在看的市场在前, 再是"全部市场"页的; 都是新的日子在前
-    fn viewed(&self, now: i64) -> Vec<(&'static Market, String)> {
+    /// 页面上在看的(市场, 日期): 专门在看的市场在前, 再是"全部市场"页的(`with_all`); 都是新的日子在前
+    fn viewed(&self, now: i64, with_all: bool) -> Vec<(&'static Market, String)> {
         let v = lock(&self.views);
         let mut one: Vec<(&'static Market, String)> = Vec::new();
         let mut all: Vec<&String> = Vec::new();
@@ -674,7 +700,7 @@ impl Engine {
             }
         }
         one.sort_by(|a, b| b.1.cmp(&a.1));
-        for d in all.iter().rev() {
+        for d in all.iter().rev().filter(|_| with_all) {
             one.extend(self.markets.iter().map(|m| (*m, d.to_string())));
         }
         one
@@ -1197,7 +1223,10 @@ mod tests {
 
     fn engine_at(gamma: &str, data: &str, db: &Path, markets: &[&str], clock: Clock) -> Engine {
         let ms = markets.iter().map(|k| find(k).unwrap()).collect();
-        Engine::new(Arc::new(Client::with_bases(gamma, data)), db.to_path_buf(), clock, ms, 1, 2)
+        let mut e = Engine::new(Arc::new(Client::with_bases(gamma, data)), db.to_path_buf(), clock, ms, 1, 2);
+        // 不看跑测试的这台机器的磁盘: 剩得少的机器上会多出一条提示
+        e.space = Box::new(|_| Some((50 << 30, 100 << 30)));
+        e
     }
 
     fn beijing() -> Clock {
@@ -1246,6 +1275,92 @@ mod tests {
 
     fn row(e: &Engine, slug: &str) -> RoundRow {
         e.open_store().unwrap().round(slug).unwrap().unwrap()
+    }
+
+    /// 平台给轮次改了名(名字的写法变了、字段没了): 不能当成"今天没有轮次"。看这个市场时说清楚; 一半以上的市场都这样就是停更了
+    #[test]
+    fn renamed_rounds_raise_an_alarm() {
+        let now = Clock::now() / 300 * 300;
+        for how in 0..2 {
+            let (e, _f, _db, today) = small_engine(
+                &format!("renamed{how}"),
+                move || {
+                    (1..=20)
+                        .map(|i| {
+                            let s = slug5(now - 300 * i);
+                            let mut v = event(&s, Some(true), 100.0);
+                            if how == 0 {
+                                v["slug"] = json!(s.replace("btc-updown-5m", "btc-up-or-down-5m"));
+                            } else {
+                                v.as_object_mut().unwrap().remove("slug");
+                            }
+                            v
+                        })
+                        .collect()
+                },
+                Vec::new,
+            );
+            for _ in 0..2 {
+                lock(&e.list_fails).values_mut().for_each(|f| f.next = 0);
+                assert_eq!(run(&e, None), 0);
+            }
+            let (_, why) = e.list_trouble("btc-updown-5m", &today[0], &today[0]).unwrap();
+            assert!(why.contains("20 轮的名字认不出来") && why.contains(if how == 0 { "btc-up-or-down-5m-" } else { "没有名字的" }), "{why}");
+            let st = e.open_store().unwrap();
+            assert_eq!(st.day_status("btc-updown-5m", &today[0], Clock::now()).unwrap().listed_at, 0);
+            let keys = |t: i64| e.stalled(t).into_iter().map(|n| n.key).collect::<Vec<_>>();
+            assert!(keys(Clock::now() + DOWN_SECS - 30).is_empty());
+            assert_eq!(keys(Clock::now() + DOWN_SECS + 5), ["rounds-missing"]);
+        }
+    }
+
+    /// 早于缓存要留的那几天的: 不去列, 也不算在"还差"里(页面上不能一直写"正在补")
+    #[test]
+    fn days_outside_retention_are_not_owed() {
+        let (mut e, f, _db, today) = small_engine("kept", Vec::new, Vec::new);
+        e.keep_days = 3;
+        let (d1, first) = (Clock::first_day(&today[0], 10).unwrap(), e.first_day());
+        assert_eq!(first, Clock::first_day(&today[0], 3).unwrap());
+        e.want(e.market("btc-updown-5m"), &d1, &today[0]);
+        run(&e, None);
+        let st = e.open_store().unwrap();
+        assert_eq!(st.listed_days_by_market(&d1, &today[0]).unwrap()["btc-updown-5m"], 3);
+        let gaps = |first: &str| crate::report::gaps(&st, &e.markets, &d1, &today[0], first).unwrap()["days"].clone();
+        assert_eq!((gaps(&first), gaps(&d1)), (json!(0), json!(7)));
+        assert_eq!(gaps(&Clock::first_day(&today[0], 1).unwrap()), json!(0));
+        assert!(f.count("/events/keyset") <= 3);
+        drop(st);
+        e.keep_days = 0;
+        assert_eq!(e.first_day(), Clock::first_day(&today[0], 90).unwrap());
+    }
+
+    /// 平台说问得太快(429): 恢复以后还是原来那么大一批, 不越拆越小(拆小了请求更多, 更容易再被挡)
+    #[test]
+    fn rate_limit_does_not_split_batches() {
+        let start = Clock::now() / 300 * 300 - 300 * 60;
+        let slugs: Vec<String> = (0..40).map(|i| slug5(start + 300 * i)).collect();
+        let trades: Vec<Value> = slugs.iter().enumerate().flat_map(|(i, s)| trades_of(s, start + 300 * i as i64 + 30)).collect();
+        for (status, want) in [(429, 4), (500, 16)] {
+            let ok = Arc::new(AtomicBool::new(false));
+            let (ok2, s2, t2) = (ok.clone(), slugs.clone(), trades.clone());
+            let f = Fake::start(move |u| match u.split('?').next().unwrap() {
+                "/events/keyset" => Reply::json(json!({"events": s2.iter().map(|s| event(s, Some(true), 100.0)).collect::<Vec<_>>()})),
+                _ if !ok2.load(Ordering::Relaxed) => Reply::status(status).header("Retry-After", "0.2"),
+                _ => trades_reply(u, &t2),
+            });
+            let db = Tmp::new(&format!("limited{status}"));
+            let e = engine_at(&f.base, &f.base, &db.0, &["btc-updown-5m"], midday_clock());
+            let again = || {
+                lock(&e.round_fails).values_mut().for_each(|r| r.next = 0);
+                run(&e, None)
+            };
+            assert_eq!((again(), again()), (0, 0));
+            ok.store(true, Ordering::Relaxed);
+            let before = f.count("/v2/trades");
+            again();
+            // 每批问两次(全部、只要吃单的); 500 的拆过两次: 20 → 5
+            assert_eq!(f.count("/v2/trades") - before, want, "{status}");
+        }
     }
 
     /// 刚收盘的轮次, 成交少一行、字段改名、整个是空的: 都不算统计好了, 过会儿再拉; 拉全了才存
@@ -1685,11 +1800,14 @@ mod tests {
         assert!(e.list_trouble("eth-updown-5m", &today[0], &today[0]).is_none());
         // 刚不通不提示, 几分钟一直不通才提示
         let keys = |e: &Engine, later: i64| e.stalled(Clock::now() + later).into_iter().map(|n| n.key).collect::<Vec<_>>();
+        // 顶栏标红: 刚失败的不算, 连着二十秒没成过才算
+        assert!(!e.status().failing && e.failing(Clock::now() + FAILING_SECS + 5));
         assert!(keys(&e, 60).is_empty());
         assert_eq!(keys(&e, DOWN_SECS + 5), ["list-down"]);
         down.store(false, Ordering::Relaxed);
         again(&e);
         assert!(e.sync_until_done(&today, false).unwrap().failed.is_empty());
+        assert!(!e.failing(Clock::now() + FAILING_SECS + 5));
         assert!(keys(&e, DOWN_SECS + 5).is_empty() && e.list_trouble("btc-updown-5m", &today[0], &today[0]).is_none());
     }
 
@@ -1807,6 +1925,13 @@ mod tests {
         assert_eq!((asked(&e), e.notices().len()), (3, 0));
         free.store(GB * 9 / 10, Ordering::Relaxed);
         assert_eq!((asked(&e), e.notices()[0].key.as_str()), (3, "disk-low"));
+        // 剩得不多: 单个市场以前的日子照补, "全部市场"的先不补(近 30 天就是 6 GB); 够用时都补
+        let past = Clock::first_day(&today, 4).unwrap();
+        e.want(None, &past, &past);
+        assert_eq!((asked(&e), e.notices()[0].key.as_str(), e.notices()[0].text.contains("全部市场以前的日子先不补")), (3, "disk-low", true));
+        free.store(3 * GB, Ordering::Relaxed);
+        assert_eq!(asked(&e), 4);
+        lock(&e.views).retain(|(k, _), _| !k.is_empty());
         free.store(GB / 3, Ordering::Relaxed);
         assert_eq!((asked(&e), e.notices()[0].key.as_str()), (2, "disk-tight"));
         free.store(GB / 20, Ordering::Relaxed);

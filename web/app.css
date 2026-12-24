@@ -116,7 +116,8 @@ input.date { padding: 5px 8px; }
 .seg button { border: 0; border-radius: 0; padding: 5px 10px; background: var(--surface); }
 .seg button + button { border-left: 1px solid var(--border); }
 .seg button.on { background: var(--accent-btn); color: #fff; }
-.sync { font-size: 12px; color: var(--text-2); max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 占满这一行剩下的地方, 放不下就省略(鼠标移上去看全句): 不把后面的按钮挤到下一行, 顶栏不会忽高忽低 */
+.sync { flex: 9999 1 0; min-width: 56px; font-size: 12px; color: var(--text-2); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sync.busy::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); margin-right: 6px; animation: pulse 1.2s infinite; }
 .sync.bad { color: var(--loss-text); }
 @keyframes pulse { 50% { opacity: 0.25; } }
@@ -133,8 +134,12 @@ input.date { padding: 5px 8px; }
 
 main { max-width: 1360px; margin: 0 auto; padding: 18px 20px 60px; }
 .loading, .empty { color: var(--text-2); padding: 24px 0; text-align: center; }
+/* 脚本一直没下载下来时才看得到(下载好了整个正文会换掉) */
+.loading.late { padding-top: 0; visibility: hidden; animation: late 0s 8s forwards; }
+@keyframes late { to { visibility: visible; } }
 .empty > p { margin: 0 0 12px; }
 .emptybtns { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.error + .card { margin-top: 12px; }
 .error { color: var(--loss-text); background: color-mix(in srgb, var(--loss) 8%, transparent); padding: 10px 14px; border-radius: 8px; }
 
 /* 加载骨架屏 */
@@ -208,7 +213,7 @@ code.copy::after { content: "复制"; font-family: -apple-system, BlinkMacSystem
 .riskbar b { color: var(--text); font-weight: 600; }
 .riskbar b.gain { color: var(--gain-text); }
 .riskbar b.loss { color: var(--loss-text); }
-.rsub { font-size: 11px; color: var(--text-2); margin-top: 2px; line-height: 1.3; white-space: normal; }
+.rsub { font-size: 11px; color: var(--text-2); margin-top: 2px; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; }
 .role-tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
 .role-tag.mk { background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent-text); }
 .role-tag.tk { background: color-mix(in srgb, var(--down) 14%, transparent); color: var(--down-text, var(--down)); }
@@ -230,12 +235,20 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .tablewrap:not(.fits) .tbl th { top: 0; }
 .tbl th.sortable { cursor: pointer; user-select: none; }
 .tbl th.sortable:hover { color: var(--text); }
-/* 表格上面的"排序"下拉框: 只在窄屏(表头收起了几列, 点不到)上出现 */
-.sortbar { display: none; }
-@media (max-width: 900px) {
-  .sortbar { display: flex; justify-content: flex-end; margin: 0 0 8px; }
-  .sortbar label { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); }
-}
+/* 放不下的表(narrow): 次要的列一列列收起来(x3 = 第 3 列), 还放不下就按手机的排法(tight)。都由 app.js 的 syncTableFits 量出来 */
+.x1 tr > :nth-child(1), .x2 tr > :nth-child(2), .x3 tr > :nth-child(3), .x4 tr > :nth-child(4), .x5 tr > :nth-child(5), .x6 tr > :nth-child(6),
+.x7 tr > :nth-child(7), .x8 tr > :nth-child(8), .x9 tr > :nth-child(9), .x10 tr > :nth-child(10), .x11 tr > :nth-child(11), .x12 tr > :nth-child(12),
+.x13 tr > :nth-child(13), .x14 tr > :nth-child(14), .x15 tr > :nth-child(15), .x16 tr > :nth-child(16),
+.tablewrap.tight .hide-m, .tablewrap.tight .hide-s { display: none; }
+.tablewrap.narrow .cps .who { flex-direction: column; gap: 0; }
+.tablewrap.narrow .cps small { display: block; }
+.tablewrap.tight .show-s { display: inline; }
+.tablewrap.tight div.show-s.rsub { display: block; margin-top: 3px; }
+.tablewrap.tight .sidecell .qty { display: block; font-size: 11px; line-height: 1.25; margin-top: 2px; }
+/* 表格上面的"排序"下拉框: 只在收起了几列(点不到表头)时出现 */
+.sortbar { display: none; justify-content: flex-end; margin: 0 0 8px; }
+.sortbar label { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); }
+.tablewrap.narrow .sortbar { display: flex; }
 .tbl td { padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 .tbl .num { text-align: right; white-space: nowrap; }
 .tbl tr.click { cursor: pointer; }
@@ -466,6 +479,7 @@ svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
 .chart .guidedot.loss { fill: var(--loss); }
 .chart .guidedot.price { fill: var(--accent); }
 .charttip { position: fixed; z-index: 50; display: none; pointer-events: none; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px; padding: 7px 10px; font-size: 12.5px; box-shadow: var(--shadow); max-width: 320px; }
+.charttip.tap { pointer-events: auto; cursor: pointer; }
 .charttip b { display: block; margin-bottom: 2px; }
 
 /* 比弹窗(70)高: 在弹窗里点了保存没成功, 提示要看得见 */
@@ -486,13 +500,14 @@ svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 .watch-addr { width: min(360px, 100%); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
 .watch-note-m { display: none; font-size: 12px; margin-top: 3px; }
+.tablewrap.x2 .watch-note-m, .tablewrap.tight .watch-note-m { display: block; }
 
 @media (max-width: 900px) {
-  .hide-m { display: none; }
   .cols { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {
-  .hide-s { display: none; }
+  .hide-m, .hide-s { display: none; }
+  .sortbar { display: flex; }
   .topbar { padding: 8px 12px 4px; gap: 6px; }
   main { padding: 12px 10px 84px; }
   .stat.wide { grid-column: auto; }
@@ -511,6 +526,15 @@ svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
   .btn-sep { display: none; }
   .stats { grid-template-columns: repeat(2, 1fr); }
   .stats .stat:last-child:nth-child(odd) { grid-column: span 2; }
+  /* 数字卡、收着的"谁在赚钱"压矮一点, 榜单早点出现 */
+  .stats { gap: 8px; margin-bottom: 10px; }
+  .stat { padding: 7px 10px; }
+  .statvalue { font-size: 17px; margin-top: 1px; }
+  .statsub { font-size: 11px; line-height: 1.35; margin-top: 1px; }
+  .card.folded { margin-bottom: 10px; }
+  .card.folded .cardextra, .card.folded .cardextra > span { display: contents; }
+  .card.folded .cardextra .small { margin-top: 0; }
+  .card.folded .whosum { order: 3; flex: 0 0 100%; margin: 0; }
   .skel-grid { grid-template-columns: repeat(2, 1fr); }
   /* 手机: 顶栏不钉住(省出一屏空间), 导航紧凑单行适配 390px 且保留超窄屏横滑, 名次写进地址格 */
   header#top { position: static; }
@@ -606,6 +630,7 @@ details.fold { margin: 8px 0; }
 details.fold > summary { cursor: pointer; color: var(--accent, #2b6cb0); user-select: none; }
 details.fold[open] > summary { margin-bottom: 6px; }
 .card.folded > :not(.cardhead) { display: none; }
+.card.folded > .cardhead { margin-bottom: 0; }
 tr.dim td { opacity: .5; }
 
 /* 只在手机上显示的(比如排行榜地址前面的名次) */

@@ -102,8 +102,10 @@ pub struct Metrics {
     pub pair: Option<f64>,
     pub sold: Option<f64>,
     pub resell: Option<f64>,
-    /// 每轮买入(USDC)
+    /// 每轮买入(USDC); 从没买过的(先拆分再卖)按卖出算
     pub stake: Option<f64>,
+    /// 从没买过, 只有卖出: 先拿 USDC 拆成 Up、Down 各一份(拆分不在成交里), 再卖掉
+    pub split_only: bool,
 }
 
 fn ratio(a: f64, b: f64) -> Option<f64> {
@@ -154,7 +156,8 @@ pub fn metrics(a: &Agg, days: &DayHours) -> Metrics {
         } else {
             None
         },
-        stake: ratio(a.buy, nf),
+        stake: ratio(if a.buy > 0.0 { a.buy } else { a.sell }, nf),
+        split_only: a.buy <= 0.0 && a.sell > 0.0,
     }
 }
 
@@ -385,7 +388,11 @@ fn check_rows(m: &Metrics) -> [(&'static str, String, String); N] {
             if m.open_hours > 0 { format!("{}({} / {} 个)", pct(m.all_day), m.hours, m.open_hours) } else { "–".into() },
             format!("至少 {} 轮、看的时段 {} 个钟点以上, ≥ 80% 算全天在线", th::BOT_ROUNDS, th::WIDE_HOURS),
         ),
-        ("每轮买入", m.stake.map(|x| format!("{} USDC", money(x))).unwrap_or_else(|| "–".into()), "≥ 200 USDC 算大资金".into()),
+        (
+            "每轮买入",
+            m.stake.map(|x| format!("{} USDC{}", money(x), if m.split_only { "(没有买入, 按卖出算)" } else { "" })).unwrap_or_else(|| "–".into()),
+            "≥ 200 USDC 算大资金".into(),
+        ),
     ]
 }
 
@@ -418,6 +425,12 @@ pub fn detail(m: &Metrics, s: &Style) -> Value {
         _ => format!("只有 {} 轮, 仅供参考", m.rounds),
     };
     let meaning = KINDS.iter().find(|k| k.0 == s.kind).map(|k| k.2).unwrap_or("");
+    // 一轮也没有两边都买, 却两边都有成交: 不能照"两边都买但不便宜"说
+    let meaning = match (s.kind, m.pairs, m.split_only) {
+        ("hedge", 0, true) => "从没买过, 两边都卖: 先用 USDC 拆成 Up、Down 各一份(拆分不在成交里, 看不到), 再把两边都卖掉; 两边卖的价加起来超过 1 才赚",
+        ("hedge", 0, false) => "两边都有成交, 但没有哪一轮两边都买: 多半是先拆成 Up、Down 各一份(拆分不在成交里, 看不到), 再把两边卖掉",
+        _ => meaning,
+    };
     json!({
         "kind": s.kind,
         "name": name(s.kind),
@@ -464,6 +477,26 @@ mod tests {
 
     fn kind(a: &Agg) -> &'static str {
         classify(&metrics(a, &day())).kind
+    }
+
+    /// 先拆分再卖的: 从没买过。说明不能写"两边都买", 每轮金额按卖出算
+    #[test]
+    fn split_then_sell_is_told_as_it_is() {
+        let told = |a: &Agg| {
+            let m = metrics(a, &day());
+            let s = classify(&m);
+            let v = detail(&m, &s);
+            (s.kind, v["meaning"].as_str().unwrap().to_string(), v["checks"][BIG]["value"].as_str().unwrap().to_string())
+        };
+        let split = Agg { buy: 0.0, buy_sh: 0.0, sell: 12_500.0, both_rounds: 40, sold_rounds: 50, ..agg() };
+        let (kind, meaning, stake) = told(&split);
+        assert!(kind == "hedge" && meaning.starts_with("从没买过, 两边都卖") && stake == "250.00 USDC(没有买入, 按卖出算)", "{meaning} {stake}");
+        assert_eq!(told(&Agg { both_rounds: 0, ..split.clone() }).0, "whale");
+        // 买一边、卖另一边
+        let (kind, meaning, stake) = told(&Agg { buy: 500.0, buy_sh: 900.0, ..split.clone() });
+        assert!(kind == "hedge" && meaning.starts_with("两边都有成交, 但没有哪一轮两边都买") && stake == "10.00 USDC", "{meaning} {stake}");
+        // 真的两边都买的照旧
+        assert!(told(&Agg { pair_rounds: 40, both_rounds: 40, ..agg() }).1.starts_with("两边都买但不便宜"));
     }
 
     #[test]
