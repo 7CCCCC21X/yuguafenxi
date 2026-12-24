@@ -384,7 +384,7 @@
       ui.makeKeyClickable(copyAddr, function () { PB.copy(d.wallet).then(function () { PB.toast('地址已复制'); }); });
       el.appendChild(h('div.pagehead',
         h('h2', label, ' 的对手方'),
-        h('div.pagesub', sub, ' · ', copyAddr),
+        h('div.pagesub', sub, ' · ', copyAddr, ' ', ui.profileLink(d.wallet)),
         h('div.headbtns',
           ui.seg([['cp', '对手方'], ['lv', '按价位']], tab, function (v) { PB.setParams({ v: v === 'cp' ? '' : v }, true, true); }),
           h('span.btn-sep'),

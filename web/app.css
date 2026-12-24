@@ -254,7 +254,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 
 .who { display: inline-flex; flex-direction: column; line-height: 1.25; color: var(--text); text-align: left; }
 .who:hover { text-decoration: none; }
-.who:hover .wname, .who:hover .waddr:not(.sub) { color: var(--accent); }
+.who:hover .wname, .who:hover .waddr:not(.sub), .who.hot .wname, .who.hot .waddr:not(.sub) { color: var(--accent); }
 .wtitle { display: inline-flex; align-items: baseline; gap: 3px; max-width: 100%; }
 .wtitle .wname { min-width: 0; }
 .wname { font-weight: 600; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -265,6 +265,13 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 /* 私钥钱包(高概率 API 下单)的小标 */
 .apitag { display: inline-block; margin-left: 5px; padding: 0 4px; border-radius: 4px; font: 700 9.5px/1.45 system-ui, sans-serif; letter-spacing: .02em;
   color: var(--accent-text); border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); vertical-align: 1px; }
+/* 鼠标移到名字上, 旁边出现的小条: 打开 Polymarket 主页、复制地址 */
+.whobar { position: fixed; z-index: 45; display: none; padding: 2px; font-size: 12.5px; line-height: 18px; white-space: nowrap; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--shadow); }
+.whobar.on { display: flex; }
+.whobar a, .whobar button { min-height: 0; padding: 3px 6px; border: 0; border-radius: 6px; background: transparent; font: inherit; }
+.whobar a { color: var(--accent-text); font-weight: 600; }
+.whobar button { color: var(--text-2); }
+.whobar a:hover, .whobar button:hover { background: var(--surface-2); text-decoration: none; }
 .wk { display: inline-block; font-size: 11.5px; padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-weight: 600; white-space: nowrap; cursor: help; }
 .wk.eoa { color: var(--accent-text); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .duo { display: flex; align-items: center; gap: 10px; justify-content: space-between; }

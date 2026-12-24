@@ -66,6 +66,75 @@
     }
     return out;
   };
+  ui.profileUrl = function (wallet) { return 'https://polymarket.com/profile/' + wallet; };
+  ui.profileLink = function (wallet) {
+    return h('a.nw', { href: ui.profileUrl(wallet), target: '_blank', rel: 'noopener' }, 'Polymarket 主页 ↗');
+  };
+  // 鼠标移到名字(带 data-w 的)上, 旁边出现一个小条: 打开它的 Polymarket 主页、复制地址。整个页面共用一个。
+  // 触屏没有"移上去", 不出现: 点名字进地址页, 那里有主页链接
+  (function () {
+    var bar, link, copy, wallet = '', owner = null, next = null, timer = 0, swapped;
+    function build() {
+      link = ui.profileLink('');
+      copy = h('button', { type: 'button', onclick: function () {
+        var w = wallet;
+        PB.copy(w).then(function () { PB.toast('地址已复制'); }, function () { PB.toast('没复制上, 请手动复制: ' + w, true); });
+      } }, '复制');
+      bar = h('div.whobar', link, copy);
+      document.body.appendChild(bar);
+      // 名字被换掉了(刷新、重新排序、换页): 收起来, 不然小条说的就不是旁边那个人了
+      swapped = new MutationObserver(function () { if (owner && !owner.isConnected) { next = null; hide(); } });
+    }
+    function hide() {
+      clearTimeout(timer);
+      if (!owner) return;
+      owner.classList.remove('hot');
+      owner = null;
+      swapped.disconnect();
+      bar.classList.remove('on');
+    }
+    function show(el) {
+      hide();
+      if (!el.isConnected) { next = null; return; }
+      if (!bar) build();
+      owner = el;
+      wallet = el.getAttribute('data-w');
+      link.href = ui.profileUrl(wallet);
+      copy.title = '复制地址 ' + wallet;
+      el.classList.add('hot');
+      bar.classList.add('on');
+      // 表格里放在名字右边(放不下放左边), 不挡上下几行, 能一个个往下看; 别处放在名字下面(放不下放上面)
+      var r = el.getBoundingClientRect(), bw = bar.offsetWidth, bh = bar.offsetHeight, most = document.documentElement.clientWidth - 8 - bw;
+      var cell = el.closest('td'), x = r.right + 6, y = r.top + (r.height - bh) / 2;
+      if (cell && x > most) x = r.left - 6 - bw;
+      if (!cell || x < 8) {
+        x = r.left;
+        y = r.bottom + 4 + bh > window.innerHeight ? r.top - 4 - bh : r.bottom + 4;
+      }
+      bar.style.left = Math.max(8, Math.min(x, most)) + 'px';
+      bar.style.top = y + 'px';
+      swapped.observe(document.getElementById('main'), { childList: true, subtree: true });
+    }
+    // 停一下才出现, 一路划过去的不闪; 移开了等一下再收, 来得及移到小条上去点
+    function head(to) {
+      if (to === next) return;
+      next = to;
+      clearTimeout(timer);
+      if (to === owner) return;
+      timer = setTimeout(function () { if (to) show(to); else hide(); }, to ? (owner ? 100 : 150) : 250);
+    }
+    // 滚动停下来时鼠标可能已经在一个名字上了, 那就只有 pointermove
+    ['pointerover', 'pointermove'].forEach(function (t) {
+      document.addEventListener(t, function (e) {
+        // 按着鼠标拖到窗口外面时, 有的浏览器给的是 document, 它没有 closest
+        if (e.pointerType === 'mouse') head(bar && bar.contains(e.target) ? owner : e.target.closest ? e.target.closest('[data-w]') : null);
+      });
+    });
+    document.documentElement.addEventListener('mouseleave', function () { head(null); });
+    document.addEventListener('pointerdown', function (e) { if (!bar || !bar.contains(e.target)) hide(); });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') hide(); });
+    window.addEventListener('scroll', function () { next = null; hide(); }, { passive: true, capture: true });
+  })();
   // 地址(带备注名 / 昵称), 点了去地址页; opts.market 可指定落点市场
   ui.who = function (wallet, name, opts) {
     opts = opts || {};
@@ -75,7 +144,7 @@
     // 私钥地址(EOA)直接下单通常来自 API / 程序交易, 标个 API
     var api = PB.wk[wallet] === 'eoa' ? ui.apiTag() : null;
     var linkOpts = opts.market ? { market: opts.market } : undefined;
-    var a = h('a.who', { href: PB.link('address', wallet, linkOpts), title: wallet },
+    var a = h('a.who', { href: PB.link('address', wallet, linkOpts), 'data-w': wallet },
       label ? h('span.wtitle', h('span.wname' + (remark ? '.remark' : ''), label), star) : null,
       h('span.waddr' + (label ? '.sub' : ''), fmt.addr(wallet), label ? null : star, api));
     return a;
@@ -187,7 +256,7 @@
     if (recent.length) {
       var recentGrid = h('div.quickgrid', recent.map(function (x) {
         var nm = ui.displayName(x.wallet, x.name);
-        return h('a.quickitem', { href: PB.link(view, x.wallet) },
+        return h('a.quickitem', { href: PB.link(view, x.wallet), 'data-w': x.wallet },
           h('span.qname', nm || fmt.addr(x.wallet), PB.watched[x.wallet] ? h('span.star', ' ★') : null),
           h('span.qaddr', fmt.addr(x.wallet)));
       }));
@@ -200,7 +269,7 @@
     if (watched.length) {
       var watchGrid = h('div.quickgrid', watched.slice(0, 12).map(function (w) {
         var nm = PB.remarks[w] || '';
-        return h('a.quickitem', { href: PB.link(view, w) },
+        return h('a.quickitem', { href: PB.link(view, w), 'data-w': w },
           h('span.qname', nm || fmt.addr(w), h('span.star', ' ★')),
           h('span.qaddr', fmt.addr(w)));
       }));
@@ -1253,7 +1322,7 @@
           h('span.muted', '快切:'),
           quickItems.slice(0, 10).map(function (x) {
             var nm = ui.displayName(x.w, x.n) || fmt.addr(x.w);
-            return h('a.quickpill', { href: PB.link('address', x.w), title: x.w },
+            return h('a.quickpill', { href: PB.link('address', x.w), 'data-w': x.w },
               PB.watched[x.w] ? h('span.star', '★') : null, nm);
           })));
       }
@@ -1291,7 +1360,7 @@
         h('h2', label || fmt.addr(d.wallet), d.remark && d.name ? h('small.muted', ' (' + d.name + ')') : null),
         h('div.pagesub.meta-row',
           copyCode,
-          h('a.nw', { href: 'https://polymarket.com/profile/' + d.wallet, target: '_blank', rel: 'noopener' }, 'Polymarket 主页 ↗'),
+          ui.profileLink(d.wallet),
           d.rpc ? ui.walletTag(d.wallet_kind) : null),
         h('div.headbtns', watchBtn, remarkBtn, h('a.button', { href: PB.link('versus', d.wallet) }, '对手方'))));
       el.appendChild(ui.progress(d.progress, ui.marketLabel(ctx.market)));
@@ -3402,6 +3471,7 @@
         h('p', '1–7：切换顶部页面（在「地址」和「对手方」间切换会自动带入当前地址）'),
         h('p', '← / →：切换前一天 / 后一天（在「单轮复盘」页改为切换上一轮 / 下一轮）'),
         h('p', '日期框：用键盘打的日期按回车才换，Esc 恢复原来的 · 右上角 ◐：跟随系统 / 浅色 / 深色'),
+        h('p', '鼠标移到名字上：旁边出现「Polymarket 主页 ↗」和「复制」(完整地址)；点名字本身还是进地址页。手机上没有这个小条，主页链接在地址页、对手方页顶上'),
         h('p', '链接里带着市场、日期、排序和筛选，收藏或发给别人，打开是同一个样子 · 手机上看图：点一下看数，在原处再点一下打开'),
         h('p', '/：聚焦当前页面的搜索框 · Tab / Enter / 空格：键盘操作表头排序与行跳转 · Esc：关闭弹窗'),
         h('p.muted', '表格：点表头排序，再点一下反过来(↓ 降序 / ↑ 升序)；手机、平板上收起来的列可在表格上方的「排序」下拉里选择并临时展开。'))));

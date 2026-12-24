@@ -550,7 +550,8 @@
   // 用户正在操作(文本输入、刚点过、选中了文字、开了弹窗)时不重画, 先亮"有新数据"按钮; 下拉/勾选框失焦后不永久锁死自动刷新
   PB.busy = userBusy;
   function userBusy() {
-    if (document.querySelector('.modal-bg')) return true;
+    // 鼠标在名字旁边的小条上也算: 这时换掉表格, 小条没了, 点下去就点到底下那一行
+    if (document.querySelector('.modal-bg, .whobar:hover')) return true;
     var ae = document.activeElement;
     // 顶栏不跟着页面重画, 光标停在日期框里不碍事
     if (ae && nodes.main.contains(ae)) {
