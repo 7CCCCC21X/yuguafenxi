@@ -730,6 +730,8 @@
       route = { view: parsed.view, arg: parsed.arg, params: parsed.params };
       span = { end: parsed.end && parsed.end < meta.today ? parsed.end : null, days: parsed.days };
       writeHash(true);
+      // 这时就开始听: 等名单取回来的那一会儿, 点书签、按返回也要换页
+      window.addEventListener('hashchange', follow);
       drawHeader();
       return PB.reloadLists().then(listen);
     }, function (e) {
@@ -743,28 +745,30 @@
     });
   }
 
-  // 画第一页, 开始听地址栏、键盘, 定时问后台
+  // 地址变了(点了链接、前进后退、手改): 换到那一页
+  function follow() {
+    var p = parseHash();
+    var prevHash = hashFor(route.view, route.arg, route.params);
+    if (window.location.hash === prevHash) return;
+    // 记下离开的那一页滚到哪了; 回到看过的页(浏览器返回)接着看, 新页从顶上开始
+    scrollMemo[prevHash] = window.scrollY;
+    route = { view: p.view, arg: p.arg, params: p.params };
+    span = { end: p.end && p.end < PB.meta.today ? p.end : null, days: p.days };
+    if (p.market) market = p.market; else market = PB.meta.markets[0].key;
+    if (p.badMarket) {
+      PB.toast('未找到市场 "' + p.badMarket + '"，已切换到 ' + (PB.ui && PB.ui.marketLabel ? PB.ui.marketLabel(market) : market), true);
+      writeHash(true);
+    }
+    PB.store.set('market', market);
+    var nextHash = hashFor(route.view, route.arg, route.params);
+    var targetY = scrollMemo[nextHash] != null ? scrollMemo[nextHash] : (scrollMemo[window.location.hash] || 0);
+    drawHeader();
+    render(false, targetY);
+  }
+
+  // 画第一页, 开始听键盘, 定时问后台
   function listen() {
     render();
-    window.addEventListener('hashchange', function () {
-      var p = parseHash();
-      var prevHash = hashFor(route.view, route.arg, route.params);
-      if (window.location.hash === prevHash) return;
-      // 记下离开的那一页滚到哪了; 回到看过的页(浏览器返回)接着看, 新页从顶上开始
-      scrollMemo[prevHash] = window.scrollY;
-      route = { view: p.view, arg: p.arg, params: p.params };
-      span = { end: p.end && p.end < PB.meta.today ? p.end : null, days: p.days };
-      if (p.market) market = p.market; else market = PB.meta.markets[0].key;
-      if (p.badMarket) {
-        PB.toast('未找到市场 "' + p.badMarket + '"，已切换到 ' + (PB.ui && PB.ui.marketLabel ? PB.ui.marketLabel(market) : market), true);
-        writeHash(true);
-      }
-      PB.store.set('market', market);
-      var nextHash = hashFor(route.view, route.arg, route.params);
-      var targetY = scrollMemo[nextHash] != null ? scrollMemo[nextHash] : (scrollMemo[window.location.hash] || 0);
-      drawHeader();
-      render(false, targetY);
-    });
     document.addEventListener('keydown', onKey);
     ['pointerdown', 'keydown', 'input'].forEach(function (t) { nodes.main.addEventListener(t, function () { lastInteract = Date.now(); }, true); });
     setInterval(poll, 6000);

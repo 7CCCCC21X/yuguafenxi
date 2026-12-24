@@ -226,6 +226,8 @@ code.copy::after { content: "复制"; font-family: -apple-system, BlinkMacSystem
 .tablewrap.fits { overflow: visible; }
 table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .tbl th { text-align: left; font-weight: 600; color: var(--text-2); font-size: 12.5px; padding: 7px 10px; border-bottom: 1px solid var(--border-strong); white-space: nowrap; position: sticky; top: var(--top-h, 0px); z-index: 4; background: var(--surface); }
+/* 表比外框宽、要横着滚的: 表头不吸顶。还按顶栏的高度往下挪的话, 会盖住第二、三行 */
+.tablewrap:not(.fits) .tbl th { top: 0; }
 .tbl th.sortable { cursor: pointer; user-select: none; }
 .tbl th.sortable:hover { color: var(--text); }
 /* 表格上面的"排序"下拉框: 只在窄屏(表头收起了几列, 点不到)上出现 */
