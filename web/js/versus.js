@@ -17,7 +17,7 @@
 
   function copyList(wallets, what) {
     if (!wallets.length) { PB.toast('没有可复制的地址', true); return; }
-    PB.copy(wallets.join('\n')).then(function () { PB.toast('已复制 ' + wallets.length + ' 个' + (what || '地址')); });
+    PB.copyTell(wallets.join('\n'), '已复制 ' + wallets.length + ' 个' + (what || '地址'));
   }
 
   // ---------- 买入时间分布 (相对开盘) ----------
@@ -167,7 +167,14 @@
     var mem = ui.pageMem('levels');
     var mode = PB.store.get('lvmode', 'merged');
     var sideFilter = mem.side || '';   // '' | 'buy' | 'sell'
-    var rangeFilter = mem.range || null; // { lo, hi, side }
+    var rangeFilter = mem.range || null; // { lo, hi, side, was: 点柱子之前选的是全部、买入还是卖出 }
+    // 不看这一段价位了: 点柱子时跟着换的"买入 / 卖出"也还原
+    function clearRange() {
+      if (!rangeFilter) return;
+      sideFilter = rangeFilter.was || '';
+      rangeFilter = null;
+      syncSideSeg();
+    }
     var chartSide = mem.chart && (mem.chart === 'sell' ? sells : buys).length ? mem.chart : buys.length > 0 ? 'buy' : 'sell';
     var chartSrc = function () { return chartSide === 'sell' ? sells : buys; };
     var step = mem.step || (chartSrc().length > 24 ? 5 : 1);
@@ -237,9 +244,9 @@
           dim: hasRange && !isSel,
           onclick: b.levels ? function () {
             if (isSel) {
-              rangeFilter = null;
+              clearRange();
             } else {
-              rangeFilter = { lo: b.lo, hi: b.hi, side: chartSide };
+              rangeFilter = { lo: b.lo, hi: b.hi, side: chartSide, was: rangeFilter ? rangeFilter.was : sideFilter };
               sideFilter = chartSide;
               syncSideSeg();
             }
@@ -255,7 +262,7 @@
       function mkStepSeg() {
         return ui.seg([[5, '5¢ 档'], [1, '1¢ 档']], step, function (v) {
           step = mem.step = v;
-          if (rangeFilter) rangeFilter = null;
+          clearRange();
           var n = mkStepSeg(); stepSeg.replaceWith(n); stepSeg = n;
           drawChart();
           drawTable();
@@ -267,7 +274,7 @@
         var mkChartSideSeg = function () {
           return ui.seg([['buy', '买入 (' + buys.length + ')'], ['sell', '卖出 (' + sells.length + ')']], chartSide, function (v) {
             chartSide = mem.chart = v;
-            if (rangeFilter && rangeFilter.side !== v) rangeFilter = null;
+            if (rangeFilter && rangeFilter.side !== v) clearRange();
             var n = mkChartSideSeg(); chartSideSeg.replaceWith(n); chartSideSeg = n;
             drawChart();
             drawTable();
@@ -287,7 +294,7 @@
       if (rangeFilter) {
         rangeChipBox.appendChild(h('span.chip',
           '价位 ' + rangeFilter.lo + '–' + rangeFilter.hi + '¢ (' + (rangeFilter.side === 'sell' ? '卖出' : '买入') + ') ',
-          h('button.cp-more', { type: 'button', onclick: function () { rangeFilter = null; drawChart(); drawTable(); } }, '✕')));
+          h('button.cp-more', { type: 'button', onclick: function () { clearRange(); drawChart(); drawTable(); } }, '✕')));
       }
       var rows = (mode === 'split' ? split : merged).filter(function (l) {
         if (sideFilter === 'buy' && !l.buy) return false;
@@ -321,6 +328,7 @@
       return ui.seg([['', '全部'], ['buy', '买入'], ['sell', '卖出']], sideFilter, function (v) {
         sideFilter = v;
         if (rangeFilter && v && rangeFilter.side !== v) rangeFilter = null;
+        if (rangeFilter) rangeFilter.was = v;
         syncSideSeg();
         drawChart();
         drawTable();
@@ -359,7 +367,7 @@
     },
     render: function (ctx, d, el) {
       el.appendChild(ui.lookupForm('versus', ctx.arg, '查对手方'));
-      if (d && d.error) { el.appendChild(ui.lookupError(ctx.arg, d.error)); return; }
+      if (d && d.error) { el.appendChild(ui.lookupError(ctx.arg, d.error, function (w) { return PB.link('versus', w); })); return; }
       if (!d) {
         var quick = ui.quickWallets ? ui.quickWallets('versus') : null;
         if (quick) el.appendChild(quick);
@@ -381,14 +389,14 @@
         ? [ui.marketLabel(round.market) + ' · ' + fmt.range(round.start_ts, round.end_ts, true) + ' 这一轮 ', ui.winnerTag(round.winner)]
         : [ui.marketLabel(d.market) + ' · ' + spanLabel(ctx)];
       var copyAddr = h('code.copy', { title: '点一下复制完整地址' }, fmt.addr(d.wallet));
-      ui.makeKeyClickable(copyAddr, function () { PB.copy(d.wallet).then(function () { PB.toast('地址已复制'); }); });
+      ui.makeKeyClickable(copyAddr, function () { PB.copyTell(d.wallet, '地址已复制'); });
       el.appendChild(h('div.pagehead',
         h('h2', label, ' 的对手方'),
         h('div.pagesub', sub, ' · ', copyAddr, ' ', ui.profileLink(d.wallet)),
         h('div.headbtns',
           ui.seg([['cp', '对手方'], ['lv', '按价位']], tab, function (v) { PB.setParams({ v: v === 'cp' ? '' : v }, true, true); }),
           h('span.btn-sep'),
-          h('a.button', { href: PB.link('address', d.wallet) }, '地址页'),
+          h('a.button', { href: PB.link('address', d.wallet), onclick: ui.backOr(function (from) { return from.indexOf('#/address/' + d.wallet) === 0; }) }, '地址页'),
           round ? h('a.button', { href: PB.link('round', round.slug) }, '这一轮') : null,
           round ? h('a.button', { href: PB.link('versus', d.wallet, { end: round.day, days: 1 }) }, '它这一天的全部对手方') : null)));
       if (!round) el.appendChild(ui.progress(d.progress, ui.marketLabel(d.market)));
@@ -398,7 +406,7 @@
           isOff ? '离线模式不自动补拉' : ui.whenLive('后台正在补拉', '后台恢复以后会补拉'), '; 下面先按已有的 ' + d.rounds + ' 轮算' + (isOff ? '' : ', 补完会自己更新'))));
       }
       if (!d.rounds && !d.missing) {
-        var none = round ? '没有统计到它这一轮的成交' : '这个地址在所选日期、这个市场没有统计到的成交';
+        var none = round ? '没有统计到它这一轮的成交' : ui.noRounds(d.market, d.progress) || '这个地址在所选日期、这个市场没有统计到的成交';
         el.appendChild(ui.card(null, round ? ui.empty(none) : ui.otherDays(ctx, none)));
         return;
       }

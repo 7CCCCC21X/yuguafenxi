@@ -226,7 +226,10 @@
     return fetch(path, init).then(function (r) {
       // 登录过期: 把正在看的页面(# 后面那段)带过去, 登录后回到这一页
       if (r.status === 401) { window.location.href = '/login' + window.location.hash; throw apiError('需要登录', 401); }
-      return r.json().catch(function (e) { if (PB.aborted(e)) throw e; return { error: '接口返回的不是 JSON (HTTP ' + r.status + ')' }; }).then(function (j) {
+      var notJson = false;
+      return r.json().catch(function (e) { if (PB.aborted(e)) throw e; notJson = true; return { error: '接口返回的不是 JSON (HTTP ' + r.status + ')' }; }).then(function (j) {
+        // 部署、重启时前面的代理回的不是我们的 JSON
+        if (r.status >= 502 && r.status <= 504 && (!j || !j.error || notJson)) throw apiError('看板可能正在重启或更新, 一般一两分钟就好', r.status);
         if (!r.ok || (j && j.error)) throw apiError((j && j.error) || ('HTTP ' + r.status), r.status);
         collectKinds(j, 0);
         return j;
@@ -256,17 +259,29 @@
     if (navigator.clipboard) return navigator.clipboard.writeText(text);
     var t = h('textarea', { style: { position: 'fixed', opacity: 0 } }, text);
     document.body.appendChild(t); t.select();
-    try { document.execCommand('copy'); } catch (e) { /* ignore */ }
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { /* 当没复制上 */ }
     document.body.removeChild(t);
-    return Promise.resolve();
+    return ok ? Promise.resolve() : Promise.reject(new Error('没复制上'));
+  };
+  // 复制完说一声; 浏览器不让写剪贴板的也说
+  PB.copyTell = function (text, done) {
+    PB.copy(text).then(function () { PB.toast(done); }, function () {
+      PB.toast(text.length <= 60 ? '没复制上, 请手动复制: ' + text : '没复制上: 浏览器不让写剪贴板', true);
+    });
   };
 
   PB.toast = function (msg, bad) {
     var box = document.getElementById('toast');
     if (!box) return;
     var el = h('div.toast' + (bad ? '.bad' : ''), msg);
+    // 一样的话不叠; 连着点很多下, 最多留最近三条, 免得挡住下面的表
+    Array.prototype.forEach.call(box.querySelectorAll('.toast'), function (x) { if (x.textContent === el.textContent) box.removeChild(x); });
+    while (box.children.length > 2) box.removeChild(box.firstChild);
     box.appendChild(el);
-    setTimeout(function () { el.classList.add('out'); }, 2600);
-    setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 3200);
+    // 出错的、字多的多留一会儿, 来得及看完
+    var ms = Math.min(9000, Math.max(bad ? 4500 : 2600, el.textContent.length * 130));
+    setTimeout(function () { el.classList.add('out'); }, ms);
+    setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, ms + 600);
   };
 })();

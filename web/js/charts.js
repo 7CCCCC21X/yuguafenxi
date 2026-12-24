@@ -50,17 +50,20 @@
       document.addEventListener('pointercancel', hideTip);
       window.addEventListener('scroll', hideTip, { passive: true });
       document.addEventListener('pointerdown', function (e) {
-        if (!e.target || !e.target.closest || !e.target.closest('svg.chart rect, svg.chart circle')) hideTip();
+        if (!e.target || !e.target.closest || !e.target.closest('svg.chart rect, svg.chart circle, .charttip')) hideTip();
       });
     }
     return t;
   }
   var tipOff = null;   // 提示收起来时一起收的东西(曲线上的竖线)
-  function showTip(evt, lines, off) {
+  // act: 触屏上框里写着"点击……"的, 点框和再点一下图是一回事
+  function showTip(evt, lines, off, act) {
     if (tipOff && tipOff !== off) tipOff();
     tipOff = off || null;
     var t = tipBox();
     t.innerHTML = '';
+    t.onclick = act ? function () { hideTip(); act(); } : null;
+    t.classList.toggle('tap', !!act);
     lines.forEach(function (l, i) { t.appendChild(h(i === 0 ? 'b' : 'div', l)); });
     t.style.display = 'block';
     var x = evt.clientX + 14, y = evt.clientY + 14;
@@ -155,7 +158,7 @@
               if (!d.onclick || lastTapIdx !== i || !tipShown() || now - lastTapAt > 5000) {
                 lastTapIdx = i;
                 lastTapAt = now;
-                showTip(e, tip);
+                showTip(e, tip, null, d.onclick);
                 return;
               }
               lastTapIdx = -1;
@@ -261,7 +264,7 @@
       var bx = X(best.x), by = Y(best.y);
       guide.setAttribute('x1', bx); guide.setAttribute('x2', bx); guide.setAttribute('visibility', 'visible');
       guideDot.setAttribute('cx', bx); guideDot.setAttribute('cy', by); guideDot.setAttribute('visibility', 'visible');
-      showTip(e, best.tip || [best.label || '', opts.yfmt ? opts.yfmt(best.y) : fmt.signed(best.y)], unfocus);
+      showTip(e, best.tip || [best.label || '', opts.yfmt ? opts.yfmt(best.y) : fmt.signed(best.y)], unfocus, lineTouch ? best.onclick : null);
     }
     function unfocus() {
       guide.setAttribute('visibility', 'hidden');
@@ -269,7 +272,9 @@
     }
     var lineTouch = false, lastTapX = null, lastTapPx = 0, lastTapAt = 0;
     hit.addEventListener('pointerdown', function (e) { lineTouch = e.pointerType === 'touch'; });
-    hit.addEventListener('pointermove', function (e) { if (e.pointerType !== 'touch') lineTouch = false; });
+    // 手机: 按住横着拖, 数跟着手指走; 竖着滑还是滚页面
+    svg.style.touchAction = 'pan-y';
+    hit.addEventListener('pointermove', function (e) { if (e.pointerType !== 'touch') lineTouch = false; else focusPoint(e, nearest(e)); });
     hit.addEventListener('mousemove', function (e) { if (!lineTouch) focusPoint(e, nearest(e)); });
     hit.addEventListener('click', function (e) {
       var best = nearest(e);
@@ -306,5 +311,5 @@
     return svg;
   }
 
-  PB.charts = { bars: bars, line: line, hideTip: hideTip, responsive: responsive, height: chartHeight };
+  PB.charts = { bars: bars, line: line, hideTip: hideTip, tipShown: tipShown, responsive: responsive, height: chartHeight };
 })();
