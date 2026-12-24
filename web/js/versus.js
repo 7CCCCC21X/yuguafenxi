@@ -422,6 +422,9 @@
       }
       var rows = cpRows(d);
       var others = rows.filter(function (r) { return !r.self; });
+      // 点一行: 换成这个对手的对手方页
+      function goCp(r) { if (!r.self) PB.go('versus', r.wallet, round ? { r: round.slug } : null); }
+      function cpHref(r) { return PB.link('versus', r.wallet, round ? { params: { r: round.slug } } : undefined); }
       // 赚得最多 / 输得最多
       function topCard(title, list, what) {
         return ui.card(title, list.length ? ui.table([
@@ -429,7 +432,7 @@
           { label: '类型', key: 'k', cls: 'hide-s', cell: function (r) { return ui.kindTag(r.kind, r.lv); } },
           { label: '输赢', key: 'p', num: true, cell: function (r) { return ui.money(r.pnl); } },
           { label: '成交额', key: 'v', num: true, cls: 'hide-s', cell: function (r) { return fmt.money(r.volume, 0); } }
-        ], list.slice(0, 8), { id: 'top-' + what + '-' + title, rowClick: function (r) { PB.go('versus', r.wallet, round ? { r: round.slug } : null); } }) : ui.empty('没有'),
+        ], list.slice(0, 8), { id: 'top-' + what + '-' + title, rowClick: goCp, rowHref: cpHref }) : ui.empty('没有'),
         h('button.small', { type: 'button', title: '按输赢的金额从大到小, 一行一个', onclick: function () { copyList(list.map(function (r) { return r.wallet; }), what); } }, '复制全部 ' + list.length + ' 个'));
       }
       var winners = others.filter(function (r) { return r.pnl > 0.005; }).sort(function (a, b) { return b.pnl - a.pnl; });
@@ -508,7 +511,7 @@
           : { label: '轮数', key: 'r', num: true, cls: 'hide-s', get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); } },
         { label: '对手自己的盈亏', key: 'cp', num: true, cls: 'hide-m', get: function (r) { return r.cp_pnl; }, cell: function (r) { return r.cp_pnl == null ? h('span.muted', '–') : ui.money(r.cp_pnl); }, tip: '对手在这个市场、这段日期里的总盈亏' },
         { label: '', key: 'piv', cls: 'hide-s', cell: function (r) {
-          return r.self ? null : h('a.small.button', { href: PB.link('versus', r.wallet, round ? { params: { r: round.slug } } : undefined), title: '切到这个对手的对手方视角' }, '看对手');
+          return r.self ? null : h('a.small.button', { href: cpHref(r), title: '切到这个对手的对手方视角' }, '看对手');
         } }
       ];
       function draw() {
@@ -518,7 +521,7 @@
         filterStat.hidden = !active;
         resetBtn.hidden = !active;
         tableBox.innerHTML = '';
-        tbl = ui.table(cols, current, { id: 'cps', limit: 200, sortKey: 'sh', rowClick: function (r) { if (!r.self) PB.go('versus', r.wallet, round ? { r: round.slug } : null); }, empty: '没有符合条件的对手' });
+        tbl = ui.table(cols, current, { id: 'cps', limit: 200, sortKey: 'sh', rowClick: goCp, rowHref: cpHref, empty: '没有符合条件的对手' });
         tableBox.appendChild(tbl);
       }
       function onFilter() {

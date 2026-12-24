@@ -213,7 +213,7 @@ code.copy::after { content: "复制"; font-family: -apple-system, BlinkMacSystem
 .riskbar b { color: var(--text); font-weight: 600; }
 .riskbar b.gain { color: var(--gain-text); }
 .riskbar b.loss { color: var(--loss-text); }
-.rsub { font-size: 11px; color: var(--text-2); margin-top: 2px; line-height: 1.3; white-space: normal; }
+.rsub { font-size: 11px; color: var(--text-2); margin-top: 2px; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; }
 .role-tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
 .role-tag.mk { background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent-text); }
 .role-tag.tk { background: color-mix(in srgb, var(--down) 14%, transparent); color: var(--down-text, var(--down)); }
@@ -500,6 +500,7 @@ svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 .watch-addr { width: min(360px, 100%); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
 .watch-note-m { display: none; font-size: 12px; margin-top: 3px; }
+.tablewrap.x2 .watch-note-m, .tablewrap.tight .watch-note-m { display: block; }
 
 @media (max-width: 900px) {
   .cols { grid-template-columns: 1fr; }

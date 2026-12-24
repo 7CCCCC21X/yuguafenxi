@@ -80,9 +80,12 @@
   var tableMarks = /\b(fits|narrow|tight|x\d+)\b/g;
   PB.syncTableFits = function () {
     if (!nodes.main) return;
-    var wraps = [].slice.call(nodes.main.querySelectorAll('.tablewrap')), at = wraps.map(function (w) { return w.scrollLeft; });
     function mark(w, c) { w.className += ' ' + c; }
     function over(w) { return w.scrollWidth > w.clientWidth + 1; }
+    function shape(w) { return [window.innerWidth, w.clientWidth].concat([].map.call(w.querySelectorAll('thead th'), function (t) { return t.className; })).join(); }
+    // 只是打字筛了一下、又显示了几百行: 列没变、宽度没变、也还放得下的, 就照原来的(上千行的表从头量一遍要几百毫秒)
+    var wraps = [].filter.call(nodes.main.querySelectorAll('.tablewrap'), function (w) { return !w.fitFor || w.fitFor !== shape(w) || over(w); });
+    var at = wraps.map(function (w) { return w.scrollLeft; });
     function columns(w) {
       var need = w.scrollWidth - w.clientWidth, ths = w.querySelectorAll('thead th'), out = [];
       ['hide-m', 'hide-s'].forEach(function (c) {
@@ -106,7 +109,15 @@
       left = left.filter(over);
       seen.forEach(function (w) { if (left.indexOf(w) < 0) mark(w, 'fits'); });
     }
-    wraps.forEach(function (w, i) { if (at[i] && w.scrollLeft !== at[i]) w.scrollLeft = at[i]; });
+    wraps.forEach(function (w, i) {
+      if (at[i] && w.scrollLeft !== at[i]) w.scrollLeft = at[i];
+      w.fitFor = w.clientWidth ? shape(w) : '';
+    });
+  };
+  // 一页好几张表, 每张画完都会来叫: 一帧里只量一次
+  var fitsRaf = 0;
+  PB.fitTables = function () {
+    if (!fitsRaf) fitsRaf = requestAnimationFrame(function () { fitsRaf = 0; PB.syncTableFits(); });
   };
   function syncTopBtn() {
     if (!nodes.topBtn) return;
@@ -205,16 +216,22 @@
     });
     return found;
   }
+  // 盯着的卡片现在离该在的地方差多少(页面上还没有它: 0)
+  function anchorOff(a) {
+    var el = a.id ? document.getElementById(a.id) : [].filter.call(nodes.main.querySelectorAll('.card h3'), function (t) { return headOf(t) === a.t; })[0];
+    return el ? el.getBoundingClientRect().top - a.y : 0;
+  }
   function alignCard() {
     if (!anchor) return;
     var a = anchor;
     requestAnimationFrame(function () {
       if (anchor !== a) return;
-      var el = a.id ? document.getElementById(a.id) : [].filter.call(nodes.main.querySelectorAll('.card h3'), function (t) { return headOf(t) === a.t; })[0];
-      var off = el ? el.getBoundingClientRect().top - a.y : 0;
+      var off = anchorOff(a);
       if (Math.abs(off) > 2) window.scrollBy(0, off);
     });
   }
+  // 你自己滚屏了: 不再盯着那张卡片, 也不再往记住的位置去
+  function letGo() { anchor = pendingScroll = null; }
   // 顶上的快捷跳转: 滚过去, 停在那张卡片上
   PB.jumpTo = function (id) {
     var node = document.getElementById(id);
@@ -273,17 +290,23 @@
   };
   // 页面画的时候把地址栏改成规范的样子(地址转小写、名字换成地址): 表格记忆的 key 跟着改
   PB.replaceArg = function (arg) { route.arg = arg; writeHash(true); PB.ctxKey = ctxKeyOf(ctx()); drawHeaderNav(); };
-  var spanAt = 0;
+  var spanAt = 0, spanFrom = '';
   PB.setSpan = function (end, days) {
     if (end && end < PB.dates.first) end = PB.dates.first;
-    // 按住 ←/→ 连着换的只留一条历史, 不然要按很多次返回才出得去; 看着哪张卡片, 换了一天还看它
-    var again = Date.now() - spanAt < 1500, card = keepCard() || (again ? anchor : null);
-    leave();
+    end = end && end !== PB.meta.today ? end : null;
+    days = days || 1;
+    // 按住 ←/→ 连着换的只留一条历史, 不然要按很多次返回才出得去; 看着哪张卡片, 换了一天还看它(这一天的还没取回来就又换了: 还是刚才那张)
+    var again = Date.now() - spanAt < 1500, card = keepCard() || (again || loading ? anchor : null);
+    var to = hashFor(route.view, route.arg, route.params, { end: end, days: days });
+    // 连着换, 又换回了出发的那一天: 就是返回。不然历史里有两条一样的, 下一次按返回像没反应
+    if (again && to === spanFrom) { history.back(); return; }
+    var from = leave();
     anchor = card;
-    span.end = end && end !== PB.meta.today ? end : null;
-    span.days = days || 1;
+    span.end = end;
+    span.days = days;
     writeHash(again);
-    spanAt = Date.now();
+    if (!again) spanFrom = from;
+    spanAt = to === from ? 0 : Date.now();   // 点的就是现在这一天: 没多一条历史, 后面的不算"连着换"
     drawHeader();
     render();
     if (!anchor) window.scrollTo(0, 0);
@@ -338,6 +361,7 @@
   // 名单变了(在手机上加了观察、刚才没取到): 这一页的数据在手上就直接重画, 不用重新下载
   function redrawLists() {
     dropListPages();
+    if (loading) return;   // 这一页的数据正在路上: 到了就按新名单画, 不要重新取一遍
     // 刚打开、还没动过的直接换; 动过了就看忙不忙(见 userBusy)
     if (dataCache[cacheKey(ctx())]) render(false, window.scrollY, lastInteract > 0); else render(true, null, lastInteract > 0);
   }
@@ -385,6 +409,7 @@
     leave();
     market = m;
     PB.store.set('market', market);
+    if (route.view === 'watch') PB.store.set('watchScope', 'cur');
     if (route.view === 'all' || route.view === 'help') route = { view: 'board', arg: '', params: asText(lastParams.board) };
     else if (route.view === 'round') route = { view: 'rounds', arg: '', params: {} };
     else route = { view: route.view, arg: route.arg, params: Object.assign({}, route.params, { r: '', run: '' }, route.view === 'watch' ? { m: 'cur' } : null) };
@@ -406,6 +431,17 @@
     if (list.length > 1) nodes.marketSel.insertBefore(nodes.recent, nodes.marketSel.children[1]);
   }
 
+  // 同一个市场在"最近看过"和它自己那一组里各有一项。鼠标、手指点开的: 停在最上面, 好挑最近看过的;
+  // 键盘 ↑/↓: 从它自己那一组往下走(最近看过的会重新排, 从那里走就只在两个市场之间来回)
+  function pickSame(recent) {
+    var sel = nodes.marketSel, v = sel.value;
+    [].some.call(sel.options, function (o) {
+      if (o.value !== v || (o.parentNode === nodes.recent) !== recent) return false;
+      o.selected = true;
+      return true;
+    });
+  }
+
   // 只建一次, 之后 drawHeader 就地改: 换日期、换市场时, 正在用的按钮、日期框不会失去焦点
   function buildHeader() {
     var groups = {};
@@ -413,7 +449,9 @@
     var sel = nodes.marketSel = h('select.market', {
       'aria-label': '市场', title: '切换市场',
       // 选完市场焦点还在框上: ←/→ 照样换日期, 不要换掉市场(↑/↓ 才换市场)
+      onpointerdown: function () { pickSame(true); },
       onkeydown: function (e) {
+        if (/^(Arrow(Up|Down)|Page(Up|Down))$/.test(e.key)) pickSame(false);
         if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || e.altKey || e.ctrlKey || e.metaKey || noDates()) return;
         e.preventDefault();
         stepDay(e.key === 'ArrowLeft' ? -1 : 1);
@@ -575,7 +613,8 @@
     for (var i = 0; i < list.length; i++) if (faceOf(list[i]) === f.face && (best < 0 || Math.abs(i - f.i) < Math.abs(best - f.i))) best = i;
     if (best >= 0) try { list[best].focus({ preventScroll: true }); } catch (e) { /* ignore */ }
   }
-  // quiet: 后台刷新(不清空页面、保持滚动位置); scrollTo: 画完滚到哪(返回时用); auto: 页面自己刷新的, 不是你点的
+  // quiet: 后台刷新(不清空页面、保持滚动位置); scrollTo: 画完滚到哪(返回时用);
+  // auto: 不是你点的(true: 页面自己刷新; 一个时刻: 那时刚打开这一页, 在换新数据), 你正忙着就先不换
   function render(quiet, scrollTo, auto) {
     var my = ++token;
     var rolled = dayPending;
@@ -619,7 +658,7 @@
       if (my !== token) return;
       loading = false;
       // 自动刷新的数据到了, 可这会儿你刚开始打字、选文字: 先不换, 亮"有新数据", 忙完了再换(见 poll)
-      if (auto && userBusy()) {
+      if (auto && userBusy(auto)) {
         if (current) current.held = true;
         dayPending = dayPending || rolled;
         staleChip(true);
@@ -639,6 +678,8 @@
       var oldCleanups = cleanups;
       cleanups = [];
       try { v.render(c, data, box); } catch (e) { console.error(e); box.appendChild(PB.ui.error(e)); }
+      // 盯着的卡片不在原来的位置了: 你自己滚走了(拖滚动条、页面里查找 ……), 不要再拉回去
+      if (anchor && Math.abs(anchorOff(anchor)) > 40) anchor = null;
       var y = window.scrollY;
       // 横着滚过的表: 刷新以后还停在那里
       var xs = [].map.call(main.querySelectorAll('.tablewrap'), function (w) { return w.scrollLeft; }), focus = same ? focusMark() : null;
@@ -648,7 +689,8 @@
       main.innerHTML = '';
       main.appendChild(box);
       if (same && xs.some(Boolean)) [].forEach.call(box.querySelectorAll('.tablewrap'), function (w, i) { if (xs[i]) w.scrollLeft = xs[i]; });
-      requestAnimationFrame(function () { syncTopHeight(); PB.syncTableFits(); });
+      requestAnimationFrame(syncTopHeight);
+      PB.fitTables();
       if (focus) focusBack(focus);
       if (scrollTo != null) {
         pendingScroll = scrollTo > 0 ? scrollTo : null;
@@ -671,8 +713,8 @@
       showNotices({ page: null });
       staleChip(false);
       alignCard();
-      // 拿出来的是以前的: 马上问一次后台变没变, 变了才重新取; 看不出变没变的(说明页、没结算的单轮对手方)直接取
-      if (old) { if (current.stamp || current.every) poll(); else render(true); }
+      // 拿出来的是以前的: 马上问一次后台变没变, 变了才重新取; 问不出来的(结算了的单轮)直接取。不等你停手, 旧数摆着会看错
+      if (old) { if (current.every || (current.stamp && AUTO.indexOf(route.view) >= 0)) poll(Date.now()); else render(true, null, Date.now()); }
     }).catch(function (e) {
       if (my !== token) return;
       loading = false;
@@ -745,8 +787,10 @@
 
   // ---------- 后台状态 / 自动刷新 ----------
   // 用户正在操作(文本输入、刚点过、选中了文字、开了弹窗)时不重画, 先亮"有新数据"按钮; 下拉/勾选框失焦后不永久锁死自动刷新
-  PB.busy = userBusy;
-  function userBusy() {
+  // since(一个时刻): 那时刚打开这一页, 或者刚切回这个标签页。那以后又点过、打过字才算忙, 鼠标在动不算
+  PB.busy = function () { return userBusy(); };
+  function userBusy(since) {
+    var fresh = typeof since === 'number';
     // 鼠标在名字旁边的小条上也算: 这时换掉表格, 小条没了, 点下去就点到底下那一行
     if (document.querySelector('.modal-bg, .whobar:hover')) return true;
     var ae = document.activeElement;
@@ -755,9 +799,10 @@
       if (ae.tagName === 'TEXTAREA') return true;
       if (ae.tagName === 'INPUT' && !/^(checkbox|radio|button|submit|reset)$/i.test(ae.type || '')) return true;
     }
-    if (Date.now() - lastInteract < 20000) return true;
-    // 鼠标正在页面里动、正看着图上的数: 这时换掉表格, 点下去就换了个人, 数值框也没了
-    if (Date.now() - lastMove < 3000 || PB.charts.tipShown()) return true;
+    if (fresh ? lastInteract > since : Date.now() - lastInteract < 20000) return true;
+    // 鼠标正在页面里动、正看着图上的数: 这时换掉表格, 点下去就换了个人, 数值框也没了。停在图上一分钟没动的不算: 开着放一边的看板要接着更新
+    var still = Date.now() - Math.max(lastMove, lastInteract);
+    if (!fresh && (still < 3000 || (still < 60000 && PB.charts.tipShown()))) return true;
     return !!(window.getSelection && String(window.getSelection()));
   }
   function staleChip(on) {
@@ -796,9 +841,11 @@
     if (userBusy()) { staleChip(true); return; }
     render(true, null, true);
   }
-  function poll() {
+  // since: 刚打开的(返回、切回来的)一页, 问变没变; 变了马上换, 见 userBusy
+  function poll(since) {
+    var fresh = typeof since === 'number';
     // 上一次还没回来、标签页在后台: 不问(切回来时会马上问一次)
-    if ((polling && Date.now() - polling < 30000) || document.hidden || !PB.meta) return;
+    if ((!fresh && polling && Date.now() - polling < 30000) || document.hidden || !PB.meta) return;
     checkToday();
     rollDay();
     var c = ctx(), k = cacheKey(c);
@@ -822,7 +869,7 @@
       // 正在进行、等结算的单轮页: 从进度里看不出它变没变, 隔一会儿取一次(正在操作就先不取; 一直停在搜索框里的, 过一阵说一声)
       if (current.every && !again) {
         var late = Date.now() - PB.dataAt - Math.max(current.every * 1000, current.took * 4);
-        if (late > 0 && !userBusy()) render(true, null, true);
+        if (late > 0 && !userBusy(since)) render(true, null, fresh ? since : true);
         else if (late > 25000) staleChip(true);
         return;
       }
@@ -831,9 +878,9 @@
         if (!now) return;
         if (now === current.stamp.v) { freshProgress(s.progress); return; }
       }
-      if (userBusy()) { staleChip(true); return; }
+      if (userBusy(since)) { staleChip(true); return; }
       // 别在用户刚打开时刷; 大页面不要刷太勤
-      if (again || Date.now() - current.at > Math.max(12000, current.took * 4)) render(true, null, true);
+      if (fresh || again || Date.now() - current.at > Math.max(12000, current.took * 4)) render(true, null, fresh ? since : true);
     }, function (e) {
       polling = 0;
       // 连不上、服务器自己出错、问得不对(比如市场的名字改了)是三回事
@@ -913,14 +960,17 @@
       nodes.main.appendChild(h('div.card', h('p.error', '页面没下载全, 刷新一下就好。'), h('button.primary', { type: 'button', onclick: function () { window.location.reload(); } }, '刷新页面')));
       return;
     }
-    nodes.topBtn = h('button.topbtn', { type: 'button', title: '回到顶部', onclick: function () { window.scrollTo({ top: 0, behavior: 'smooth' }); } }, '↑ 顶部');
+    nodes.topBtn = h('button.topbtn', { type: 'button', title: '回到顶部', onclick: function () { letGo(); window.scrollTo({ top: 0, behavior: 'smooth' }); } }, '↑ 顶部');
     document.body.appendChild(nodes.topBtn);
     window.addEventListener('scroll', syncTopBtn, { passive: true });
-    // 用户手动滚屏时取消待恢复的返回定位, 避免和手势抢滚动
-    ['wheel', 'touchmove'].forEach(function (ev) { window.addEventListener(ev, function () { pendingScroll = anchor = null; }, { passive: true }); });
-    window.addEventListener('keydown', function (e) { if (/^(Page|Home|End|ArrowUp|ArrowDown| )/.test(e.key)) anchor = null; });
-    // F5、手机切走太久被收回的标签页: 重新打开还在原来的地方
-    window.addEventListener('pagehide', function () { try { sessionStorage.setItem('poly.at', JSON.stringify([window.location.hash, window.scrollY])); } catch (e) { /* 隐私模式 */ } });
+    // 用户手动滚屏时取消待恢复的返回定位, 避免和手势抢滚动(按在滚动条上的目标是 html; 中键是自动滚动)
+    ['wheel', 'touchmove'].forEach(function (ev) { window.addEventListener(ev, letGo, { passive: true }); });
+    window.addEventListener('pointerdown', function (e) { if (e.target === document.documentElement || e.button === 1) letGo(); }, true);
+    window.addEventListener('keydown', function (e) { if (/^(Page|Home|End|ArrowUp|ArrowDown|Tab| )/.test(e.key)) letGo(); });
+    // F5、手机切走太久被收回的标签页: 重新打开还在原来的地方(被收回的不一定有 pagehide, 切到后台时就先记下)
+    function savePlace() { try { sessionStorage.setItem('poly.at', JSON.stringify([window.location.hash, window.scrollY])); } catch (e) { /* 隐私模式 */ } }
+    window.addEventListener('pagehide', savePlace);
+    document.addEventListener('visibilitychange', function () { if (document.hidden) savePlace(); });
     var resizeRaf = 0;
     window.addEventListener('resize', function () {
       if (resizeRaf) return;
@@ -996,8 +1046,8 @@
     PB.store.set('market', market);
     var nextHash = hashFor(route.view, route.arg, route.params);
     var targetY = clicked ? 0 : scrollMemo[nextHash] != null ? scrollMemo[nextHash] : (scrollMemo[window.location.hash] || 0);
-    // 在全部市场、观察列表里点一个人, 打开的是他最大的那个市场: 顶上的市场跟着换了, 说一声
-    if (byName && market !== wasMarket) PB.toast('顶上的市场换成了 ' + PB.ui.marketLabel(market) + ': 它最大的那个市场');
+    // 在全部市场、观察列表里点一个人, 打开的可能是别的市场: 顶上的市场跟着换了, 说一声
+    if (byName && market !== wasMarket) PB.toast('现在看的是 ' + PB.ui.marketLabel(market) + ', 顶上的市场跟着换了');
     drawHeader();
     render(false, targetY);
   }
@@ -1015,7 +1065,7 @@
     nodes.main.addEventListener('mousemove', function () { lastMove = Date.now(); }, { passive: true });
     setInterval(poll, 6000);
     // 标签页切回来: 马上问一次(在后台时不问); 名单这段时间可能在别的设备上改过, 也问
-    document.addEventListener('visibilitychange', function () { if (!document.hidden) { metaAt = 0; poll(); } });
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) { metaAt = 0; poll(Date.now()); } });
     // 网络恢复了: 也马上问一次, 没打开的那页跟着再开, 不等下一次轮到
     window.addEventListener('online', function () { if (failed) failed.at = 0; poll(); });
     poll();

@@ -56,12 +56,14 @@
     return t;
   }
   var tipOff = null;   // 提示收起来时一起收的东西(曲线上的竖线)
+  var tipAct = null;   // 框里写着"再点一下……"的, 再点一下做什么; 框收起来就没有了
   // act: 触屏上框里写着"点击……"的, 点框和再点一下图是一回事
   function showTip(evt, lines, off, act) {
     if (tipOff && tipOff !== off) tipOff();
     tipOff = off || null;
     var t = tipBox();
     t.innerHTML = '';
+    tipAct = act || null;
     t.onclick = act ? function () { hideTip(); act(); } : null;
     t.classList.toggle('tap', !!act);
     lines.forEach(function (l, i) { t.appendChild(h(i === 0 ? 'b' : 'div', l)); });
@@ -77,9 +79,11 @@
   function hideTip() {
     var t = document.getElementById('charttip');
     if (t) t.style.display = 'none';
+    tipAct = null;
     if (tipOff) { tipOff(); tipOff = null; }
   }
-  function tipShown() { var t = document.getElementById('charttip'); return !!t && t.style.display === 'block'; }
+  // 页面上正显示着数值框没有(轮次地图的是它自己另外一个)
+  function tipShown() { return [].some.call(document.querySelectorAll('.charttip'), function (t) { return t.style.display === 'block'; }); }
 
   // 图的宽度(SVG 坐标): 跟着容器真实宽度走(上限 1280), 让 1 个单位差不多就是 1 像素,
   // 宽屏不拉糊字体, 手机上刻度字也清晰可读
@@ -134,7 +138,7 @@
     });
     // 窄图少标几个日期 / 钟点, 免得字挤在一起
     var every = Math.ceil(n / Math.max(4, Math.floor((opts.maxLabels || 12) * Math.min(1, W / 720))));
-    var lastTapIdx = -1, lastTapAt = 0, lastTouch = false;
+    var lastTouch = false;
     items.forEach(function (d, i) {
       var v = d.value || 0, x = padL + i * bw + bw * 0.14, w = Math.max(1, bw * 0.72);
       var y0 = y(Math.max(0, v)), y1 = y(Math.min(0, v));
@@ -153,16 +157,8 @@
         el.addEventListener('mouseleave', function () { if (!lastTouch) hideTip(); });
         if (d.onclick || opts.touchTipFirst) {
           el.addEventListener('click', function (e) {
-            if (opts.touchTipFirst && lastTouch) {
-              var now = Date.now();
-              if (!d.onclick || lastTapIdx !== i || !tipShown() || now - lastTapAt > 5000) {
-                lastTapIdx = i;
-                lastTapAt = now;
-                showTip(e, tip, null, d.onclick);
-                return;
-              }
-              lastTapIdx = -1;
-            }
+            // 触屏: 点一下看数; 正显示着这一根的数, 再点一下才打开
+            if (opts.touchTipFirst && lastTouch && !(d.onclick && tipAct === d.onclick)) { showTip(e, tip, null, d.onclick); return; }
             if (d.onclick) { hideTip(); d.onclick(); }
           });
         }
@@ -264,35 +260,26 @@
       var bx = X(best.x), by = Y(best.y);
       guide.setAttribute('x1', bx); guide.setAttribute('x2', bx); guide.setAttribute('visibility', 'visible');
       guideDot.setAttribute('cx', bx); guideDot.setAttribute('cy', by); guideDot.setAttribute('visibility', 'visible');
+      tipPx = e.clientX;
       showTip(e, best.tip || [best.label || '', opts.yfmt ? opts.yfmt(best.y) : fmt.signed(best.y)], unfocus, lineTouch ? best.onclick : null);
     }
     function unfocus() {
       guide.setAttribute('visibility', 'hidden');
       guideDot.setAttribute('visibility', 'hidden');
     }
-    var lineTouch = false, lastTapX = null, lastTapPx = 0, lastTapAt = 0;
-    hit.addEventListener('pointerdown', function (e) { lineTouch = e.pointerType === 'touch'; });
+    // 触屏: 按下去那一刻正显示着哪一个(手指微微一动框里就换了, 所以按下时就记住)、那时手指点在哪
+    var lineTouch = false, was = null, wasPx = 0, tipPx = 0;
+    hit.addEventListener('pointerdown', function (e) { lineTouch = e.pointerType === 'touch'; was = tipOff === unfocus ? tipAct : null; wasPx = tipPx; });
     // 手机: 按住横着拖, 数跟着手指走; 竖着滑还是滚页面
     svg.style.touchAction = 'pan-y';
     hit.addEventListener('pointermove', function (e) { if (e.pointerType !== 'touch') lineTouch = false; else focusPoint(e, nearest(e)); });
     hit.addEventListener('mousemove', function (e) { if (!lineTouch) focusPoint(e, nearest(e)); });
     hit.addEventListener('click', function (e) {
-      var best = nearest(e);
-      if (lineTouch || !best.onclick) {
-        var now = Date.now();
-        // 点很密时同一个地方点两下也对不准同一个点: 离上次不远就算原处, 打开正显示着的那个
-        // (数已经收起来的不算: 点到别处、滚动过, 再点是重新看数)
-        if (!best.onclick || (opts.touchTipFirst && (lastTapX == null || !tipShown() || Math.abs(e.clientX - lastTapPx) > 20 || now - lastTapAt > 5000))) {
-          lastTapX = best.x;
-          lastTapPx = e.clientX;
-          lastTapAt = now;
-          focusPoint(e, best);
-          return;
-        }
-        if (lineTouch && opts.touchTipFirst) best = points.filter(function (p) { return p.x === lastTapX; })[0] || best;
-        lastTapX = null;
-      }
-      if (best.onclick) { hideTip(); best.onclick(); }
+      var best = nearest(e), act = best.onclick;
+      // 触屏: 点一下看数, 在原处再点一下才打开。点很密时同一个地方点两下也对不准同一个点: 离得不远就算原处, 打开正显示着的那个
+      // (数已经收起来的不算: 点到别处、滚动过, 再点是重新看数)
+      if (lineTouch && opts.touchTipFirst) act = was && Math.abs(e.clientX - wasPx) <= 20 ? was : null;
+      if (act) { hideTip(); act(); } else focusPoint(e, best);
     });
     hit.addEventListener('mouseleave', function () { if (!lineTouch) hideTip(); });
     svg.appendChild(hit);

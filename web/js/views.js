@@ -250,9 +250,11 @@
     return null;
   };
   // 查一个地址的框: 支持粘贴 Polymarket 主页链接自动提取地址。打了一半的字按这一页记住, 后台刷新重画时不丢
+  // 打了一半的字, 后台刷新重画时留着; 已经打开了别的人就不留(框里写的要和下面那个人对得上)
   ui.lookupInput = function (placeholder, value) {
-    var typed = ui.pageMem('lookup').text;
-    var input = h('input.search', { type: 'search', placeholder: placeholder, value: typed != null ? typed : value || '', oninput: function () { ui.pageMem('lookup').text = input.value; } });
+    var now = value || '', mem = ui.pageMem('lookup');
+    var input = h('input.search', { type: 'search', placeholder: placeholder, value: mem.text != null && mem.over === now ? mem.text : now,
+      oninput: function () { Object.assign(ui.pageMem('lookup'), { text: input.value, over: now }); } });
     // 填的是谁; 没填、填得不对的说一声, 返回空
     input.take = function () {
       var v = ui.extractAddress(input.value), bad = v ? ui.addrProblem(v) : '先填一个地址、主页链接或者名字';
@@ -632,13 +634,19 @@
   var pressed = { x: 0, y: 0 };
   document.addEventListener('mousedown', function (e) { pressed = { x: e.clientX, y: e.clientY }; }, true);
 
-  // 按着 Ctrl / ⌘ 点一行、用鼠标中键点一行: 和点链接一样, 在后台开一个新标签页(开这一行里的第一个链接)。这一行里没有链接返回 false
-  function rowInNewTab(tr) {
-    var a = tr.querySelector('a[href^="#/"]');
-    if (a) a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true, metaKey: true }));
-    return !!a;
+  // 按着 Ctrl / ⌘ 点一行、用鼠标中键点一行: 和点链接一样, 在后台开一个新标签页。开的是 href, 没给就是这一行里的第一个链接; 都没有返回 false
+  function rowInNewTab(tr, href) {
+    var own = href ? null : tr.querySelector('a[href^="#/"]'), a = own || (href ? h('a', { href: href, hidden: true }) : null);
+    if (!a) return false;
+    if (!own) document.body.appendChild(a);
+    // Firefox 不一定认脚本补的 Ctrl 点击: 直接开
+    if (/firefox/i.test(navigator.userAgent)) window.open(a.href, '_blank');
+    else a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true, metaKey: true }));
+    if (!own) document.body.removeChild(a);
+    return true;
   }
-  // 能排序的表: cols = [{label, key, num, up, get(row) 排序用, cell(row, i), cls}], opts = {id, limit, rowClick, sortKey, desc, urlSort, onSort}
+  // 能排序的表: cols = [{label, key, num, up, get(row) 排序用, cell(row, i), cls}], opts = {id, limit, rowClick, rowHref, sortKey, desc, urlSort, onSort}
+  // rowHref: 点一行打开的不是这一行里的第一个链接时给(新标签页里开的要和直接点的是同一页)
   // up: 第一次点表头从小到大(名次); 别的数字先从大到小。sortKey 不给就是没排序: 传进来的本来就按某一列排好了的, 也写上, 表头看得到箭头
   // id: 这一页里固定的表名(记排序用, 每个调用的地方都给); urlSort: sortKey 来自地址栏, 以地址栏为准, 不用记住的排序
   // 点表头排序, 再点一下反过来。放不下(平板、手机、窄窗口)时 hide-m / hide-s 的列收起来, 点不到表头: 行多的表上面放一个"排序"下拉框,
@@ -738,11 +746,12 @@
             return h('td' + (c.num ? '.num' : '') + cls[j], c.cell(r, i));
           }));
         if (opts.rowClick) {
+          var newTab = function () { return rowInNewTab(tr, opts.rowHref && opts.rowHref(r)); };
           tr.addEventListener('mousedown', function (e) { if (e.button === 1 && !e.target.closest('a')) e.preventDefault(); });   // 中键: 不要出现自动滚动的圆圈
-          tr.addEventListener('auxclick', function (e) { if (e.button === 1 && !e.target.closest('a')) rowInNewTab(tr); });
+          tr.addEventListener('auxclick', function (e) { if (e.button === 1 && !e.target.closest('a')) newTab(); });
           tr.addEventListener('click', function (e) {
             if (e.target.closest('a,button,input,.editable')) return;
-            if ((e.ctrlKey || e.metaKey) && rowInNewTab(tr)) return;
+            if ((e.ctrlKey || e.metaKey) && newTab()) return;
             // 拖着选这一行里的字(想复制一个数), 松开时浏览器也报一次点击: 不打开。在选中的字上点一下(没拖)的还是打开
             var sel = window.getSelection && window.getSelection();
             var dragged = Math.abs(e.clientX - pressed.x) + Math.abs(e.clientY - pressed.y) > 4;
@@ -770,7 +779,7 @@
       }
       if (!list.length) wrap.appendChild(ui.empty(opts.empty || '没有数据'));
       if (x) wrap.scrollLeft = x;
-      if (PB.syncTableFits) requestAnimationFrame(PB.syncTableFits);
+      if (PB.fitTables) PB.fitTables();
     }
     draw();
     return wrap;
@@ -1113,6 +1122,7 @@
       var input = ui.lookupInput('搜地址 / 主页链接 / 备注名 / 昵称，查跨市场盈亏', ctx.params.a);
       // 展开一个人的: 多一条历史, 按返回(或者"收起")回到榜上原来那一行
       function openOne(w) { if (w !== ctx.params.a) PB.go('all', '', Object.assign({}, ctx.params, { a: w })); else window.scrollTo(0, 0); }
+      function oneHref(r) { return PB.link('all', '', { params: Object.assign({}, ctx.params, { a: r.wallet }) }); }
       function closeOne() {
         var list = PB.link('all', '', { params: Object.assign({}, ctx.params, { a: '' }) });
         if (!PB.backTo(function (from) { return from === list; })) PB.setParams({ a: '' }, true, true);
@@ -1239,7 +1249,7 @@
             { label: '盈亏', key: 'pnl', num: true, get: function (r) { return r.pnl; }, cell: function (r) { return ui.money(r.pnl); } },
             { label: '轮数', key: 'rounds', num: true, get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); }, cls: 'hide-m' },
             marketCol
-          ], list, { id: 'vol', limit: 150, sortKey: 'vol', rowClick: function (r) { openOne(r.wallet); }, empty: nothing }));
+          ], list, { id: 'vol', limit: 150, sortKey: 'vol', rowClick: function (r) { openOne(r.wallet); }, rowHref: oneHref, empty: nothing }));
           return;
         }
         box.appendChild(ui.table([
@@ -1250,7 +1260,7 @@
           { label: '轮数', key: 'rounds', num: true, get: function (r) { return r.rounds; }, cell: function (r) { return String(r.rounds); }, cls: 'hide-s' },
           { label: '胜率', key: 'win', num: true, get: function (r) { return r.wins / Math.max(1, r.rounds); }, cell: function (r) { return fmt.pct(r.wins, r.rounds); }, cls: 'hide-m' },
           marketCol
-        ], list, { id: 'main', limit: 150, sortKey: 'pnl', rowClick: function (r) { openOne(r.wallet); }, empty: nothing }));
+        ], list, { id: 'main', limit: 150, sortKey: 'pnl', rowClick: function (r) { openOne(r.wallet); }, rowHref: oneHref, empty: nothing }));
       }
       [sel, multiBox.firstChild, wkBox].forEach(function (x) { x.addEventListener('change', apply); });
       var t = null;
@@ -2089,7 +2099,8 @@
       var hoverTip = h('div.charttip');
       document.body.appendChild(hoverTip);
       var tipOff = null;   // 走势图上的竖线, 跟着提示一起收
-      function hideTip() { hoverTip.style.display = 'none'; hoverTip.classList.remove('tap'); hoverTip.onclick = null; if (tipOff) tipOff(); }
+      var tipSlug = '';    // 触屏: 框里正写着"再点一下打开"的是哪一轮
+      function hideTip() { hoverTip.style.display = 'none'; hoverTip.classList.remove('tap'); hoverTip.onclick = null; tipSlug = ''; if (tipOff) tipOff(); }
       function posTip(e) {
         var tw = hoverTip.offsetWidth || 220, th = hoverTip.offsetHeight || 80;
         var x = e.clientX + 14, y = e.clientY + 14;
@@ -2099,6 +2110,7 @@
         hoverTip.style.top = y + 'px';
       }
       function showTip(e, r, extraLine) {
+        tipSlug = '';
         hoverTip.innerHTML = '';
         hoverTip.appendChild(h('b', roundRangeText(r) + ' · ' + stateText(r)));
         if (extraLine) hoverTip.appendChild(h('div.muted', extraLine));
@@ -2128,6 +2140,7 @@
       }
       // 触屏: 点一下看这一轮的数, 在原处(或者点浮窗)再点一下才打开; 点图、格子以外的地方就收起来
       function tapAgain(slug) {
+        tipSlug = slug;
         hoverTip.appendChild(h('div.muted', '再点一下打开这一轮'));
         hoverTip.classList.add('tap');
         hoverTip.onclick = function () { hideTip(); PB.go('round', slug); };
@@ -2140,7 +2153,6 @@
         document.removeEventListener('pointerdown', tapAway);
         if (hoverTip.parentNode) hoverTip.parentNode.removeChild(hoverTip);
       });
-      var tapped1 = null;   // 触屏上刚点过、正看着数的那一格
       function bindTip(node, r, twice) {
         var si = streakOf[r.slug], touch = false;
         node.addEventListener('pointerenter', function (e) {
@@ -2157,9 +2169,8 @@
         });
         node.addEventListener('pointerdown', function (e) { touch = e.pointerType === 'touch'; });
         node.addEventListener('click', function (e) {
-          if (twice && touch && !(tapped1 === node && hoverTip.style.display === 'block')) {
+          if (twice && touch && tipSlug !== r.slug) {
             e.preventDefault();
-            tapped1 = node;
             hideTip();
             showTip(e, r);
             tapAgain(r.slug);
@@ -2476,17 +2487,17 @@
           gdot.setAttribute('visibility', 'hidden');
         };
         // 鼠标: 扫过看数, 点一下打开。触屏: 点一下看数, 在原处再点一下才打开(手指一离开就会收到 pointerleave, 不能当成移走了)
-        var touch = false, tapped = null, tapX = 0, tapAt = 0;
+        var touch = false, tapped = null, tapX = 0;
         hit.addEventListener('pointerdown', function (e) { touch = e.pointerType === 'touch'; });
         hit.addEventListener('pointermove', function (e) { if (e.pointerType !== 'touch') focusPt(e, pointAt(e)); });
         hit.addEventListener('pointerleave', function (e) { if (e.pointerType !== 'touch') hideTip(); });
         hit.addEventListener('click', function (e) {
-          var pt = pointAt(e), now = Date.now();
+          var pt = pointAt(e);
           if (touch) {
             // 一屏几百轮, 一轮只有一两个像素: 离上次点的地方不远就算原处, 打开的是正显示着的那一轮。
             // 数已经收起来的不算(点到别处、滚动过), 再点是重新看数
-            if (!tapped || hoverTip.style.display !== 'block' || Math.abs(e.clientX - tapX) > 20 || now - tapAt > 5000) {
-              tapped = pt; tapX = e.clientX; tapAt = now;
+            if (!tapped || tipSlug !== tapped.r.slug || Math.abs(e.clientX - tapX) > 20) {
+              tapped = pt; tapX = e.clientX;
               focusPt(e, pt);
               tapAgain(pt.r.slug);
               return;
@@ -3603,6 +3614,7 @@
   views.help = {
     title: '说明',
     load: function (ctx) { return PB.api('/api/status', { signal: ctx.signal }); },
+    every: function () { return 30; },   // 同步到哪了、磁盘还剩多少: 半分钟换一次
     render: function (ctx, d, el) {
       var e = d.engine, doing = (e.tasks || []).map(function (t) { return t.text; });
       // 跟着的日期: 连着的写成一段
