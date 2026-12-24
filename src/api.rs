@@ -74,16 +74,21 @@ pub struct ApiError {
     pub kind: ErrKind,
     /// 平台让等多久再来(`Retry-After`, 秒; 没说是 0)
     pub wait: i64,
+    /// 平台说问得太快了(429): 和问的是哪几轮没关系
+    pub limited: bool,
 }
 impl ApiError {
+    fn new(kind: ErrKind, msg: impl Into<String>) -> ApiError {
+        ApiError { msg: msg.into(), kind, wait: 0, limited: false }
+    }
     fn busy(msg: impl Into<String>) -> ApiError {
-        ApiError { msg: msg.into(), kind: ErrKind::Busy, wait: 0 }
+        ApiError::new(ErrKind::Busy, msg)
     }
     fn refused(msg: impl Into<String>) -> ApiError {
-        ApiError { msg: msg.into(), kind: ErrKind::Refused, wait: 0 }
+        ApiError::new(ErrKind::Refused, msg)
     }
     fn stopped() -> ApiError {
-        ApiError { msg: "正在退出".into(), kind: ErrKind::Stopped, wait: 0 }
+        ApiError::new(ErrKind::Stopped, "正在退出")
     }
 }
 
@@ -154,6 +159,8 @@ struct Miss {
     again: bool,
     /// 平台让等多久(`Retry-After`)
     after: Option<Duration>,
+    /// 问得太快了(429)
+    limited: bool,
 }
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -214,6 +221,9 @@ pub struct Listing {
     pub rounds: Vec<Round>,
     /// 名字对、但内容解不出来的轮次有几个(平常是 0; 不是 0 说明列得不全)
     pub broken: usize,
+    /// 名字认不出来的有几个、比如哪个(平常是 0; 多半是平台改了名)
+    pub strange: usize,
+    pub odd: String,
     /// 收盘了的轮次: 解得出来的几个; 少了要用的字段的几个(也算在 broken 里)
     ended: usize,
     blank: usize,
@@ -224,6 +234,39 @@ struct Bucket {
     rate: f64,
     tokens: f64,
     last: Instant,
+    /// 平台说问得太快了: 到这个时间之前谁都先不问, 免得几个线程接着撞
+    hold: Option<Instant>,
+}
+/// 平台说太快了, 大家一起停多久: 听平台的, 最多这么久
+const HOLD_MAX: Duration = Duration::from_secs(5);
+
+impl Bucket {
+    fn new(rate: f64) -> Mutex<Bucket> {
+        Mutex::new(Bucket { rate, tokens: rate, last: Instant::now(), hold: None })
+    }
+
+    /// 拿一个令牌; 现在没有就返回要等多久
+    fn take(&mut self, now: Instant) -> std::result::Result<(), Duration> {
+        if let Some(t) = self.hold {
+            if t > now {
+                return Err(t - now);
+            }
+            // 停完了从零开始攒, 别一下子又冲上去
+            (self.hold, self.tokens, self.last) = (None, 0.0, t);
+        }
+        self.tokens = (self.tokens + now.saturating_duration_since(self.last).as_secs_f64() * self.rate).min(self.rate);
+        self.last = now;
+        if self.tokens < 1.0 {
+            return Err(Duration::from_secs_f64((1.0 - self.tokens) / self.rate));
+        }
+        self.tokens -= 1.0;
+        Ok(())
+    }
+
+    fn pause(&mut self, now: Instant, d: Duration) {
+        let t = now + d.min(HOLD_MAX);
+        self.hold = Some(self.hold.map_or(t, |h| h.max(t)));
+    }
 }
 
 pub struct Client {
@@ -270,8 +313,8 @@ impl Client {
             gamma: gamma.trim_end_matches('/').to_string(),
             data: data.trim_end_matches('/').to_string(),
             // 官方限额 /v2/trades 30 次/秒, /events 50 次/秒; 留一些余量
-            data_bucket: Mutex::new(Bucket { rate: 20.0, tokens: 20.0, last: Instant::now() }),
-            gamma_bucket: Mutex::new(Bucket { rate: 25.0, tokens: 25.0, last: Instant::now() }),
+            data_bucket: Bucket::new(20.0),
+            gamma_bucket: Bucket::new(25.0),
             requests: AtomicU64::new(0),
             legacy_until: AtomicI64::new(0),
             retiring: Mutex::new(Vec::new()),
@@ -374,23 +417,16 @@ impl Client {
         }
     }
 
-    /// 排队拿一个令牌; 程序要退出了返回 false
-    fn wait(&self, bucket: &Mutex<Bucket>) -> bool {
+    /// 排队拿一个令牌; 程序要退出了、等到了就过了最晚的时间(有人在页面上等着)的是 Err
+    fn wait(&self, bucket: &Mutex<Bucket>, until: Option<Instant>) -> Result<()> {
         loop {
-            let pause = {
-                let mut b = lock(bucket);
-                let now = Instant::now();
-                let gained = now.duration_since(b.last).as_secs_f64() * b.rate;
-                b.tokens = (b.tokens + gained).min(b.rate);
-                b.last = now;
-                if b.tokens >= 1.0 {
-                    b.tokens -= 1.0;
-                    return !self.stop.load(Ordering::Acquire);
-                }
-                Duration::from_secs_f64((1.0 - b.tokens) / b.rate)
-            };
-            if !self.nap(pause) {
-                return false;
+            let got = lock(bucket).take(Instant::now());
+            match got {
+                Ok(()) if self.stop.load(Ordering::Acquire) => return Err(ApiError::stopped()),
+                Ok(()) => return Ok(()),
+                Err(d) if until.is_some_and(|t| Instant::now() + d >= t) => return Err(ApiError::busy("要排队等太久, 先不等了")),
+                Err(d) if !self.nap(d) => return Err(ApiError::stopped()),
+                Err(_) => {}
             }
         }
     }
@@ -399,10 +435,9 @@ impl Client {
     fn get_json(&self, url: &str, gamma: bool, b: &Budget) -> Result<Value> {
         let mut delay = Duration::from_millis(500);
         let mut tried = 0;
+        let bucket = if gamma { &self.gamma_bucket } else { &self.data_bucket };
         loop {
-            if !self.wait(if gamma { &self.gamma_bucket } else { &self.data_bucket }) {
-                return Err(ApiError::stopped());
-            }
+            self.wait(bucket, b.until)?;
             let left = b.until.map_or(b.each, |t| t.saturating_duration_since(Instant::now()));
             if left.is_zero() {
                 return Err(ApiError::busy(format!("等了太久, 先不等了 ({})", brief(url))));
@@ -417,9 +452,12 @@ impl Client {
                 return Err(ApiError::refused(msg));
             }
             let wait = miss.after.unwrap_or(delay);
+            if miss.limited {
+                lock(bucket).pause(Instant::now(), wait);
+            }
             // 最后一次也没成、平台让等很久、等完就过了最晚的时间: 不等了
             if tried >= b.tries || wait > b.nap || b.until.is_some_and(|t| Instant::now() + wait >= t) {
-                return Err(ApiError { wait: miss.after.map_or(0, |d| d.as_secs_f64().ceil() as i64), ..ApiError::busy(msg) });
+                return Err(ApiError { wait: miss.after.map_or(0, |d| d.as_secs_f64().ceil() as i64), limited: miss.limited, ..ApiError::busy(msg) });
             }
             if !self.nap(wait) {
                 return Err(ApiError::stopped());
@@ -430,7 +468,7 @@ impl Client {
 
     /// 问一次
     fn ask(&self, url: &str, timeout: Duration) -> std::result::Result<Value, Miss> {
-        let again = |msg: String| Miss { msg, again: true, after: None };
+        let again = |msg: String| Miss { msg, again: true, after: None, limited: false };
         self.requests.fetch_add(1, Ordering::Relaxed);
         let mut resp = self
             .agent
@@ -456,8 +494,10 @@ impl Client {
             // 偶尔会回一半(连接断了)或者回一个错误页: 等一下再试
             200 => serde_json::from_str(&body).map_err(|e| again(format!("接口返回的不是 JSON ({e})"))),
             _ => {
-                let busy = status == 429 || status >= 500;
-                Err(Miss { msg: format!("HTTP {status}: {}", body.chars().take(300).collect::<String>()), again: busy, after: after.filter(|_| busy) })
+                let limited = status == 429;
+                let busy = limited || status >= 500;
+                let what = if limited { "(问得太快)" } else { "" };
+                Err(Miss { msg: format!("HTTP {status}{what}: {}", body.chars().take(300).collect::<String>()), again: busy, after: after.filter(|_| busy), limited })
             }
         }
     }
@@ -652,10 +692,18 @@ impl Default for Client {
 }
 
 impl Listing {
-    /// 收下一页里 slug 对得上的
+    /// 收下一页里 slug 对得上的; 对不上的数一数
     fn take(&mut self, page: &[Value], keep: Keep) {
         let now = crate::clock::Clock::now();
-        for ev in page.iter().filter(|ev| ev.get("slug").and_then(Value::as_str).is_some_and(keep)) {
+        for ev in page {
+            let slug = ev.get("slug").and_then(Value::as_str).unwrap_or("");
+            if !keep(slug) {
+                self.strange += 1;
+                if self.odd.is_empty() {
+                    self.odd = slug.chars().take(80).collect();
+                }
+                continue;
+            }
             match parse_event(ev) {
                 Some(r) if r.end_ts > now => self.rounds.push(r),
                 Some(r) if can_settle(ev, &r) => {
@@ -669,6 +717,12 @@ impl Listing {
                 None => self.broken += 1,
             }
         }
+    }
+
+    /// 平台多半给轮次改名了: 一成以上认不出来(偶尔混进来一两个别的不算)。认不出来的不能悄悄跳过, 不然就像"这一天没有轮次"
+    pub fn renamed(&self) -> Option<String> {
+        let all = self.rounds.len() + self.broken + self.strange;
+        (self.strange > 0 && self.strange * 10 >= all).then(|| format!("平台给的 {all} 轮里有 {} 轮的名字认不出来(改名了?), 比如 {}", self.strange, if self.odd.is_empty() { "没有名字的" } else { &self.odd }))
     }
 
     /// 有轮次、却一轮也解不出来: 格式变了, 当成没拿到
@@ -1087,9 +1141,6 @@ mod tests {
             let e = c.fills_of_conditions(&[cond], &b).unwrap_err();
             (f.seen().len() - n, t.elapsed(), e)
         };
-        // 让等 90 秒: 问一次就放手
-        let (n, took, e) = ask("long", Budget::sync());
-        assert!(n == 1 && took < Duration::from_secs(1) && e.wait == 90 && e.kind == ErrKind::Busy, "{n} {took:?} {e:?}");
         // 让等一下就等一下, 试够 3 次
         let (n, took, e) = ask("soon", Budget::sync());
         assert!(n == 3 && took < Duration::from_secs(2) && e.wait == 1, "{n} {took:?} {e:?}");
@@ -1101,7 +1152,12 @@ mod tests {
         assert!(n == 1 && took < Duration::from_millis(400), "{n} {took:?}");
         let (n, _, e) = ask("x", Budget { until: Some(Instant::now()), ..Budget::patient() });
         assert!(n == 0 && e.msg.contains("等了太久"), "{n} {e:?}");
-        assert_eq!(c.health().1.fails, 5);
+        // 让等 90 秒: 问一次就放手; 别的请求也先停一下(最多 5 秒), 页面上等着的等不了那么久就直接说
+        let (n, took, e) = ask("long", Budget::sync());
+        assert!(n == 1 && took < Duration::from_secs(1) && e.wait == 90 && e.limited && e.kind == ErrKind::Busy, "{n} {took:?} {e:?}");
+        let (n, took, e) = ask("x", Budget { until: Some(Instant::now() + Duration::from_secs(2)), ..Budget::page() });
+        assert!(n == 0 && took < Duration::from_millis(500) && e.msg.contains("排队等太久"), "{n} {took:?} {e:?}");
+        assert_eq!(c.health().1.fails, 6);
     }
 
     /// 退出时: 正在等着重试的马上醒, 之后的请求不再发; 不算接口出错
@@ -1164,6 +1220,34 @@ mod tests {
         assert_eq!((l.rounds.len(), l.broken, c.health().0.fails), (1, 1, 1));
         let e = c.rounds_by_slug(&[&format!("btc-updown-5m-{old}")], &quick()).unwrap_err();
         assert!(e.msg.contains("一轮也解不出来") && c.health().0.fails == 2, "{e:?}");
+    }
+
+    /// 平台说太快了: 大家一起停(最多 5 秒), 停完从零开始攒, 不会一下子又冲上去
+    #[test]
+    fn bucket_pauses_everyone() {
+        let b = Bucket::new(20.0);
+        let mut b = lock(&b);
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        assert!((0..20).all(|_| b.take(ms(1)).is_ok()) && b.take(ms(1)).is_err());
+        assert!(b.take(ms(60)).is_ok());
+        b.pause(ms(1000), Duration::from_secs(2));
+        b.pause(ms(1000), Duration::from_secs(1));
+        assert_eq!(b.take(ms(1500)), Err(Duration::from_millis(1500)));
+        assert!(b.take(ms(3001)).is_err() && b.take(ms(3060)).is_ok() && b.take(ms(3061)).is_err());
+        b.pause(ms(4000), Duration::from_secs(600));
+        assert_eq!(b.take(ms(4000)), Err(HOLD_MAX));
+    }
+
+    /// 系列里混进来一两个别的名字不算; 一成以上认不出来就是改名了
+    #[test]
+    fn many_strange_names_mean_a_rename() {
+        let mut l = Listing::default();
+        let odd = [event_no(3)["slug"].clone(), event_no(4)["slug"].clone()];
+        l.take(&(0..19).map(event_no).collect::<Vec<_>>(), &|s| odd.iter().all(|x| x != s));
+        assert!(l.strange == 2 && l.renamed().is_some_and(|w| w.contains("19 轮里有 2 轮")), "{}", l.strange);
+        l.take(&(20..27).map(event_no).collect::<Vec<_>>(), &|_| true);
+        assert_eq!(l.renamed(), None);
     }
 
     #[test]

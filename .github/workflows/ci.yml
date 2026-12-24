@@ -21,7 +21,7 @@ jobs:
       - run: rustup toolchain install 1.97 --profile minimal --component clippy && rustup default 1.97
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: for f in web/js/*.js; do node --check "$f" || exit 1; done
+      - run: for f in web/theme.js web/js/*.js; do node --check "$f" || exit 1; done
       - run: node web/test.js
 
   image:

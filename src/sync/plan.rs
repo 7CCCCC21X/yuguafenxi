@@ -289,17 +289,19 @@ pub(super) struct Fail {
     wait: i64,
     /// 多半是这一批里某一轮的问题(平台不认、格式怪): 下次一轮一轮来, 别连累同一批的
     solo: bool,
+    /// 平台说问得太快了: 不是这一批的问题, 下次不用拆小(拆小了请求更多)
+    limited: bool,
 }
 
 impl From<String> for Fail {
     fn from(msg: String) -> Fail {
-        Fail { msg, wait: 0, solo: false }
+        Fail { msg, wait: 0, solo: false, limited: false }
     }
 }
 
 impl From<ApiError> for Fail {
     fn from(e: ApiError) -> Fail {
-        Fail { msg: e.msg, wait: e.wait, solo: e.kind == ErrKind::Refused }
+        Fail { msg: e.msg, wait: e.wait, solo: e.kind == ErrKind::Refused, limited: e.limited }
     }
 }
 
@@ -309,6 +311,8 @@ pub(super) struct Retry {
     /// 几次了、什么时候再试
     pub n: u32,
     pub next: i64,
+    /// 其中几次可能是一批太多(下次拆小一点)
+    pub split: u32,
     /// 拉到了, 只是成交还没对上
     pub held: bool,
     /// 从什么时候起没对上的(0 = 没有过)
@@ -387,7 +391,7 @@ impl Engine {
         let r = self.plan_fetch(st, only, now, &mut p);
         slips.check(format_args!("结算了没统计的轮次"), r)?;
         if only.is_none() && !tight {
-            self.plan_history(st, &near, now, &mut p, &mut slips)?;
+            self.plan_history(st, &near, room, now, &mut p, &mut slips)?;
             let r = self.follow(st, &days, &from, &base, now);
             slips.check(format_args!("跟到哪天了"), r)?;
         }
@@ -599,11 +603,12 @@ impl Engine {
         Ok(())
     }
 
-    /// 页面上在看的以前的日子: 在看的那个市场先来, 再是"全部市场"页的; 新的日子在前。一次只排够干一阵子的
-    fn plan_history(&self, st: &Store, near: &dyn Fn(&Market, &String) -> bool, now: i64, p: &mut Plan, slips: &mut Slips) -> Result<(), String> {
+    /// 页面上在看的以前的日子: 在看的那个市场先来, 再是"全部市场"页的; 新的日子在前。一次只排够干一阵子的。
+    /// 全部市场的一天要 0.2 GB, 看一眼近 30 天就是 6 GB: 磁盘剩得不多时先不补它们, 留给今天、以后的
+    fn plan_history(&self, st: &Store, near: &dyn Fn(&Market, &String) -> bool, room: Room, now: i64, p: &mut Plan, slips: &mut Slips) -> Result<(), String> {
         let enough = p.jobs.len() + self.workers * 3;
         let mut seen: HashSet<(&'static str, String)> = HashSet::new();
-        for (m, day) in self.viewed(now) {
+        for (m, day) in self.viewed(now, room == Room::Plenty) {
             if p.jobs.len() >= enough {
                 break;
             }
@@ -674,7 +679,7 @@ impl Engine {
         for r in rows {
             let cap = match lock(&self.round_fails).get(&r.slug) {
                 Some(f) if f.solo => 1,
-                Some(f) if !f.held => BATCH_ROUNDS >> f.n.min(4),
+                Some(f) if !f.held => BATCH_ROUNDS >> f.split.min(4),
                 _ => BATCH_ROUNDS,
             };
             let (cur, vol) = open.entry(Reverse(cap)).or_default();
@@ -718,7 +723,7 @@ impl Engine {
         let fail = match r {
             Ok(Ok(n)) => return n,
             Ok(Err(f)) => f,
-            Err(p) => Fail { msg: format!("出了意外(已恢复, 稍后再试): {}", panic_text(&*p)), wait: 0, solo: true },
+            Err(p) => Fail { solo: true, ..Fail::from(format!("出了意外(已恢复, 稍后再试): {}", panic_text(&*p))) },
         };
         if self.stop.load(Ordering::Acquire) {
             return 0;
@@ -758,12 +763,16 @@ impl Engine {
         let bounds: Vec<(i64, i64)> = days.iter().filter_map(|d| self.clock.bounds(d)).collect();
         let (end_min, end_max) = bounds.iter().map(|(ds, de)| m.end_window(*ds, *de)).fold((i64::MAX, i64::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)));
         let list = self.client.rounds_ending(m.series_id, &m.slug_prefix(), end_min, end_max, &self.budget())?;
+        let renamed = list.renamed();
         let rounds: Vec<Round> = list.rounds.into_iter().filter(|r| bounds.iter().any(|(ds, de)| (*ds..*de).contains(&r.start_ts))).collect();
         self.saved(st.upsert_rounds(m.key, &rounds, &self.clock))?;
         self.saved(st.confirm_by_volume(&rounds, asked))?;
         if list.broken > 0 {
             // 不知道解不出来的是哪一天的: 都不算列过了, 过会儿再列
             return Err(Fail::from(format!("有 {} 轮解不出来(格式变了?), 解得出来的 {} 轮已经存下", list.broken, rounds.len())));
+        }
+        if let Some(why) = renamed {
+            return Err(Fail::from(why));
         }
         self.saved(st.set_listed(m.key, days, asked))?;
         let mut f = lock(&self.list_fails);
@@ -832,6 +841,7 @@ impl Engine {
         for r in rounds {
             let e = f.entry(r.slug.clone()).or_default();
             e.n += 1;
+            e.split += fail.is_none_or(|x| !x.limited) as u32;
             e.held = fail.is_none();
             if e.held && e.held_at == 0 {
                 e.held_at = now;
@@ -986,7 +996,8 @@ mod tests {
         rm(&db);
         let clock = Clock::new("Asia/Shanghai").unwrap();
         let ms = markets.iter().map(|k| find(k).unwrap()).collect();
-        let e = Engine::new(Arc::new(Client::with_bases("http://127.0.0.1:9", "http://127.0.0.1:9")), db.clone(), clock.clone(), ms, 2, 4);
+        let mut e = Engine::new(Arc::new(Client::with_bases("http://127.0.0.1:9", "http://127.0.0.1:9")), db.clone(), clock.clone(), ms, 2, 4);
+        e.space = Box::new(|_| Some((50 << 30, 100 << 30)));   // 不看跑测试的这台机器还剩多少磁盘
         let st = Store::open(&db, &clock).unwrap();
         (e, st, db)
     }

@@ -30,6 +30,14 @@ struct MarketSum {
     fee: f64,
 }
 
+/// 看哪几天: 从哪天到哪天。first: 最早会自动补到哪天, 再早的没列过轮次也不算还差
+#[derive(Clone, Copy)]
+pub struct Span<'a> {
+    pub from: &'a str,
+    pub to: &'a str,
+    pub first: &'a str,
+}
+
 pub struct Overall {
     /// 按名字排
     markets: Vec<MarketSum>,
@@ -149,11 +157,12 @@ impl Overall {
     }
 
     /// 每个市场一行(按看板上的顺序)
-    fn markets_json(&self, store: &Store, list: &[&'static Market], d1: &str, d2: &str) -> Result<Vec<Value>> {
+    fn markets_json(&self, store: &Store, list: &[&'static Market], span: Span) -> Result<Vec<Value>> {
+        let (d1, d2, first) = (span.from, span.to, span.first);
         let sums: HashMap<&str, &MarketSum> = self.markets.iter().map(|m| (m.key, m)).collect();
         let rounds: HashMap<String, (i64, i64, i64, f64)> = store.market_summary(d1, d2)?.into_iter().map(|(m, a, b, c, v)| (m, (a, b, c, v))).collect();
-        let listed = store.listed_days_by_market(d1, d2)?;
-        let total_days = Clock::days_between(d1, d2).len();
+        let listed = store.listed_days_by_market(d1.max(first), d2)?;
+        let total_days = Clock::days_between(d1.max(first), d2).len();
         let none = MarketSum::default();
         Ok(list
             .iter()
@@ -170,7 +179,7 @@ impl Overall {
     }
 
     /// 整张榜(写 JSON 用, 一行一行现写)
-    pub fn json<'a>(&'a self, store: &Store, list: &[&'static Market], span: (&'a str, &'a str), names: &'a HashMap<String, String>, stamp: &'a str) -> Result<impl Serialize + 'a> {
+    pub fn json<'a>(&'a self, store: &Store, list: &[&'static Market], span: Span<'a>, names: &'a HashMap<String, String>, stamp: &'a str) -> Result<impl Serialize + 'a> {
         #[derive(Serialize)]
         struct Page<'a, R: Serialize> {
             from: &'a str,
@@ -181,18 +190,18 @@ impl Overall {
             rows: R,
         }
         Ok(Page {
-            from: span.0,
-            to: span.1,
+            from: span.from,
+            to: span.to,
             addresses: self.wallets.len(),
-            markets: self.markets_json(store, list, span.0, span.1)?,
+            markets: self.markets_json(store, list, span)?,
             stamp_all: stamp,
             rows: Each(move || (0..self.by_pnl.len()).map(move |i| self.row(i, names))),
         })
     }
 
     /// 只看一个地址: 它的名次、在各个市场的盈亏, 每天在各个市场的成交额
-    pub fn one(&self, store: &Store, list: &[&'static Market], span: (&str, &str), wallet: &str, names: &HashMap<String, String>, stamp: &str) -> Result<Value> {
-        let (d1, d2) = span;
+    pub fn one(&self, store: &Store, list: &[&'static Market], span: Span, wallet: &str, names: &HashMap<String, String>, stamp: &str) -> Result<Value> {
+        let (d1, d2) = (span.from, span.to);
         let mut me = Value::Null;
         if let Some(i) = self.by_pnl.iter().position(|&w| self.wallets[w as usize] == wallet) {
             let row = self.row(i, names);
@@ -225,7 +234,7 @@ impl Overall {
             })
             .collect();
         Ok(json!({
-            "from": d1, "to": d2, "addresses": self.wallets.len(), "markets": self.markets_json(store, list, d1, d2)?,
+            "from": d1, "to": d2, "addresses": self.wallets.len(), "markets": self.markets_json(store, list, span)?,
             "stamp_all": stamp, "address": wallet, "me": me, "daily": days,
         }))
     }
